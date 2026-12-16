@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#070707">
+  <title>Jonglage · Phone camera</title>
+  <link rel="icon" href="/ball.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/phone.css">
+  <script type="module" src="/phone.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <img src="/logo.svg" alt="codeunity">
+      <span>Jonglage</span>
+    </header>
+    <section>
+      <div class="controls">
+        <h1 id="cameraName">Phone camera</h1>
+        <p id="connection" role="status">Camera off</p>
+        <p id="tip" aria-live="polite">Aim across the room from a different angle. Keep the floor, feet and heads in view.</p>
+        <p id="viewWarning" role="status" hidden></p>
+        <div class="actions">
+          <button id="toggle" type="button">Start camera</button>
+          <button id="rotate" type="button" aria-label="Rotate camera view 90 degrees clockwise" hidden>
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 3v6h-6M21 9a9 9 0 1 0 0 6"/>
+            </svg>
+            Rotate
+          </button>
+        </div>
+        <small>Live video, ball and player positions go to the paired laptop over Wi-Fi. The laptop can record locally without audio. Keep this page open.</small>
+      </div>
+      <div id="preview">
+        <video playsinline muted aria-label="Live phone camera preview"></video>
+        <div id="marker" hidden></div>
+        <div id="placeholder" aria-hidden="true">
+          <svg width="48" height="48" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 48 48">
+            <path d="M5 15V8a3 3 0 0 1 3-3h7m18 0h7a3 3 0 0 1 3 3v7m0 18v7a3 3 0 0 1-3 3h-7m-18 0H8a3 3 0 0 1-3-3v-7"/>
+            <circle cx="24" cy="24" r="10"/>
+          </svg>
+        </div>
+        <span id="diagnostics" hidden></span>
+        <span id="recording" role="status" hidden>Recording on laptop</span>
+        <div id="status" hidden>
+          <span id="tracking">Looking for the ball</span>
+          <span id="players">Starting player detection</span>
+        </div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

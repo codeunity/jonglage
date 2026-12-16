@@ -1,0 +1,401 @@
+import { readSetting, writeSetting } from './settings.js'
+import { Referee } from './referee.js'
+import { GameSound } from './sound.js'
+import { setupSoundPanel } from './sound-panel.js'
+import { SessionRecorder } from './recorder.js'
+import { setupCameras, resetCameras, status, clips, recordingStatus } from './cameras.js'
+
+const el = id => document.getElementById(id)
+const ref = new Referee(onCall)
+const sound = new GameSound()
+const score = el('score')
+let phase = 'waiting', total = 0, started = 0, elapsed = 0
+let endedAt = -Infinity, eventUntil = 0, eventText = '', ending = ''
+let wakeLock, countdown, toastTimeout, recordAt, autoHits = [], previousPlayer
+let rounds = [], muted = false, connected = false
+try {
+  const saved = JSON.parse(readSetting('rounds') || '[]')
+  if (Array.isArray(saved)) rounds = saved.filter(r => Number.isSafeInteger(r?.score) && r.score >= 0 && Number.isFinite(r.duration))
+  muted = readSetting('muted') === 'yes'
+} catch { /* Scores remain available for this session. */ }
+
+function icon(element, name) {
+  element.style.setProperty('--icon','url(/icons/' + name + '.svg)')
+}
+document.querySelectorAll('[data-icon]').forEach(item => icon(item,item.dataset.icon))
+function tool(id, name, label) {
+  const button = el(id)
+  button.title = label
+  button.setAttribute('aria-label',label)
+  icon(button.querySelector('i'),name)
+}
+
+function time(ms) {
+  const seconds = Math.max(0, Math.floor(ms/1000))
+  return [Math.floor(seconds/60),seconds%60].map(n => String(n).padStart(2,'0')).join(':')
+}
+
+function notify(text) {
+  clearTimeout(toastTimeout)
+  el('toast').textContent = text
+  el('toast').hidden = false
+  toastTimeout = setTimeout(() => { el('toast').hidden = true },4600)
+}
+
+function history(save = false) {
+  if (save) {
+    try { writeSetting('rounds',JSON.stringify(rounds)) }
+    catch { el('history').querySelector('summary').textContent = 'Round history · Session only' }
+  }
+  el('round').textContent = 'Round ' + (rounds.length+1)
+  el('count').textContent = rounds.length
+  el('best').textContent = rounds.length ? rounds.reduce((best,r) => Math.max(best,r.score),0) : '—'
+  el('last').textContent = rounds.at(-1)?.score ?? '—'
+  el('history').hidden = !rounds.length
+  el('rows').replaceChildren()
+  rounds.slice(-50).reverse().forEach((round,i) => {
+    const row = document.createElement('div')
+    row.className = 'row'
+    for (const text of ['Round ' + (rounds.length-i),round.reason || '',time(round.duration),round.score + (round.score === 1 ? ' touch' : ' touches')]) {
+      const field = document.createElement('span')
+      field.textContent = text
+      row.append(field)
+    }
+    el('rows').append(row)
+  })
+}
+
+async function keepAwake() {
+  const needed = () => !document.hidden && (recorder.active || phase === 'live' ||
+    (connected && (phase === 'waiting' || phase === 'armed')))
+  if (!needed()) {
+    wakeLock?.release().catch(() => {})
+    wakeLock = null
+    return
+  }
+  if (!navigator.wakeLock || (wakeLock && !wakeLock.released)) return
+  try {
+    const lock = await navigator.wakeLock.request('screen')
+    if (needed()) wakeLock = lock
+    else await lock.release()
+  } catch { /* Low power mode can disable wake locks. */ }
+}
+document.addEventListener('visibilitychange', keepAwake)
+
+function showEvent(text, duration = 1750) {
+  eventText = text
+  eventUntil = performance.now()+duration
+  el('call').textContent = text
+}
+
+function updateText(id, value) {
+  if (el(id).textContent !== value) el(id).textContent = value
+}
+
+function refresh() {
+  const now = performance.now()
+  const { active,tracking,poseReady } = status(now)
+  if (connected !== Boolean(active)) {
+    connected = Boolean(active)
+    if (connected) sound.unlock()
+    keepAwake()
+  }
+  el('enableAudio').hidden = !(connected && sound.blocked)
+  if (phase === 'live') {
+    elapsed = now-started
+    updateText('clock', time(elapsed))
+  }
+  if (recorder.active) el('record').querySelector('span').textContent = 'Stop · ' + time(now-recordAt)
+  if (el('recordPanel').open) {
+    el('recordStart').disabled = !recorder.supported || !clips().length
+    updateText('recordNote', !recorder.supported ? 'This browser cannot record. Try Chrome or Edge.' :
+      el('recordStart').disabled ? 'Start a camera and wait for its live preview.' : '')
+  }
+  if (now >= eventUntil) {
+    eventText = ''
+    updateText('call', phase === 'armed' ? ending + ' · Saved ' + rounds.at(-1).score :
+      ref.team ? 'Only a different player can score next' : 'Every legal touch counts')
+  }
+  updateText('hint', phase === 'paused' ? (countdown ? 'Counting will resume automatically' : 'Counting paused') :
+    phase === 'review' ? 'Correct the score before saving' :
+    !active ? 'Connect a camera to count automatically or use + to keep score' :
+    phase === 'armed' ? (now-endedAt < 500 ? 'Resetting…' : 'Lift or toss the ball to start again') :
+    ref.team && !poseReady ? 'Waiting for players · Keep whole bodies in view' :
+    phase === 'waiting' ? 'Lift or toss the ball · The next touch counts' :
+    tracking ? 'Tracking the ball' : 'Ball out of view · Check for missed touches')
+}
+
+function paintScore() {
+  score.textContent = total
+  score.className = total >= 1000 ? 'wide' : total >= 100 ? 'long' : ''
+  el('subtract').disabled = total === 0
+  el('add').disabled = phase === 'paused'
+}
+
+function adjust(delta, automatic = false) {
+  if (phase === 'paused') return
+  if (phase === 'waiting' || phase === 'armed') {
+    if (delta <= 0) return
+    started = performance.now()
+    phase = 'live'
+    reset('live',started)
+    showPhase()
+  }
+  if (!automatic) {
+    sound.unlock()
+    autoHits = []
+    showEvent('Score adjusted')
+  }
+  total = Math.max(0,total+delta)
+  paintScore()
+  if (delta <= 0) return sound.stopCount()
+  if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    score.animate([{transform:'scale(1.06)',color:'#ff8628'}, {transform:'scale(1)',color:'#fff'}],180)
+  }
+  sound.count(total)
+}
+
+function reset(state, earliest) {
+  ref.reset(state,earliest)
+  resetCameras()
+  autoHits = []
+}
+
+function saveRound(reason) {
+  rounds.push({score:total,duration:Math.round(Math.max(0,elapsed)),reason,team:ref.team})
+  history(true)
+  total = elapsed = 0
+  el('clock').textContent = '00:00'
+}
+
+function endRound(kind, time, manual = false) {
+  if (phase !== 'live') return
+  // A delayed second view may confirm that a just-scored rebound was the
+  // drop itself. Preserve earlier kicks and all manual adjustments.
+  if (!manual) total = Math.max(0,total-autoHits.filter(t => t >= time-140).length)
+  endedAt = performance.now()
+  elapsed = time-started
+  ending = kind === 'hand' ? 'Hand touch' : 'Floor'
+  previousPlayer = ref.lastPlayer
+  saveRound(ending)
+  phase = 'armed'
+  reset('waiting',endedAt+500)
+  eventUntil = 0
+  showPhase()
+  sound.effect(kind)
+}
+
+function onCall({ kind, time, effect, part }) {
+  if (kind === 'toss') {
+    previousPlayer = null
+    phase = 'live'
+    started = time
+    eventUntil = 0
+    showPhase()
+    return
+  }
+  if (phase !== 'live') return
+  if (kind === 'hand' || kind === 'floor') return endRound(kind,time)
+  if (kind === 'ceiling') {
+    showEvent('Ceiling!')
+    sound.effect('ceiling')
+    return
+  }
+  if (kind === 'count') {
+    autoHits = autoHits.filter(t => time-t < 1600)
+    autoHits.push(time)
+    adjust(1,true)
+  }
+  const label = kind === 'repeat' ? 'Same player · No point' : kind === 'unknown' ?
+    'Player unclear · Check the score' : part === 'head' ? 'Header · +1' : 'Touch · +1'
+  showEvent(effect ? (effect === 'face' ? 'Face!' : 'Ouch!') + ' · ' + label : label)
+  if (effect) sound.effect(effect)
+}
+
+function nextPhase(resume = false) {
+  sound.unlock()
+  if (countdown) {
+    clearInterval(countdown)
+    countdown = null
+    showPhase()
+    return
+  }
+  eventUntil = 0
+  const now = performance.now()
+  if (phase === 'paused' || resume) {
+    sound.stop()
+    if (phase === 'armed') {
+      const previous = rounds.pop()
+      total = previous.score
+      elapsed = previous.duration
+      history(true)
+    }
+    started = now-(resume ? elapsed : 0)
+    phase = resume ? 'live' : 'waiting'
+    reset(phase,now)
+    if (resume && previousPlayer) {
+      ref.lastPlayer = new Map([...previousPlayer].filter(([view]) => ref.views.get(view.id) === view))
+    }
+    previousPlayer = null
+  } else if (phase !== 'review') {
+    if (phase === 'live') {
+      elapsed = now-started
+      el('clock').textContent = time(elapsed)
+      previousPlayer = ref.lastPlayer
+      phase = 'review'
+    } else phase = 'paused'
+    reset('ready',now)
+  } else {
+    sound.stopCount()
+    saveRound('Manual')
+    phase = 'waiting'
+    reset('waiting',now)
+  }
+  showPhase()
+}
+
+function showPhase() {
+  const [label,action,symbol] = {
+    paused:['Paused','Resume','play'],
+    waiting:['Waiting for ball','Pause','pause'],
+    live:['Live','Finish round','square'],
+    armed:['Ready for next round','Pause','pause'],
+    review:['Round over','Save round','check']
+  }[phase]
+  el('state').textContent = label
+  el('resume').hidden = phase !== 'review' && phase !== 'armed'
+  el('resume').textContent = phase === 'armed' ? (ending === 'Floor' ? 'Undo drop' : 'Undo hand call') : 'Resume round'
+  el('delay').hidden = phase !== 'paused'
+  el('calls').hidden = phase !== 'live'
+  el('team').disabled = el('solo').disabled = phase === 'live' || phase === 'review'
+  el('action').querySelector('span').textContent = action
+  icon(el('action').querySelector('i'),symbol)
+  paintScore()
+  refresh()
+  keepAwake()
+}
+
+for (const mode of ['team','solo']) {
+  el(mode).onclick = () => {
+    ref.team = mode === 'team'
+    el('team').setAttribute('aria-pressed',String(ref.team))
+    el('solo').setAttribute('aria-pressed',String(!ref.team))
+    showEvent(ref.team ? 'Only a different player can score next' : 'Every legal touch counts')
+  }
+}
+el('delay').onclick = () => {
+  sound.unlock()
+  const end = performance.now()+5000
+  el('delay').hidden = true
+  el('action').querySelector('span').textContent = 'Cancel'
+  el('state').textContent = 'Starting in 5'
+  countdown = setInterval(() => {
+    const remaining = Math.ceil((end-performance.now())/1000)
+    if (remaining > 0) {
+      el('state').textContent = 'Starting in ' + remaining
+      return
+    }
+    clearInterval(countdown)
+    countdown = null
+    nextPhase()
+  },100)
+}
+el('action').onclick = () => nextPhase()
+el('resume').onclick = () => nextPhase(true)
+el('subtract').onclick = () => adjust(-1)
+el('add').onclick = () => adjust(1)
+el('floorCall').onclick = () => endRound('floor',performance.now(),true)
+el('handCall').onclick = () => endRound('hand',performance.now(),true)
+
+function audioButton() {
+  const action = muted ? 'Unmute' : 'Mute'
+  tool('sound',muted ? 'volume-x' : 'volume-2',action + ' game sounds (M)')
+  el('sound').querySelector('span').textContent = action
+  el('sound').classList.toggle('muted',muted)
+}
+el('sound').onclick = () => {
+  const previewStopped = stopPreview()
+  muted = previewStopped || !muted
+  sound.setEnabled(!muted)
+  audioButton()
+  try { writeSetting('muted',muted ? 'yes' : 'no') } catch {}
+}
+
+// Browsers may require the first interaction to unlock audio. Scoring
+// already works with a previously allowed camera, even before that gesture.
+el('enableAudio').onclick = () => sound.unlock()
+for (const event of ['pointerdown','keydown','touchend']) {
+  document.addEventListener(event,() => sound.unlock(),{passive:true})
+}
+
+const recorder = new SessionRecorder({
+  getViews:clips,
+  getScore:() => ({ score:total, clock:time(elapsed), label:el('state').textContent,
+    event:eventText || (phase === 'armed' ? el('call').textContent : '') }),
+  onState(active) {
+    recordingStatus(active)
+    recordAt = performance.now()
+    el('record').classList.toggle('recording',active)
+    tool('record',active ? 'circle-stop' : 'circle-dot',active ? 'Stop and download video' : 'Record a session')
+    el('record').querySelector('span').textContent = active ? 'Stop · 00:00' : 'Record'
+    keepAwake()
+  },
+  onError:notify
+})
+el('record').onclick = () => {
+  if (recorder.active) return recorder.stop()
+  el('recordPanel').showModal()
+  refresh()
+}
+el('recordStart').onclick = () => {
+  el('recordPanel').close()
+  recorder.start()
+}
+window.addEventListener('beforeunload',event => {
+  if (!recorder.active) return
+  event.preventDefault()
+  event.returnValue = true
+})
+
+el('expand').onclick = async () => {
+  if (document.fullscreenElement) return document.exitFullscreen()
+  if (document.body.classList.contains('focus')) return setFocus(false)
+  setFocus(true)
+  try { await document.documentElement.requestFullscreen() }
+  catch { /* Keep the scoreboard layout if native fullscreen is unavailable. */ }
+}
+function setFocus(on) {
+  document.body.classList.toggle('focus',on)
+  tool('expand',on ? 'minimize' : 'maximize',on ? 'Exit fullscreen' : 'Fullscreen scoreboard')
+}
+document.onfullscreenchange = () => setFocus(Boolean(document.fullscreenElement))
+document.onkeydown = event => {
+  if (event.altKey || event.ctrlKey || event.metaKey) return
+  if (event.code === 'KeyM' && event.target.tagName !== 'SELECT') {
+    if (!event.repeat) el('sound').click()
+    if (el('soundPanel').open) el('playing').textContent = muted ? 'Game muted' : 'Game sounds on'
+    return
+  }
+  if (document.querySelector('dialog[open]')) return
+  if (event.key === 'Escape') setFocus(false)
+  if (event.code === 'Space') {
+    if (event.target.matches('button:focus-visible,summary:focus-visible')) return
+    event.preventDefault()
+    if (!event.repeat && !(phase === 'armed' && performance.now()-endedAt < 800)) nextPhase()
+  } else if (event.key === '+' || event.key === '=') adjust(1)
+  else if (event.key === '-') adjust(-1)
+  else if (!event.repeat && event.code === 'KeyF') el('floorCall').click()
+  else if (!event.repeat && event.code === 'KeyH') el('handCall').click()
+}
+el('help').onclick = () => el('guide').showModal()
+el('pair').onclick = () => el('pairing').showModal()
+document.querySelectorAll('.close').forEach(button => button.onclick = () => button.closest('dialog').close())
+sound.enabled = !muted
+const stopPreview = setupSoundPanel(sound,notify)
+audioButton()
+ref.reset('waiting',performance.now())
+setupCameras(ref,() => recorder.active,notify)
+history()
+showPhase()
+setInterval(refresh,250)
+setInterval(() => ref.flush(performance.now()),30)

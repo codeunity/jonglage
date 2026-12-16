@@ -1,0 +1,16 @@
+MediaPipe Tasks Vision 0.10.32, Google LLC
+https://www.npmjs.com/package/@mediapipe/tasks-vision/v/0.10.32
+Unmodified vision_bundle.mjs and WebAssembly loaders and binaries.
+
+MediaPipe Pose Landmarker Lite, float16, revision 1, Google LLC
+https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task
+https://ai.google.dev/edge/mediapipe/solutions/vision/pose_landmarker
+SHA-256 59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a
+
+MediaPipe Object Detector EfficientDet Lite0, int8, revision 1, Google LLC
+https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite
+https://ai.google.dev/edge/mediapipe/solutions/vision/object_detector
+Unmodified model, served as efficientdet_lite0.task.
+SHA-256 0720bf247bd76e6594ea28fa9c6f7c5242be774818997dbbeffc4da460c723bb
+
+Apache License 2.0. See LICENSE.txt in this directory.

@@ -1,0 +1,158 @@
+:root {
+  color-scheme: dark;
+  --accent: #ff760d;
+  background: #070707;
+  font: 16px/1.45 Helvetica, Arial, sans-serif;
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; }
+main {
+  max-width: 1080px;
+  min-height: 100svh;
+  margin: auto;
+  padding: max(20px, env(safe-area-inset-top)) max(22px, env(safe-area-inset-right))
+           max(20px, env(safe-area-inset-bottom)) max(22px, env(safe-area-inset-left));
+}
+header {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-bottom: clamp(18px, 4vh, 40px);
+}
+header img { width: 110px; height: auto; }
+header span {
+  border-left: 1px solid #ffffff3b;
+  padding-left: 14px;
+  font-weight: bold;
+}
+section, .controls { display: grid; gap: 14px; }
+.controls { display: contents; }
+h1, p { margin: 0; }
+h1 { font-size: clamp(30px, 7vw, 46px); line-height: 1; letter-spacing: -.04em; }
+#connection { color: #bfbfbf; font-size: 14px; }
+#connection::before {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 8px;
+  border-radius: 50%;
+  background: currentColor;
+  content: "";
+}
+#connection.online::before { color: var(--accent); }
+#preview {
+  position: relative;
+  grid-row: 3;
+  overflow: hidden;
+  border: 1px solid #ffffff24;
+  border-radius: 22px;
+  height: clamp(190px, 43svh, 660px);
+  background: #000;
+}
+#placeholder {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--accent);
+  background: radial-gradient(ellipse at center, #ff760d14, transparent 70%), #131313;
+}
+video {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  object-fit: contain;
+  transform: translate(-50%, -50%);
+}
+#status, #diagnostics {
+  position: absolute;
+  left: 12px;
+  padding: 5px 10px;
+  border-radius: 12px;
+  background: #000b;
+  font-size: 13px;
+  pointer-events: none;
+}
+#status { bottom: 12px; display: grid; }
+#players { color: #d3d3d3; }
+#diagnostics { top: 12px; font-variant-numeric: tabular-nums; }
+#recording {
+  position: absolute;
+  top: 48px;
+  left: 12px;
+  padding: 5px 10px;
+  border-radius: 12px;
+  background: #c72424;
+  color: #fff;
+  font-size: 13px;
+  font-weight: bold;
+  pointer-events: none;
+}
+#marker {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  border: 2px solid var(--accent);
+  box-shadow: 0 0 0 1px #0009;
+  border-radius: 50%;
+  aspect-ratio: 1;
+  pointer-events: none;
+}
+#tip, #viewWarning { color: #dfdfdf; min-height: 2.9em; }
+#viewWarning {
+  color: #ffd299;
+  background: #36250f;
+  padding: 8px 12px;
+  border-radius: 10px;
+  line-height: 1.35;
+  font-weight: bold;
+}
+.actions { display: flex; gap: 8px; }
+#toggle { flex: 1; }
+#rotate { display: flex; gap: 6px; align-items: center; padding-inline: 12px; }
+button {
+  cursor: pointer;
+  border: 1px solid transparent;
+  border-radius: 14px;
+  min-height: 52px;
+  background: var(--accent);
+  color: #090909;
+  font: inherit;
+  font-size: 15px;
+  font-weight: bold;
+}
+button:disabled { opacity: .6; }
+button.running { color: white; border-color: #ffffff38; background: #ffffff0f; }
+small { color: #aaa; font-size: 13px; }
+@media (orientation: landscape), (min-width: 760px) {
+  section { grid-template-columns: minmax(0, 1fr) minmax(235px, 32%); gap: 24px; align-items: center; }
+  .controls { display: grid; grid-column: 2; grid-row: 1; }
+  #preview { grid-column: 1; grid-row: 1; height: min(74svh, 680px); }
+  h1 { font-size: clamp(28px, 3.4vw, 40px); }
+}
+@media (max-height: 500px) and (orientation: landscape) {
+  main { padding-block: max(10px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-bottom)); }
+  header { margin-bottom: 8px; }
+  .controls { gap: 8px; }
+  #tip, #viewWarning { font-size: 14px; }
+  #preview { height: calc(100svh - 60px); }
+  button { min-height: 44px; }
+  small { font-size: 12px; }
+}
+@media (max-height: 365px) and (orientation: landscape) {
+  header { display: none; }
+  #preview { height: calc(100svh - 20px); }
+  section { gap: 14px; }
+  .controls { gap: 5px; }
+  h1 { font-size: 24px; }
+}
+@media (max-height: 670px) and (orientation: portrait) {
+  main { padding-block: max(10px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-bottom)); }
+  header { margin-bottom: 8px; }
+  section { gap: 8px; }
+  #tip, #viewWarning { font-size: 14px; }
+  #preview { height: 39svh; }
+  button { min-height: 44px; }
+  small { font-size: 12px; }
+}

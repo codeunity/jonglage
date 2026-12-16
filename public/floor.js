@@ -1,0 +1,128 @@
+// The same pixel can be a nearby knee or a distant patch of floor.
+// Estimate support only near this ball, at a comparable apparent scale.
+// No position in the frame ends play on its own.
+const median = values => values.sort((a,b) => a-b)[Math.floor(values.length/2)]
+const ratio = (a,b) => Math.min(a,b)/Math.max(a,b)
+
+export class Floor {
+  constructor() { this.clear() }
+
+  clear() {
+    this.bases = []
+    this.landings = []
+    this.reset()
+  }
+
+  reset() {
+    this.samples = []
+    this.lastRest = this.lastLoss = -Infinity
+    this.airborne = false
+  }
+
+  updateGround(people, time, aspect) {
+    this.aspect = aspect
+    this.bases = this.bases.filter(p => time-p.time < 1400)
+    for (const { id,points,hips,scale } of people) {
+      // Use the sole of the supporting leg, even when the other foot is high.
+      const feet = points.slice(27).filter(p => p && p.y > hips.y+scale*1.03)
+      if (!feet.length) continue
+      const bottom = feet.reduce((a,b) => a.y > b.y ? a : b)
+      this.bases.push({ id, time, x:bottom.x/aspect, y:bottom.y, scale })
+    }
+  }
+
+  // A slow rolling ball supplies much better depth references than a
+  // blurred ball. Keep several locations, including multiple depths at x.
+  remember(ball) {
+    this.landings = this.landings.filter(p => Math.abs(p.x-ball.x)*this.aspect > ball.r*this.aspect*3 ||
+      ratio(p.r,ball.r) < .85 || Math.abs(p.y-ball.y) > ball.r*this.aspect*2).slice(-31)
+    this.landings.push({ x:ball.x, y:ball.y, r:ball.r, time:ball.time })
+  }
+
+  height(ball = this.samples.at(-1)) {
+    if (!ball) return null
+    const radius = ball.r*this.aspect
+    let best = Infinity, level = null
+    for (const p of this.landings) {
+      const dx = Math.abs(p.x-ball.x)/ball.r
+      const size = ratio(p.r,ball.r)
+      if (dx > 12 || size < .74 || ball.time-p.time > 90000) continue
+      const cost = dx/12 + (1-size)*4
+      if (cost < best) { best = cost; level = p.y }
+    }
+    const nearby = this.bases.filter(p => Math.abs(p.time-ball.time) <= 740 &&
+      Math.abs(p.x-ball.x)*this.aspect < p.scale*1.85 && p.scale > radius*3.1 && p.scale < radius*14)
+    for (const id of new Set(nearby.map(p => p.id))) {
+      const group = nearby.filter(p => p.id === id)
+      const scale = median(group.map(p => p.scale))
+      const dx = Math.abs(ball.x-median(group.map(p => p.x)))*this.aspect
+      const cost = .2 + dx/(2*scale) + Math.abs(Math.log(scale/(radius*7))) + (group.length < 2 ? .18 : 0)
+      if (cost < best) {
+        best = cost
+        level = median(group.map(p => p.y))-radius
+      }
+    }
+    return level
+  }
+
+  placement(now) {
+    const recent = this.samples.filter(s => now-s.time < 620)
+    if (recent.length < 5 || now-recent.at(-1).time > 180 ||
+        recent.at(-1).time-recent[0].time < 330) return null
+    const p = recent.at(-1)
+    return recent.every(s => Math.hypot((s.x-p.x)*this.aspect,s.y-p.y) < p.r*this.aspect*.68) ? p : null
+  }
+
+  observe(ball, now, aspect = 1) {
+    this.aspect = aspect
+    const last = this.samples.at(-1)
+    if (!ball || ball.confidence < .42) {
+      // An occlusion alone is common. Only consider an exit following a
+      // measured descent all the way to support or the bottom image edge.
+      if (!last || !this.airborne || now-last.time < 155 || now-last.time > 430 ||
+          this.lastLoss === last.time) return null
+      const prior = this.samples.filter(p => p.time < last.time && last.time-p.time < 310)
+      const prev = prior.at(-1), r = last.r*aspect
+      const edge = last.y > 1-r*2.7
+      if (prior.length < 2 || last.y-prev.y < .45*r) return null
+      const descent = edge ? this.samples.filter(s => last.time-s.time < 620) : prior
+      if (last.y-Math.min(...descent.map(s => s.y)) < 3*r) return null
+      const level = this.height(last)
+      if (!edge && (level === null || last.y < level-Math.min(r*2,last.y-prev.y))) return null
+      this.lastLoss = last.time
+      return { time:last.time, lost:true }
+    }
+    const p = { ...ball, time:now }
+    this.samples = this.samples.filter(s => now-s.time <= 1450)
+    if (last && now-last.time > 275) this.samples = []
+    this.samples.push(p)
+    const r = p.r*aspect
+    const fall = p.y-Math.min(...this.samples.map(s => s.y))
+    if (fall > 3*r) this.airborne = true
+
+    // A rolling ball can travel sideways and change depth. Look at its
+    // vertical speed over time, including after a long gap behind furniture.
+    const recent = this.samples.filter(s => now-s.time <= 420)
+    if (recent.length < 4 || now-recent[0].time < 220 || now-this.lastRest < 500) return null
+    const level = this.height(p)
+    const settled = recent.filter(s => now-s.time <= 180)
+    if (level !== null && Math.abs(level-p.y) < r*.72 && fall > 3*r &&
+        settled.length >= 4 && now-settled[0].time >= 140 &&
+        settled.every(s => Math.abs(s.y-p.y) < r*.54)) {
+      this.lastRest = now
+      return { time:settled[0].time, resting:true }
+    }
+    const tail = recent.filter(s => now-s.time <= 330)
+    if (tail.length < 3 || now-tail[0].time < 205 ||
+        tail.some(s => Math.abs(s.y-p.y) > .84*r || ratio(s.r,p.r) < .68)) return null
+    const low = level === null ? p.y > .6 : p.y > level-2*r
+    if (!low) return null
+    const rolling = Math.abs(p.x-tail[0].x) > p.r*1.8
+    if (level !== null || rolling || fall > 4*r) {
+      this.remember({ ...p, r:median(tail.map(s => s.r)), y:median(tail.map(s => s.y)) })
+    }
+    if (!this.airborne || !(fall > 3*r || rolling || now-recent[0].time >= 345)) return null
+    this.lastRest = now
+    return { time:tail[0].time, resting:true }
+  }
+}

@@ -1,0 +1,127 @@
+// Distances are in frame heights, time in milliseconds. Use ball radius
+// as the local length scale so a portrait feed can see the same motion.
+export function nearest(list, time, limit) {
+  let answer = null
+  for (const item of list) {
+    const dt = Math.abs(item.time - time)
+    if (dt <= limit) { limit = dt; answer = item }
+  }
+  return answer
+}
+
+function continuous(a,b,aspect) {
+  const size = Math.max(a.r,b.r)
+  return b.time-a.time <= 210 && Math.min(a.r,b.r) >= .53*size &&
+    Math.hypot((b.x-a.x)*aspect,b.y-a.y) < size*aspect*(2.5+.125*(b.time-a.time))
+}
+
+// Reconstruct one impact behind a leg or furniture. Extend the incoming
+// and outgoing flights just far enough to test whether they can meet.
+// Reject a long gap, a size jump or two paths that miss each other.
+export function hiddenImpact(path, aspect) {
+  const d = path.at(-1)
+  if (path.length < 4) return null
+  for (let i=path.length-2; i>=2 && d.time-path[i].time <= 200; i--) {
+    const b = path[i-1], c = path[i], gap = c.time-b.time
+    if (gap < 155 || gap > 720 || d.time-c.time < 46) continue
+    const a = nearest(path.slice(0,i-1),b.time-105,75)
+    if (!a || !continuous(a,b,aspect) || !continuous(c,d,aspect)) continue
+    const r = (b.r+c.r)*aspect/2
+    if (Math.abs(b.r-c.r)*aspect > .55*r) continue
+    const before = b.time-a.time, after = d.time-c.time
+    const dx = (b.x-a.x)*aspect/before, ex = (d.x-c.x)*aspect/after
+    const dy = (b.y-a.y)/before, ey = (d.y-c.y)/after
+    const returns = dx*ex < 0 && Math.abs(dx-ex) > .016*r
+    const g = r*.00015
+    const down = dy + g*before/2, up = -ey + g*after/2
+    // A pass can strike a head or chest while barely changing height.
+    // Intersect the two horizontal paths and check the independent
+    // estimates of contact height. Require a player at the inferred point.
+    if (returns && Math.min(Math.abs(dx),Math.abs(ex)) > .013*r) {
+      const t = ((c.x-b.x)*aspect - ex*gap)/(dx-ex)
+      const travel = gap-t
+      const x = b.x + dx*t/aspect
+      const y1 = b.y + t*(down+g*t/2), y2 = c.y + travel*(up+g*travel/2)
+      const y = (y1+y2)/2
+      if (Math.min(t,travel) > 25 && x > 0 && x < 1 && y > 0 && y < 1 &&
+          Math.abs(y1-y2) < r*(2+gap*.006)) {
+        const point = { x,y,r:r/aspect,time:b.time+t }
+        return { kind:'hit', time:point.time, point, bridge:true, turn:true, lateral:true }
+      }
+    }
+    if (gap > 620 || dy < .009*r || ey > (returns ? .002 : -.009)*r ||
+        dy-ey < (returns ? .022 : .038)*r) continue
+    // Solve b.y + down*t + g*t²/2 = c.y + up*(gap-t) + g*(gap-t)²/2.
+    const t = (c.y-b.y + gap*(up + g*gap/2))/(down+up+g*gap)
+    if (t < -25 || t > gap+25) continue
+    const x1 = b.x*aspect+dx*t, x2 = c.x*aspect-ex*(gap-t)
+    if (Math.abs(x1-x2) > r*(3+gap*.013)) continue
+    const x = (x1+x2)/(2*aspect), y = b.y+t*(down+g*t/2)
+    if (x < 0 || x > 1 || y > 1+r) continue
+    if (gap > 330 && !returns) continue
+    const point = { x, y, r:r/aspect, time:b.time+t }
+    return { kind:'hit', time:point.time, point, bridge:true, turn:returns }
+  }
+  return null
+}
+
+// Independent of per-device hit reports. This also covers a missed packet,
+// a single blurred frame or a low kick with a very short approach.
+export function reversal(path, aspect) {
+  if (path.length < 4) return null
+  const d = path.at(-1)
+  for (let i=path.length-2; i>=2 && d.time-path[i].time <= 265; i--) {
+    const b = path[i], r = b.r*aspect
+    if (b.y <= path[i-1].y || b.y < path[i+1].y || b.y-d.y < 1.35*r) continue
+    const a = nearest(path.slice(0,i),b.time-160,103)
+    if (!a || d.time-b.time < 50) continue
+    const short = b.y-a.y < 1.28*r
+    if (short && (b.y-a.y < .56*r || b.y-d.y < 2.5*r || d.time-b.time > 205)) continue
+    let valid = true
+    for (let j=i+1; j<path.length; j++) {
+      if (path[j].y > path[j-1].y+.5*r || !continuous(path[j-1],path[j],aspect)) valid = false
+    }
+    if (!valid || !continuous(path[i-1],b,aspect)) continue
+    return { kind:'hit', time:b.time, short }
+  }
+  return null
+}
+
+// Compare the same duration of flight before and after the impact. A slow
+// camera or a delayed pose must never turn missing samples into zero rise.
+export function rebound(path, point, aspect, level) {
+  const before = path.filter(s => s.time < point.time && point.time-s.time <= 355)
+  const after = path.filter(s => s.time > point.time && s.time-point.time <= 355)
+  if (before.length < 2 || after.length < 2) return null
+  const span = Math.min(point.time-before[0].time,after.at(-1).time-point.time,300)
+  function travel(points, direction) {
+    // Interpolate the boundary so an uneven frame interval cannot discard
+    // the fastest part of the descent on just one side of the impact.
+    let start = point, extent = 0
+    for (const sample of points) {
+      const dt = (sample.time-point.time)*direction
+      if (dt > span) {
+        const f = (point.time+direction*span-start.time)/(sample.time-start.time)
+        extent = Math.max(extent,point.y-start.y-f*(sample.y-start.y))
+        break
+      }
+      extent = Math.max(extent,point.y-sample.y)
+      start = sample
+    }
+    return extent
+  }
+  const fall = travel(before.slice().reverse(),-1), rise = travel(after,1)
+  const prior = before.filter(p => point.time-p.time <= span+26)
+  const later = after.filter(p => p.time-point.time <= span+26)
+  if (!prior.length || !later.length) return null
+  const r = point.r*aspect
+  const dx = (point.x-prior[0].x)*aspect, ex = (later.at(-1).x-point.x)*aspect
+  const turned = dx*ex < 0 && Math.min(Math.abs(dx),Math.abs(ex)) > r*.85 && Math.abs(dx-ex) > r*2.35
+  const near = level !== null && Math.abs(level-point.y) < r*2.1
+  const grounded = near && point.y >= level-.84*r
+  const low = point.y > .69 || (level === null ? point.y > .59 : point.y > level-2*r)
+  const drained = span >= 125 && fall > r*4.8 && rise < fall*.67
+  const weak = !!(low && drained && !turned && (near || fall > 7*r || rise < 3.2*r))
+  const saved = span >= 105 && rise > r*3 && (turned || rise > Math.max(4*r,fall*.9))
+  return { fall, rise, weak, grounded, saved, near, turned, level, r, span }
+}

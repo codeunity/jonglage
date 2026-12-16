@@ -1,0 +1,13 @@
+node_modules/
+.env
+.env.*
+*.log
+*.key
+*.pem
+*.pfx
+*.webm
+*.mp4
+/*.mp3
+/recordings/
+.DS_Store
+Thumbs.db

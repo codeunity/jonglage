@@ -1,0 +1,43 @@
+Jonglage sound effects
+
+Groin reactions
+
+  The following selections were trimmed, filtered and level-matched.
+  Redistribution permission for these recordings has not been verified.
+
+groin-omg.mp3 — Oh my God!
+groin-aah.mp3 — Aaargh!
+  Kavem Hodge, New Zealand vs West Indies cricket Test, December 2025.
+  Stump microphone, broadcast shared by Mufaddal Vohra.
+  1.450–3.545 s at 1.065× with pitch retained, and 3.614–4.874 s.
+  https://x.com/mufaddal_vohra/status/2002374945821622402
+  https://cricketaddictor.com/cricket-news/oh-my-god-kavem-hodge-cries-screams-in-agony-after-brutal-blow-to-the-box-in-nz-vs-wi-3rd-test-342587/
+
+Comedy clips below have unverified origins. A live impact is not confirmed.
+
+groin-ui.mp3 — Uiuiui, das könnte Aua machen!
+  0–1.959 s
+  https://www.myinstants.com/en/instant/uiuiui-das-koennte-aua-machen-/
+
+groin-oof.mp3 — Oof!
+  2.610–3.885 s
+  https://www.101soundboards.com/sounds/4117964-ballbuster-nut-shot-ballbuster-nuts-pain-hurt-crippling-blow-sore-testicles-ball
+
+Other game effects
+
+The following two mixes use CC0 1.0 samples. The sources are credited
+below for reference. Each mix combines trimmed, pitch-adjusted and
+level-matched clips for playback in the game.
+https://creativecommons.org/publicdomain/zero/1.0/
+
+ceiling.mp3
+  100 CC0 SFX by rubberduck (gong_01.ogg)
+  https://opengameart.org/node/85570
+  Slide Whistle Down by Mildly Useless (cartoon-slide-whistle.wav)
+  https://mildlyuseless.com/res/cartoon-slide-whistle
+
+face.mp3
+  Thwack Sounds by Jordan Irwin, AntumDeluge (thwack-01.wav and thwack-07.wav)
+  https://opengameart.org/content/thwack-sounds
+  Bird chirping sounds by syncopika (birdchirping071414.wav)
+  https://opengameart.org/content/bird-chirping-sounds

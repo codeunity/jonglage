@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0c1116">
+  <title>Jonglage · codeunity</title>
+  <link rel="icon" href="/ball.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header><nav>
+    <img src="/logo.svg" alt="codeunity" class="brand"><span class="divider"></span><strong>Jonglage</strong>
+    <div class="tools">
+      <button id="record" title="Record a session"><i data-icon="circle-dot"></i><span>Record</span></button>
+      <button id="help" title="How to play" aria-label="How to play"><i data-icon="circle-help"></i></button>
+      <button id="effects" title="Choose your speaker, counting voice and sounds" aria-haspopup="dialog"><i data-icon="audio-lines"></i>Sounds</button>
+      <button id="expand" title="Fullscreen scoreboard" aria-label="Fullscreen scoreboard"><i data-icon="maximize"></i></button>
+    </div>
+  </nav></header>
+  <main>
+    <div class="layout">
+      <section id="board" aria-label="Scoreboard">
+        <div class="row top">
+          <strong id="round">Round 1</strong>
+          <div class="switch" role="group" aria-label="Scoring mode">
+            <button id="team" aria-pressed="true" title="Only different players count"><i data-icon="users"></i>Team</button>
+            <button id="solo" aria-pressed="false" title="Every legal touch counts"><i data-icon="user-round"></i>Solo</button>
+          </div>
+          <span class="timer"><i data-icon="timer"></i><span id="clock">00:00</span></span>
+        </div>
+        <div id="cameraWarning" class="warning" role="status" hidden></div>
+        <div class="center">
+          <div class="mode"><span id="state">Waiting for ball</span></div>
+          <div class="scoreline">
+            <button id="subtract" aria-label="Subtract one" title="Subtract one (−)" disabled><i data-icon="minus"></i></button>
+            <output id="score">0</output>
+            <button id="add" aria-label="Add one" title="Add one (+)" disabled><i data-icon="plus"></i></button>
+          </div>
+          <div class="unit">Touches</div>
+          <div id="call" role="status">Only a different player can score next</div>
+        </div>
+        <div class="actions">
+          <div class="gameControls">
+            <button id="sound" class="primary" aria-keyshortcuts="M"><i data-icon="volume-2"></i><span>Mute</span><kbd>M</kbd></button>
+            <button id="action" aria-keyshortcuts="Space"><i data-icon="pause"></i><span>Pause</span><kbd>Space</kbd></button>
+          </div>
+          <button id="enableAudio" hidden><i data-icon="volume-2"></i>Tap to hear game sounds</button>
+          <button id="delay" hidden>Resume in 5 seconds</button>
+          <button id="resume" hidden>Resume round</button>
+          <div id="calls" hidden>
+            <button id="floorCall" title="Call a drop (F)"><i data-icon="arrow-down-to-line"></i>Floor <kbd>F</kbd></button>
+            <button id="handCall" title="Call a hand touch (H)"><i data-icon="hand"></i>Hand <kbd>H</kbd></button>
+          </div>
+          <small id="hint">Start a camera for automatic counting</small>
+        </div>
+      </section>
+      <aside>
+        <div class="row"><h2>Cameras</h2><span id="connected">0 active</span></div>
+        <div class="preview" id="placeholder"><i data-icon="video-off"></i><span>Camera off</span></div>
+        <div id="views" hidden></div>
+        <button id="camera"><i data-icon="video"></i><span>Enable laptop camera</span></button>
+        <button id="pair"><i data-icon="smartphone"></i><span><b>Add phone camera</b><small id="phoneStatus">Cover another angle</small></span><i data-icon="chevron-right"></i></button>
+        <p id="cameraHelp" role="status">Keep everyone’s hands and feet in view. Place a second camera at a side angle to cover blind spots.</p>
+      </aside>
+    </div>
+    <section class="summary" aria-label="Results">
+      <div><i data-icon="trophy"></i><span>Best round</span><b id="best">—</b></div>
+      <div><i data-icon="history"></i><span>Last round</span><b id="last">—</b></div>
+      <div><i data-icon="chart-no-axes-column"></i><span>Rounds played</span><b id="count">0</b></div>
+    </section>
+    <details id="history" hidden><summary>Round history</summary><div id="rows"></div></details>
+  </main>
+  <dialog id="guide">
+    <button class="close" aria-label="Close"><i data-icon="x"></i></button>
+    <h2>How to play</h2>
+    <p>Use a fixed side view with everyone’s hands, feet and the full height of the ball visible. Add phones at different angles using the same QR code. Check the player count on each view.</p>
+    <p>Open any camera preview to check the orange ring follows the blue ball. Each camera numbers players separately. Floor and ceiling calls are automatic. Keep the floor in view so the app can spot drops.</p>
+    <p>If a chair may be blocking a view, a warning appears below that camera. Move the chair or raise the camera until you can see everyone’s feet. The app can miss obstructions.</p>
+    <p>Counting is automatic once a camera is connected. Lift the ball with a foot or toss it up. The next legal touch scores. In <b>Team</b>, pass to another player for the next point. Ambiguous touches are skipped. <b>Solo</b> counts every legal touch.</p>
+    <p>A drop or hand touch saves the score and resets the round. Pause briefly, then toss again. Use Undo to reverse the call. A forehead or crown header counts normally. The ceiling, face and groin have their own sounds.</p>
+    <p>Press <kbd>M</kbd> to mute or unmute without interrupting play. Open <b>Sounds</b> to choose a speaker, test the output or pick your German voice and reactions. Previews play even if the game is muted.</p>
+    <p>Use <kbd>+</kbd> and <kbd>−</kbd> for corrections, <kbd>F</kbd> for floor and <kbd>H</kbd> for hand. Press <kbd>Space</kbd> to finish a round manually, then save or resume.</p>
+    <p>Camera processing runs on the devices. Phones share tracking and previews with this laptop over the local network. Scores are saved in this browser. Recording is optional.</p>
+  </dialog>
+  <dialog id="pairing">
+    <button class="close" aria-label="Close"><i data-icon="x"></i></button>
+    <h2>Add phone cameras</h2>
+    <p>Join the office Wi-Fi and scan this code with each phone. Open the link in Safari or Chrome and turn on the camera.</p>
+    <img id="qr" hidden alt="Phone pairing code">
+    <p id="network" role="status"></p>
+    <p id="paired" role="status"></p>
+    <p>Keep the phone page open. If the picture is sideways, use <b>Rotate</b> on the phone. Open its preview on the laptop to check everyone fits in the frame.</p>
+  </dialog>
+  <dialog id="largeView" aria-labelledby="viewTitle" aria-describedby="viewHint">
+    <div class="row viewHead">
+      <h2 id="viewTitle">Camera</h2>
+      <button class="close" aria-label="Close preview"><i data-icon="x"></i></button>
+    </div>
+    <div id="largeFeed">
+      <span id="waitingImage">Waiting for the camera…</span>
+      <canvas aria-label="Live camera preview" hidden></canvas>
+    </div>
+    <small id="viewHint" role="status">Keep heads, feet and the ball in view. Player numbers are specific to this camera.</small>
+  </dialog>
+  <dialog id="soundPanel" aria-labelledby="soundTitle">
+    <button class="close" aria-label="Close"><i data-icon="x"></i></button>
+    <h2 id="soundTitle">Sound check</h2>
+    <p>Pick a voice or hand call to save it. Previews play even when muted.</p>
+    <div class="speakerRow">
+      <label for="speaker">Speaker</label>
+      <select id="speaker" aria-describedby="speakerNote"><option value="">System default</option></select>
+      <button id="testSpeaker" title="Play the selected voice on this speaker"><i data-icon="volume-2"></i>Test</button>
+    </div>
+    <div class="speakerAccess">
+      <small id="speakerNote" role="status"></small>
+      <button id="moreSpeakers" hidden>Show speakers</button>
+    </div>
+    <h3 id="countLabel">German counting</h3>
+    <div id="voiceOptions" class="soundChoices" role="group" aria-labelledby="countLabel"></div>
+    <form id="tryScore">
+      <label for="sampleScore">Try a score</label>
+      <input id="sampleScore" type="number" min="0" max="9007199254740991" required value="21" inputmode="numeric">
+      <button id="playScore"><i data-icon="play"></i>Play</button>
+    </form>
+    <h3 id="handLabel">Hand call</h3>
+    <div id="handOptions" class="soundChoices" role="group" aria-labelledby="handLabel"></div>
+    <div class="row groinHead">
+      <h3 id="groinLabel">Groin hit · Random</h3>
+      <button id="compareGroin" title="Preview all four reactions in order"><i data-icon="play"></i>Compare</button>
+    </div>
+    <div id="groinOptions" class="soundChoices" role="group" aria-labelledby="groinLabel"></div>
+    <h3>Other sounds</h3>
+    <div class="soundGrid">
+      <button data-sound="floor"><i data-icon="play"></i>Floor · Mann!</button>
+      <button data-sound="ceiling"><i data-icon="play"></i>Ceiling · Gong</button>
+      <button data-sound="face"><i data-icon="play"></i>Face · Birds</button>
+    </div>
+    <div class="listen">
+      <button id="playAll" class="primary"><i data-icon="play"></i><span>Play all</span></button>
+      <small id="playing" role="status"></small>
+    </div>
+  </dialog>
+  <dialog id="recordPanel">
+    <button class="close" aria-label="Close"><i data-icon="x"></i></button>
+    <h2>Record a session</h2>
+    <p>Get everyone’s agreement first. The clip includes the score and all camera views, including phones that join later. Each camera label shows the frame delay in milliseconds. No microphone audio is recorded.</p>
+    <p>The video downloads to this laptop when you stop or after five minutes. Keep this tab open. Nothing is uploaded.</p>
+    <p id="recordNote" role="status"></p>
+    <button id="recordStart" class="primary"><i data-icon="circle-dot"></i>Start recording</button>
+  </dialog>
+  <div id="toast" role="status" hidden></div>
+</body>
+</html>

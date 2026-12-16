@@ -1,0 +1,51 @@
+Jonglage · German audio
+
+Hand calls
+
+hand.mp3 — “Hand! Alter!!”
+hand-short.mp3 — “Hand!”
+  Both are edited sound effects. The vowel, nasal and room decay come
+  from the “Mann!” recording used for the floor call. The H and final
+  consonants are fragments of an earlier German Piper synthesis with
+  the Thorsten-Voice emotional model. The short version ends here.
+  https://huggingface.co/Thorsten-Voice/Piper
+
+  In the long version, “Alter” was assembled from individual sounds in
+  “mal”, “Lass” and “oder”, with pitch, timing and echo adjustments.
+  The source speaker did not say this phrase in the recordings.
+  https://www.myinstants.com/en/instant/gloockler-lass-mich-ausreden-82349/
+  https://www.myinstants.com/media/sounds/glockleeeer.mp3
+
+hand-frechheit.mp3 — “Eine Frechheit!”
+  A trimmed, level-matched excerpt of the original exclamation.
+  https://www.myinstants.com/en/instant/gloockler-eine-frechheit-69376/
+
+floor.mp3 — “Mann!”
+  From 3.681–4.345 seconds of the user-selected short
+  “Harald Glööckler MAN #shorts” by Alkbrenner.
+  https://www.youtube.com/shorts/3KfJXorlz1s
+
+  These show excerpts are for the local office soundboard. No
+  redistribution license for the original recordings has been verified.
+
+Counting voices
+
+count-jonas.mp3 — Jonas, Austrian German
+count-tanja.mp3 — Tanja, German
+count-christoph.mp3 — Christoph, German
+  Pre-rendered with Microsoft Edge German neural speech using edge-tts.
+  Only German number words were used as input. Each number was cut at
+  a pause in a spoken list, faded at its boundaries and level-matched.
+  The game plays the files locally and makes no speech service calls.
+  https://github.com/rany2/edge-tts
+
+count-recorded.mp3 — Recorded
+  Spoken numbers 1 to 100 from “Counting Numbers 1 to 100 in Easy German”
+  by Get Germanized, via Ramin’s German Numbers Trainer. The words were
+  trimmed, tempo-adjusted and level-matched. Larger hundreds combine
+  pieces of those recordings. Jonas supplies zero and the extra scale
+  words for thousands and above.
+  https://www.youtube.com/watch?v=auf82gOdh8A
+  https://github.com/rasadeghnasab/german-numbers-trainer
+  The trainer repository's MIT notice is included in numbers-license.txt.
+  Redistribution permission for the original video audio is unverified.
