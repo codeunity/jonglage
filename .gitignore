@@ -11,5 +11,6 @@ target/
 *.mp4
 /*.mp3
 /recordings/
+/mounts/
 .DS_Store
 Thumbs.db
