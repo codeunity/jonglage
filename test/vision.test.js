@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { Tracker } from '../public/vision.js'
 import { Referee } from '../public/referee.js'
 
@@ -22,11 +23,82 @@ function fixture() {
       if (x*x+y*y <= r*r) data[(cy+y)*width+cx+x] = color
     }
   }
-  return { fill,disk,frame:time => tracker.update({width,height},time) }
+  return { tracker,fill,disk,frame:time => tracker.update({width,height},time) }
 }
 
 // Packed little-endian RGBA.
 const cyan = 0xfff0b500, denim = 0xff523321, blue = 0xffe5a759
+
+const module = new WebAssembly.Module(readFileSync(new URL('../public/tracker.wasm',import.meta.url)))
+const detector = () => new WebAssembly.Instance(module).exports
+
+test('backlit teal fills out an existing ball silhouette but cannot create a ball on its own', () => {
+  for (const wasm of [null,detector()]) {
+    const {tracker,disk,fill,frame} = fixture()
+    tracker.wasm = wasm
+    const shadow = 0xff151d04, dimBlue = 0xff2e2a08
+    fill(0xffffffff)
+    disk(240,110,11,shadow)
+    assert.equal(frame(0),null)
+    disk(240,110,6,dimBlue)
+    const ball = frame(33)
+    assert.equal(ball.r*480,11.5)
+    assert.equal(tracker.engine,wasm ? 'Rust/Wasm' : 'JavaScript')
+
+    // A small blue highlight in a long, dark fold is not a new ball.
+    tracker.reset()
+    fill(0xffffffff)
+    for (let y=80;y<=140;y++) disk(240,y,6,shadow)
+    disk(240,110,4,dimBlue)
+    assert.equal(frame(66),null)
+  }
+})
+
+test('Rust detects the same ball through a late load, denim, a merged background and a lost frame', () => {
+  const native = fixture(), fallback = fixture()
+  let memory
+  for (let i=0;i<80;i++) {
+    // Load while the ball is parked. Persistence must transfer to the new engine.
+    if (i===13) native.tracker.wasm = detector()
+    for (const {fill,disk} of [native,fallback]) {
+      fill(i>35 && i<46 ? blue : 0xff333333)
+      disk(150,145,35,denim)
+      disk(150,145,7,cyan)
+      if (i!==33) disk(240,Math.round(155+50*Math.cos(Math.max(0,i-24)/5)),7,cyan)
+    }
+    const ball = native.frame(i*33), expected = fallback.frame(i*33)
+    assert.deepEqual(ball,expected)
+    if (i>=13) {
+      assert.equal(native.tracker.engine,'Rust/Wasm')
+      memory ??= native.tracker.wasm.memory.buffer
+      assert.equal(native.tracker.wasm.memory.buffer,memory)
+    }
+    if (i===16) assert.equal(native.tracker.last.stationary,true)
+  }
+  assert.ok(native.tracker.frameMs >= native.tracker.computeMs)
+})
+
+test('Wasm cameras have independent memory across a phone rotation and can fall back on the same frame', () => {
+  const {tracker,disk,fill,frame} = fixture()
+  tracker.wasm = detector()
+  const other = fixture()
+  other.tracker.wasm = detector()
+  fill(0xff333333)
+  disk(150,145,7,cyan)
+  assert.ok(frame(0))
+  assert.equal(other.frame(0),null)
+  assert.notEqual(tracker.wasm.memory.buffer,other.tracker.wasm.memory.buffer)
+  fill(0xff333333)
+  assert.equal(tracker.update({width:270,height:480},33),null)
+  assert.equal(tracker.last,null)
+  assert.equal(tracker.engine,'Rust/Wasm')
+  assert.equal(tracker.persistence.length,272*482)
+  disk(150,145,7,cyan)
+  assert.ok(frame(66))
+  tracker.wasm = { detect() { throw new Error('test Wasm trap') } }
+  assert.ok(frame(99))
+  assert.equal(tracker.engine,'JavaScript')
+})
 
 test('standing up in blue clothing does not move a resting ball or start a round', () => {
   const { fill,disk,frame } = fixture()

@@ -30,6 +30,7 @@
             Rotate
           </button>
         </div>
+        <button id="dim" type="button" hidden>Dim &amp; lock controls</button>
         <small>Live video, ball and player positions go to the paired laptop over Wi-Fi. The laptop can record locally without audio. Keep this page open.</small>
       </div>
       <div id="preview">
@@ -50,5 +51,15 @@
       </div>
     </section>
   </main>
+  <dialog id="guard" aria-labelledby="guardTitle" aria-describedby="guardHelp">
+    <div>
+      <strong id="guardTitle">Controls locked</strong>
+      <p id="guardState" role="status"></p>
+      <p id="guardRecording" hidden>Recording on laptop</p>
+      <p id="guardHelp">Leave this page open. The power button pauses the camera.</p>
+      <p id="guardWake" role="status"></p>
+      <button id="unlock" type="button">Unlock controls</button>
+    </div>
+  </dialog>
 </body>
 </html>

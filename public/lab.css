@@ -1,0 +1,74 @@
+#openLab{background:#1b2b38;border-color:#76c2fc3b;color:#e3f5ff;grid-column:2}
+#openLab i{color:#69d7ff}
+#ballSignal{color:#74d7fa;font-variant-numeric:tabular-nums;font-size:12px}
+#ballSignal:empty{display:none}
+#lab{width:min(1120px,96vw);padding:0;max-height:94dvh;overflow:auto}
+/* The live camera tiles keep moving behind the 3D view. Avoid a full-window
+   blur pass for every preview update while the scene is animating. */
+#lab::backdrop{background:#05090ee6;backdrop-filter:none}
+.labHead,.playback,.legend,.angles,.reading{display:flex;align-items:center;gap:10px}
+.labHead{padding:14px 20px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.labHead h2{flex:1}
+#labSource{max-width:52%;color:white;background:#202936;border:1px solid var(--line);padding:10px;font:inherit;font-size:14px;border-radius:8px}
+#lab .close{position:static;padding:7px}
+.studio{display:grid;grid-template-columns:minmax(0,1fr) 295px}
+.monitor{min-width:0;background:#10171e;padding-bottom:18px}
+.stage{position:relative;height:clamp(300px,54vh,590px);overflow:hidden}
+#space{display:block;width:100%;height:100%;touch-action:none;cursor:grab}
+#space:active{cursor:grabbing}
+.legend,.angles,#depthNote,#labMessage{position:absolute}
+.legend,#depthNote,#labMessage{pointer-events:none}
+.legend{left:16px;right:16px;top:15px;font-size:13px;font-weight:700;color:#e0eaf4;flex-wrap:wrap;row-gap:6px}
+#labMode{color:#ff994b;font-size:11px;letter-spacing:1.2px;text-transform:uppercase}
+#labAlignment{margin-left:auto;padding:5px 9px;border-radius:8px;background:#0b141fcd;color:#78dcff;font-size:12px;font-variant-numeric:tabular-nums}
+#labAlignment.pending{color:#ffc585}
+#labMessage{left:10%;width:80%;text-align:center;top:42%;font-size:15px;line-height:1.6;color:#e1e9f4}
+#depthNote{left:16px;bottom:19px;color:#c3d2e0;font-size:12px}
+.angles{right:12px;bottom:12px;gap:4px}
+.angles button,.playback button,#verdict button{background:#151e29d9;padding:8px 11px;font-size:13px}
+.angles button:hover,.playback button:hover,#verdict button:hover{background:#2b3846}
+.angles [aria-pressed=true],#verdict [aria-pressed=true]{color:#fff;border-color:#ff8a2c;background:#ff760d16}
+.playback{border-top:1px solid var(--line);border-bottom:1px solid var(--line);padding:12px 16px;gap:7px}
+#labBack,#labNext{font-size:23px;line-height:16px}
+#labPlay i{width:16px;height:16px}
+#labLive{color:#69d7ff}
+#scrub{flex:1;min-width:20px;accent-color:var(--accent);cursor:pointer}
+#labTime,#labStamp{font-size:13px;font-variant-numeric:tabular-nums;white-space:nowrap}
+#labTime{min-width:49px;text-align:center}
+#labTip,#labStats{margin:14px 19px 0;font-size:14px;line-height:1.5}
+#labTip{font-weight:bold;color:#f5f8fc}
+#labStats{margin-top:5px;font-size:13px;font-variant-numeric:tabular-nums;color:#afbdcc}
+.signals{border-left:1px solid var(--line);padding:22px;display:flex;flex-direction:column;gap:14px}
+.reading{justify-content:space-between;font-size:18px}
+#labReason,.signals small{color:#afbdcc;line-height:1.5;font-size:13px}
+#labReason{margin-top:-8px;min-height:39px}
+#meters{display:grid;gap:12px}
+.meter{display:grid;grid-template-columns:58px 1fr 40px;gap:8px;align-items:center;font-size:13px}
+.meter:first-child{padding-bottom:14px;border-bottom:1px solid var(--line)}
+.meter b{text-align:right;font-size:13px;font-variant-numeric:tabular-nums}
+.meter div{height:6px;border-radius:8px;overflow:hidden;background:#ffffff14}
+.meter span{display:block;height:100%;background:#ff872c;border-radius:8px}
+.meter:first-child span{background:#4fd4ff}
+#verdict{margin-top:auto;border-top:1px solid var(--line);padding-top:16px;display:grid;gap:10px;font-size:14px}
+#verdict .row{gap:7px}
+#verdict button{flex:1}
+@media(max-width:900px) and (min-width:611px){aside #views,aside #placeholder{grid-row:2/6}}
+@media(max-width:825px){
+  .studio{display:block}
+  .stage{height:clamp(270px,67vw,425px)}
+  .signals{border-left:0;border-top:1px solid var(--line);padding:18px;gap:11px}
+  #labReason{min-height:0}
+  #meters{gap:10px}
+}
+@media(max-width:510px){
+  .labHead{padding:10px;gap:6px}
+  .labHead h2{font-size:17px}
+  #labSource{font-size:12px;padding:8px 5px}
+  .playback{gap:3px;padding:10px 6px}
+  .playback button,.angles button{padding:7px}
+  #depthNote{font-size:11px;bottom:16px;left:8px;max-width:55%}
+  #labTip,#labStats{margin-inline:13px}
+  #labTime{font-size:12px;min-width:40px}
+  .legend{left:10px;right:10px;top:11px;font-size:12px;gap:6px}
+  #labAlignment{margin:0;font-size:11px}
+}

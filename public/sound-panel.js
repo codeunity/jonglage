@@ -1,6 +1,5 @@
 import { readSetting, writeSetting } from './settings.js'
 import { GameSound, handCalls, groinCalls } from './sound.js'
-import { voices } from './audio/voices.js'
 import { setupSpeakers } from './speakers.js'
 
 const el = id => document.getElementById(id)
@@ -16,21 +15,24 @@ export function setupSoundPanel(game,notify) {
   const refreshSpeakers = setupSpeakers(notify,stop)
   let current, restoreAudio
 
-  const choose = {
-    voice: id => game.setVoice(id),
-    hand: id => game.setHand(id)
-  }
+  const test = {button:el('testSpeaker'),numbers:[1,2,3]}
+  samples.push(test)
 
   try {
     const saved = JSON.parse(readSetting(preferences))
-    if (saved) for (const group of Object.keys(choose)) choose[group](saved[group])
+    game.setHand(saved?.hand)
+    if (saved && 'voice' in saved) saveHand()
   } catch { /* The choices still work without browser storage. */ }
 
+  function saveHand() {
+    try { writeSetting(preferences,JSON.stringify({hand:game.hand})) } catch {}
+  }
+
   function selected() {
-    for (const {button,group,voice,effect} of samples) {
-      if (choose[group]) button.setAttribute('aria-pressed',String((voice ?? effect) === game[group]))
+    for (const {button,group,effect} of samples) {
+      if (group === 'hand') button.setAttribute('aria-pressed',String(effect === game.hand))
     }
-    status.textContent = [voices[game.voice].name,handCalls[game.hand]].join(' · ')
+    status.textContent = 'Hand call · ' + handCalls[game.hand]
   }
 
   function stop() {
@@ -51,17 +53,16 @@ export function setupSoundPanel(game,notify) {
     const run = current = {}
     all.querySelector('span').textContent = 'Stop'
     let success = true
-    for (const {button,voice,numbers,effect} of queue) {
+    for (const {button,numbers,effect} of queue) {
       panel.querySelector('.playing')?.classList.remove('playing')
       button.classList.add('playing')
-      if (voice) preview.setVoice(voice)
       preview.unlock()
       for (const value of numbers ?? [null]) {
-        status.textContent = voice ? voices[voice].name + ' · ' + value : button.textContent
-        success = await (voice ? preview.count(value) : preview.playSample(effect))
+        status.textContent = numbers ? 'German count · ' + value : button.textContent
+        success = await (numbers ? preview.count(value) : preview.playSample(effect))
         if (run !== current) return
         if (!success) break
-        await wait(voice ? 140 : 240)
+        await wait(numbers ? 140 : 240)
         if (run !== current) return
       }
       if (!success) break
@@ -70,40 +71,28 @@ export function setupSoundPanel(game,notify) {
     if (!success) status.textContent = 'Could not play audio. Try again.'
   }
 
-  function choice(group, name, tone, demo) {
-    const button = document.createElement('button')
-    button.type = 'button'
-    button.append(document.createElement('i'),name)
-    if (tone) {
-      const label = document.createElement('small')
-      label.textContent = tone
-      button.append(label)
-    }
-    if (demo.voice) button.dataset.voice = demo.voice
-    else button.dataset.sound = demo.effect
-    el(group + 'Options').append(button)
-    const sample = {button,group,...demo}
-    samples.push(sample)
-    button.onclick = () => {
-      if (choose[group]) {
-        choose[group](demo.voice ?? demo.effect)
-        const {voice,hand} = game
-        try { writeSetting(preferences,JSON.stringify({voice,hand})) } catch {}
-        selected()
+  function addCalls(group,calls) {
+    for (const [effect,name] of Object.entries(calls)) {
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.append(document.createElement('i'),name)
+      button.dataset.sound = effect
+      el(group + 'Options').append(button)
+      const sample = {button,group,effect}
+      samples.push(sample)
+      button.onclick = () => {
+        if (group === 'hand') {
+          game.setHand(effect)
+          saveHand()
+          selected()
+        }
+        play([sample])
       }
-      play([sample])
     }
   }
 
-  for (const [voice,{name,tone}] of Object.entries(voices)) {
-    choice('voice',name,tone,{voice,numbers:[1,2,3]})
-  }
-  for (const [effect,name] of Object.entries(handCalls)) {
-    choice('hand',name,null,{effect})
-  }
-  for (const [effect,name] of Object.entries(groinCalls)) {
-    choice('groin',name,null,{effect})
-  }
+  addCalls('hand',handCalls)
+  addCalls('groin',groinCalls)
   for (const button of panel.querySelectorAll('.soundGrid [data-sound]')) {
     const demo = {button,effect:button.dataset.sound}
     samples.push(demo)
@@ -111,10 +100,9 @@ export function setupSoundPanel(game,notify) {
   }
   el('tryScore').onsubmit = event => {
     event.preventDefault()
-    play([{button:el('playScore'),voice:game.voice,numbers:[el('sampleScore').valueAsNumber]}])
+    play([{button:el('playScore'),numbers:[el('sampleScore').valueAsNumber]}])
   }
-  const test = el('testSpeaker')
-  test.onclick = () => play([{button:test,voice:game.voice,numbers:[1,2,3]}])
+  test.button.onclick = () => play([test])
   el('compareGroin').onclick = () => play(samples.filter(s => s.group === 'groin'))
   all.onclick = () => current ? stop() : play(samples)
   el('effects').onclick = () => {

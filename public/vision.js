@@ -1,6 +1,14 @@
 // Work in pixels at a bounded resolution. Only the public result uses fractions.
 const FRAME_EDGE = 480
 const MAX_GAP_MS = 205
+// Compile once per page. Every camera gets private scratch buffers. The JS
+// detector remains available during loading and on browsers blocking Wasm.
+let compiled
+async function loadDetector() {
+  const file = await fetch(new URL('./tracker.wasm',import.meta.url))
+  if (!file.ok) throw new Error('Tracker unavailable')
+  return WebAssembly.compile(await file.arrayBuffer())
+}
 const rim = Array.from({length: 20}, (_, i) => {
   const angle = 2 * Math.PI * i / 20
   return [Math.cos(angle), Math.sin(angle)]
@@ -23,8 +31,13 @@ export class Tracker {
     this.context = this.canvas.getContext('2d', { willReadFrequently: true })
     // The office ball reads as saturated cyan-blue under both daylight and LEDs.
     this.color = { hue: initialHue, tolerance: 16, saturation: .54, core: .72 }
+    this.ready = (compiled ??= loadDetector())
+      .then(module => { this.wasm = new WebAssembly.Instance(module).exports })
+      .catch(() => { this.wasm = null })
     this.reset()
   }
+
+  get engine() { return this.wasm ? 'Rust/Wasm' : 'JavaScript' }
 
   reset(keepTarget = false) {
     // Keep the lock across rounds, clear all motion history.
@@ -46,18 +59,28 @@ export class Tracker {
     const height = video.videoHeight ?? video.height
     if (!width || !height) return null
     const scale = Math.min(1, FRAME_EDGE / Math.max(width, height))
-    const w = Math.round(width * scale)
-    const h = Math.round(height * scale)
-    if (w !== this.canvas.width || h !== this.canvas.height || !this.mask) {
+    const w = Math.max(1,Math.round(width * scale))
+    const h = Math.max(1,Math.round(height * scale))
+    if (w !== this.canvas.width || h !== this.canvas.height || !this.persistence) {
       this.canvas.width = w
       this.canvas.height = h
-      // The zero border lets the flood fill check neighbors without edge tests.
-      this.mask = new Uint8Array((w + 2) * (h + 2))
-      this.strong = new Uint8Array(this.mask.length)
-      this.persistence = new Uint8Array(this.mask.length)
-      this.queue = new Int32Array(w * h)
-      this.neighbors = [-1, 1, -(w + 2), w + 2]
+      this.persistence = this.rgba = this.mask = null
       this.reset()
+    }
+    if (this.wasm && !this.rgba) {
+      try {
+        const { resize, memory, persistence, result } = this.wasm
+        // resize may grow linear memory. Take views only after it returns.
+        const address = resize(w,h)
+        const ages = new Uint8Array(memory.buffer,persistence(),(w+2)*(h+2))
+        if (this.persistence) ages.set(this.persistence)
+        this.rgba = new Uint8Array(memory.buffer,address,w*h*4)
+        this.result = new Float64Array(memory.buffer,result(),6)
+        this.persistence = ages
+        this.mask = this.strong = this.queue = null
+      } catch {
+        this.wasm = this.rgba = this.result = null
+      }
     }
     this.context.drawImage(video, 0, 0, w, h)
     return this.context.getImageData(0, 0, w, h).data
@@ -66,6 +89,7 @@ export class Tracker {
   segment(pixels) {
     const { width, height } = this.canvas
     const color = this.color
+    const cyan = color.hue-color.tolerance > 140 && color.hue+color.tolerance < 240
     let pixel = 0
     for (let y = 1; y <= height; y++) {
       let index = y * (width + 2) + 1
@@ -73,13 +97,16 @@ export class Tracker {
         const red = pixels[pixel], green = pixels[pixel + 1], blue = pixels[pixel + 2]
         const high = Math.max(red, green, blue)
         const range = high - Math.min(red, green, blue)
-        if (high < 34 || range < high * color.saturation) continue
+        if (high < 17 || range < high * .48) continue
         const angle = hue(red, green, blue, high, range)
-        if (hueDistance(angle, color.hue) <= color.tolerance) {
-          // Keep dim edges, but require a cluster of strongly colored pixels
-          // inside a new target. Denim often matches the hue alone.
-          this.mask[index] = range >= high * color.core ? 2 : 1
-        }
+        // Backlighting turns part of the ball dark teal. Let those pixels
+        // complete a silhouette, but don't let a shadow acquire a lock.
+        const dim = cyan && high < 110
+        const teal = dim && angle <= color.hue-4 && angle >= color.hue-color.tolerance-20
+        const normal = hueDistance(angle,color.hue) <= color.tolerance
+        if (!teal && (!normal || high < 34 || range < high*color.saturation)) continue
+        const core = dim && (this.last || teal) ? .67 : color.core
+        this.mask[index] = normal && high >= 34 && range >= high*core ? 2 : 1
       }
     }
   }
@@ -146,10 +173,12 @@ export class Tracker {
       const fill = size / (w * h)
       const moving = last && !last.stationary
       if (mask === this.strong && (aspect < .72 || fill < .56 || size < 25)) continue
-      if (aspect < (moving ? .4 : core > size*.45 ? .53 : .64) || fill < .42 ||
+      if (aspect < (moving ? .4 : core > size*.45 ? .53 : .64) || fill < (last ? .42 : .55) ||
           (fill > .96 && size > 32) || Math.max(w, h) > Math.min(width, height) * .32) continue
       const x = (left + right + 1) / 2, y = (top + bottom + 1) / 2
       const r = (w + h) / 4
+      // A tiny saturated fold on dark socks can resemble the core of a ball.
+      if (!last && mask === this.strong && pixels[(Math.floor(y)*width+Math.floor(x))*4+2] < 70) continue
       const nearLast = last && Math.hypot(x - last.x, y - last.y) < last.r * 1.5
       if (core / size < (moving || nearLast ? .08 : .27)) continue
       // In an auxiliary camera a distant ball may span only six pixels.
@@ -237,10 +266,29 @@ export class Tracker {
     return true
   }
 
-  update(video, nowMs = performance.now()) {
-    const pixels = this.frame(video)
-    if (!pixels) return null
-    if (this.last && (nowMs - this.last.time > MAX_GAP_MS || nowMs < this.last.time)) this.reset()
+  detect(pixels, nowMs) {
+    if (this.wasm) {
+      const { last, color } = this
+      const dt = last ? nowMs - last.time : 0
+      try {
+        this.rgba.set(pixels)
+        if (!this.wasm.detect(color.hue,color.tolerance,color.saturation,color.core,
+          last?.x ?? 0,last?.y ?? 0,last?.r ?? 0,!!last?.stationary,this.vx*dt,this.vy*dt,dt)) return null
+        const [x,y,r,confidence,stationary,priority] = this.result
+        return { x,y,r,confidence,time:nowMs,stationary:!!stationary,priority }
+      } catch {
+        // A runtime error must not take down the camera or its preview.
+        this.wasm = this.rgba = this.result = this.persistence = null
+      }
+    }
+    if (!this.mask) {
+      const { width:w, height:h } = this.canvas
+      this.mask = new Uint8Array((w+2)*(h+2))
+      this.strong = new Uint8Array(this.mask.length)
+      this.persistence = new Uint8Array(this.mask.length)
+      this.queue = new Int32Array(w*h)
+      this.neighbors = [-1, 1, -(w + 2), w + 2]
+    }
     this.segment(pixels)
     let strongCount = 0
     for (let i = 0; i < this.mask.length; i++) {
@@ -251,8 +299,21 @@ export class Tracker {
     }
     // When the rim merges with a broad patch of blue, the more saturated
     // center can still be isolated. Skip this pass on clear frames.
-    const ball = this.locate(nowMs,pixels) || (strongCount >= 25 && this.locate(nowMs,pixels,this.strong))
+    return this.locate(nowMs,pixels) || (strongCount >= 25 && this.locate(nowMs,pixels,this.strong))
+  }
 
+  update(video, nowMs = performance.now()) {
+    const start = performance.now()
+    const pixels = this.frame(video)
+    if (!pixels) return null
+    if (this.last && (nowMs - this.last.time > MAX_GAP_MS || nowMs < this.last.time)) this.reset()
+    const computing = performance.now()
+    const ball = this.detect(pixels,nowMs)
+    const end = performance.now()
+    // Smoothed wall time includes missed detections as well as tracked frames.
+    const alpha = this.frameMs == null ? 1 : .08
+    this.frameMs = (this.frameMs ?? 0)*(1-alpha) + (end-start)*alpha
+    this.computeMs = (this.computeMs ?? 0)*(1-alpha) + (end-computing)*alpha
     if (!ball) return null
     const { width, height } = this.canvas
     const hit = this.observe(ball)

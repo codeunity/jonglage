@@ -170,7 +170,7 @@ body.focus #score.wide{font-size:min(18cqw,38vh)}
 #record i{width:16px;height:16px}
 #record.recording{background:#5b2029;color:#fff;border-color:#e87982}
 #record.recording i{color:#ff737a}
-#recordStart{margin:18px auto 0}
+#recordStart,#saveTracking{margin:18px auto 0}
 #effects{color:white;gap:7px}
 #effects i{color:var(--accent)}
 #soundPanel{width:min(558px,94vw);padding:24px;max-height:92dvh;overflow:auto}
@@ -190,10 +190,9 @@ body.focus #score.wide{font-size:min(18cqw,38vh)}
 #compareGroin:hover{background:#ff760d16}
 #compareGroin i{width:14px;height:14px}
 .soundChoices,.soundGrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
-#voiceOptions,#groinOptions{grid-template-columns:repeat(4,minmax(0,1fr))}
+#groinOptions{grid-template-columns:repeat(4,minmax(0,1fr))}
 .soundChoices button{flex-direction:column;gap:5px;padding:12px 4px;font-size:14px}
 .soundChoices i{--icon:url(/icons/play.svg);width:18px;height:18px;margin-bottom:3px}
-.soundChoices small{font-weight:400;font-size:13px}
 .soundChoices [aria-pressed=true]{border-color:var(--accent);background:#ff760d16}
 .soundChoices [aria-pressed=true] i{--icon:url(/icons/check.svg);color:#ff923f}
 #soundPanel button.playing{background:#472913;color:#ffb379;border-color:#ff994b}
@@ -225,10 +224,8 @@ body.focus #score.wide{font-size:min(18cqw,38vh)}
   .speakerAccess{flex-wrap:wrap;gap:5px}
   .listen{bottom:-20px}
   #playing{font-size:12px}
-  #voiceOptions,#groinOptions{grid-template-columns:repeat(2,minmax(0,1fr))}
+  #groinOptions{grid-template-columns:repeat(2,minmax(0,1fr))}
   .soundChoices button{font-size:13px;padding-block:9px}
-  #voiceOptions button{display:grid;grid-template-columns:auto auto;column-gap:8px;row-gap:2px}
-  #voiceOptions i{grid-row:span 2}
   .soundGrid button{flex-direction:column;font-size:13px;padding:9px 3px;gap:5px}
   .soundGrid i{width:14px;height:14px}
   #playAll{min-width:110px}

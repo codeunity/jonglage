@@ -6,8 +6,8 @@ async function start() {
   model.detect(new ImageData(16, 16))
   self.onmessage = ({ data }) => {
     try {
-      const { landmarks } = model.detect(data.frame)
-      self.postMessage({ landmarks, time: data.time, generation: data.generation })
+      const { landmarks, worldLandmarks } = model.detect(data.frame)
+      self.postMessage({ landmarks, worldLandmarks, time: data.time, generation: data.generation })
     } catch (error) {
       self.postMessage({ error: error.message || String(error) })
     }

@@ -21,11 +21,17 @@ function shirtColor(ctx, x, y, scale) {
   })
 }
 
-function detections(poses, ctx) {
+function detections(poses, ctx, world) {
   const { width, height } = ctx.canvas
   const people = []
-  for (const pose of poses) {
+  for (const [index,pose] of poses.entries()) {
     const landmarks = pose.map(landmark)
+    // Signed metres relative to the hips, not distance from the lens.
+    const body = world?.[index]
+    if (body) landmarks.forEach((point,i) => {
+      const z = body[i]?.z
+      if (Number.isFinite(z) && Math.abs(z) <= 3) point.z = Math.round(z*1000)/1000
+    })
     const [a, b, c, d] = [11, 12, 23, 24].map(i => pose[i])
     if (Math.max(a.visibility, b.visibility) < .3 || Math.max(c.visibility, d.visibility) < .3) continue
     // Measure torso size in pixels so portrait and landscape use the same gates.
@@ -37,6 +43,7 @@ function detections(poses, ctx) {
     if (people.some(p => Math.hypot(p.x - x, p.y - y) < .28 * Math.min(scale, p.scale))) continue
     const shirt = shirtColor(ctx, sx * .6 + hx * .4, sy * .6 + hy * .4, scale)
     people.push({ x, y, scale, landmarks, shirt })
+    if (people.length === 6) break
   }
   return people
 }
@@ -54,8 +61,35 @@ function matchCost(track, person, time) {
   return distance + sizeChange * .7 + Math.min(color / 200, .85) + elapsed / 1800
 }
 
+// The detector downsamples to a square. Split wide frames across CPU workers
+// so distant players survive that reduction. Reproject before matching IDs.
+export function poseTiles(w,h,parallel) {
+  if (!parallel || w < h*1.4) return [{left:0,width:w}]
+  const width = Math.round(w*.625)
+  return [{left:0,width},{left:w-width,width}]
+}
+
+export function mergeTiles(tiles,w) {
+  const people = []
+  for (const {left,width,landmarks,worldLandmarks} of tiles) {
+    for (const [i,points] of landmarks.entries()) {
+      const centre = (points[11].x+points[12].x+points[23].x+points[24].x)/4
+      if ((left && centre < .07) || (left+width < w && centre > .93)) continue
+      // A projected joint outside the crop was never observed, even if it
+      // lands within the full image after converting coordinates.
+      const pose = points.map(p => ({...p,x:(left+p.x*width)/w,
+        visibility:p.x<0 || p.x>1 ? 0 : p.visibility}))
+      people.push({pose,world:worldLandmarks?.[i],edge:Math.abs(centre-.5)})
+    }
+  }
+  people.sort((a,b) => a.edge-b.edge)
+  return {landmarks:people.map(p=>p.pose),worldLandmarks:people.map(p=>p.world)}
+}
+
 export class PoseTracker {
-  constructor({ onStatus = () => {}, onResult = () => {} } = {}) {
+  constructor({ onStatus = () => {}, onResult = () => {}, parallel = false } = {}) {
+    this.parallel = parallel
+    this.workers = []
     this.onStatus = onStatus
     this.onResult = onResult
     this.state = 'stopped'
@@ -69,12 +103,12 @@ export class PoseTracker {
     this.generation++
     this.tracks = []
     this.nextFrame = -Infinity
+    this.ms = this.fps = this.lastPose = 0
   }
 
   stop() {
     this.reset()
-    this.worker?.terminate()
-    this.worker = null
+    this.closeWorkers()
     this.loading = null
     this.model?.close()
     this.model = null
@@ -88,32 +122,48 @@ export class PoseTracker {
     this.onStatus(state, detail)
   }
 
+  closeWorkers() {
+    this.workers.forEach(worker => worker.terminate())
+    this.workers = []
+    this.parts = null
+    this.busy = false
+  }
+
   start() {
     this.status('loading')
     if (typeof Worker === 'undefined' || typeof OffscreenCanvas === 'undefined') return this.fallback()
-    let worker
+    const count = this.parallel && navigator.hardwareConcurrency >= 6 ? 2 : 1
+    let ready = 0
     try {
-      worker = new Worker(new URL('./pose-worker.js', import.meta.url))
-    } catch {
-      return this.fallback()
-    }
-    this.worker = worker
-    worker.onerror = worker.onmessageerror = () => {
-      if (worker === this.worker) this.fallback()
-    }
-    worker.onmessage = ({ data }) => {
-      if (worker !== this.worker) return
-      if (data.error) return this.fallback()
-      if (data.ready) return this.status('ready')
-      this.busy = false
-      if (data.generation === this.generation) this.result(data.landmarks, data.time)
-    }
+      for (let i=0; i<count; i++) {
+        const worker = new Worker(new URL('./pose-worker.js', import.meta.url))
+        this.workers.push(worker)
+        worker.onerror = worker.onmessageerror = () => {
+          if (worker === this.workers[i]) this.fallback()
+        }
+        worker.onmessage = ({ data }) => {
+          if (worker !== this.workers[i]) return
+          if (data.error) return this.fallback()
+          if (data.ready) {
+            if (++ready === count) this.status('ready')
+            return
+          }
+          Object.assign(this.parts[i],data)
+          if (this.parts.some(tile => !tile.landmarks)) return
+          this.busy = false
+          if (data.generation !== this.generation) return
+          const {landmarks,worldLandmarks} = this.parts.length === 1 ?
+            data : mergeTiles(this.parts,this.ctx.canvas.width)
+          this.parts = null
+          this.result(landmarks, data.time, worldLandmarks)
+        }
+      }
+    } catch { this.fallback() }
   }
 
   // Older browsers can run the same model on the main thread at a lower rate.
   async fallback() {
-    this.worker?.terminate()
-    this.worker = null
+    this.closeWorkers()
     this.busy = false
     if (this.state !== 'loading') this.status('loading')
     const loading = import('./pose-model.js').then(module => module.loadModel())
@@ -144,29 +194,41 @@ export class PoseTracker {
       canvas.width = w
       canvas.height = h
     }
-    this.nextFrame = time + (this.worker ? 76 : 160)
+    this.nextFrame = time + (this.workers.length ? 76 : 160)
+    this.started = performance.now()
     let poses
     try {
       this.ctx.drawImage(source, 0, 0, w, h)
-      const frame = this.ctx.getImageData(0, 0, w, h)
-      if (this.worker) {
-        // Never queue frames. Keep the corresponding canvas for shirt sampling.
+      if (this.workers.length) {
+        // A slow worker can only hold one frame. Never queue stale video.
         this.busy = true
-        this.worker.postMessage({ frame, time, generation: this.generation }, [frame.data.buffer])
+        this.parts = poseTiles(w,h,this.workers.length > 1)
+        this.parts.forEach(({left,width},i) => {
+          const frame = this.ctx.getImageData(left,0,width,h)
+          this.workers[i].postMessage({ frame, time, generation: this.generation }, [frame.data.buffer])
+        })
         return
       }
-      poses = this.model.detect(frame).landmarks
+      poses = this.model.detect(this.ctx.getImageData(0,0,w,h))
     } catch (error) {
       // A stream can lose its current frame during a camera switch.
       if (!this.busy && error.name === 'InvalidStateError') return
-      if (this.worker) return this.fallback()
+      if (this.workers.length) return this.fallback()
       return this.status('error', error.message || String(error))
     }
-    this.result(poses, time)
+    this.result(poses.landmarks, time, poses.worldLandmarks)
   }
 
-  result(poses, time) {
-    const people = detections(poses, this.ctx)
+  result(poses, time, world) {
+    const now = performance.now()
+    const duration = now-this.started
+    this.ms = this.ms ? .85*this.ms+.15*duration : duration
+    if (this.lastPose && now > this.lastPose) {
+      const rate = 1000/(now-this.lastPose)
+      this.fps = this.fps ? .8*this.fps+.2*rate : rate
+    }
+    this.lastPose = now
+    const people = detections(poses, this.ctx, world)
     this.tracks = this.tracks.filter(t => time >= t.time && time - t.time < 1250)
     // Detection order changes even with little movement. Assign one-to-one
     // using predicted position, size and shirt color, keeping IDs through gaps.

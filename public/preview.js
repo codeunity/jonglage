@@ -14,7 +14,12 @@ export function previewFrame(jpeg, epoch, capturedAt, ball) {
     header.setUint16(24, Math.round(ball.y * 65535))
     header.setUint16(26, Math.round(ball.r * 65535))
   }
-  return new Blob([header, jpeg.slice(2)], { type: 'image/jpeg' })
+  // Materialize the bytes before sending. A queued Blob read can otherwise
+  // block every subsequent frame on mobile browsers.
+  const frame = new Uint8Array(headerSize+jpeg.byteLength-2)
+  frame.set(new Uint8Array(header.buffer))
+  frame.set(jpeg.subarray(2),headerSize)
+  return frame
 }
 
 export async function previewInfo(jpeg) {
@@ -43,12 +48,30 @@ export class Preview {
     url.searchParams.set('id', id)
     const socket = new WebSocket(url)
     this.socket = socket
+    this.tracking = tracking
+    this.id = id
+    this.activity = performance.now()
+    socket.onopen = () => {
+      if (this.socket === socket) this.activity = performance.now()
+    }
     socket.onmessage = event => {
-      if (this.socket === socket && tracking.readyState === WebSocket.OPEN) this.receive?.(event.data)
+      if (this.socket !== socket || tracking.readyState !== WebSocket.OPEN) return
+      this.activity = performance.now()
+      this.receive?.(event.data)
     }
     socket.onclose = event => {
-      if (this.socket !== socket || event.code === 4409 || event.code === 4401) return
-      this.retry = setTimeout(() => this.open(tracking, id), 1500)
+      if (this.socket !== socket || event.code === 4401) return
+      this.retry = setTimeout(() => this.open(tracking, id), 750)
+    }
+  }
+
+  // Only check the image stream while fresh tracking proves its owner is alive.
+  check(now) {
+    const channel = this.socket
+    if (!channel || this.tracking.readyState !== WebSocket.OPEN) return
+    const limit = channel.readyState === WebSocket.CONNECTING ? 6000 : 3200
+    if (channel.readyState <= WebSocket.OPEN && now-this.activity > limit) {
+      this.open(this.tracking,this.id)
     }
   }
 

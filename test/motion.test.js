@@ -1,10 +1,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { hiddenImpact, rebound } from '../public/motion.js'
+import { hiddenImpact, returningImpact, rebound } from '../public/motion.js'
 import { Referee } from '../public/referee.js'
 import { tossTime } from '../public/vision.js'
 
 const point = (time,x,y) => ({time,x,y,r:.02,confidence:1})
+
+test('a kick first visible at the bottom of a gap needs a plausible approach and departure', () => {
+  const path = [point(0,.5,.06),point(100,.55,.09),point(400,.7,.35),
+    point(450,.7,.28),point(550,.69,.1)]
+  assert.equal(returningImpact(path,1).time,400)
+  assert.equal(returningImpact(path.slice(0,4),1),null)
+  assert.equal(returningImpact(path.map((p,i)=>i<2 ? p : {...p,x:p.x-.4}),1),null)
+})
 
 test('a pass returns behind an obstruction, but a jump to another blue object is rejected', () => {
   const arc = [point(0,.39,.45),point(100,.48,.54),point(420,.5,.5),point(520,.4,.39)]

@@ -1,4 +1,4 @@
-import { voices } from './audio/voices.js'
+import { countCues } from './audio/counts.js'
 import { speaker } from './speakers.js'
 
 export const handCalls = {
@@ -17,23 +17,23 @@ const effects = ['floor','ceiling','face', ...Object.keys(handCalls), ...groinSa
 const samples = new Map()
 let context
 
-// The first 100 clips are whole words. Use "ein" before tausend and
-// "eine" before feminine scale nouns, keeping "eins" for a final one.
+// 0–99 are whole words, 100–108 are the hundreds, then "tausend" and "ein".
 export function spokenClips(value) {
   if (!Number.isSafeInteger(value) || value < 0) return []
+  // The recorded speaker has no words for millions or higher scales.
+  if (value >= 1_000_000) return Array.from(String(value),Number)
   if (value < 100) return [value]
   const clips = []
-  for (let scale = 0; value; scale++) {
-    const group = value % 1000
-    value = Math.floor(value/1000)
-    if (!group) continue
-    if (scale === 1) clips.unshift(109)
-    if (scale >= 2) clips.unshift(112 + 2*(scale-2) + Number(group !== 1))
-    const units = group % 100
-    if (units === 1 && scale) clips.unshift(scale === 1 ? 110 : 111)
-    else if (units) clips.unshift(units)
-    if (group >= 100) clips.unshift(99 + Math.floor(group/100))
+  function group(n, beforeThousand) {
+    if (n >= 100) clips.push(99 + Math.floor(n/100))
+    const units = n % 100
+    if (units) clips.push(beforeThousand && units === 1 ? 110 : units)
   }
+  if (value >= 1000) {
+    group(Math.floor(value/1000),true)
+    clips.push(109)
+  }
+  group(value % 1000,false)
   return clips
 }
 
@@ -107,7 +107,6 @@ class Channel {
 // Game and sound check share decoded samples, with independent playback.
 export class GameSound {
   enabled = true
-  voice = 'recorded'
   hand = 'hand-frechheit'
   countId = 0
   numbers = new Channel()
@@ -122,14 +121,7 @@ export class GameSound {
       for (const effect of effects) load(effect)
     }
     if (context.state !== 'running') context.resume().catch(() => {})
-    load('count-' + this.voice)
-  }
-
-  setVoice(id) {
-    if (!Object.hasOwn(voices,id) || this.voice === id) return
-    this.stopCount()
-    this.voice = id
-    if (context && this.enabled) load('count-' + id)
+    load('count-recorded')
   }
 
   setHand(id) {
@@ -161,7 +153,21 @@ export class GameSound {
     const playing = this.numbers.current?.finished
     if (playing) await playing
     if (id !== this.countId) return false
-    return this.numbers.play('count-' + this.voice,.94,clips,voices[this.voice].cues)
+    return this.numbers.play('count-recorded',.94,clips,countCues)
+  }
+
+  lastFloorSound = -Infinity
+
+  // Reset speech even when a short failed launch or a late roll-in
+  // would otherwise repeat the same floor sound.
+  endRound(kind,now,score,manual=false,silent=false) {
+    this.stopCount()
+    if (!this.enabled || silent) return false
+    if (kind === 'floor') {
+      if (!manual && now-this.lastFloorSound < (score ? 5000 : 15000)) return false
+      this.lastFloorSound = now
+    }
+    return this.playSample(kind === 'hand' ? this.hand : kind)
   }
 
   effect(kind) {

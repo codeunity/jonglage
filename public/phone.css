@@ -75,7 +75,7 @@ video {
   font-size: 13px;
   pointer-events: none;
 }
-#status { bottom: 12px; display: grid; }
+#status { bottom: 12px; display: grid; max-width: calc(100% - 24px); box-sizing: border-box; }
 #players { color: #d3d3d3; }
 #diagnostics { top: 12px; font-variant-numeric: tabular-nums; }
 #recording {
@@ -110,6 +110,44 @@ video {
 }
 .actions { display: flex; gap: 8px; }
 #toggle { flex: 1; }
+#dim { color: #ffad6b; background: transparent; border-color: #ff760d66; }
+body:has(#guard[open]) { overflow: hidden; }
+#guard {
+  color: #9298a0;
+  background: transparent;
+  border: none;
+  padding: 18px;
+  max-width: min(360px, 96vw);
+  text-align: center;
+  font-size: 14px;
+  user-select: none;
+  -webkit-user-select: none;
+}
+#guard::backdrop { background: rgb(0 0 0 / 99%); touch-action: none; }
+#guardTitle { color: #b6b9bf; font-size: 18px; }
+#guardState { margin: 8px 0; }
+#guardState.live::before {
+  content: "";
+  display: inline-block;
+  background: #d47c35;
+  width: 7px;
+  height: 7px;
+  margin-right: 7px;
+  border-radius: 50%;
+}
+#guardRecording { color: #ff977e; font-weight: bold; margin-bottom: 8px; }
+#guardHelp, #guardWake { font-size: 13px; }
+#guardWake { margin-top: 5px; }
+#guardWake.warning { color: #ffc184; }
+#unlock {
+  touch-action: manipulation;
+  background: #0b0c0e;
+  color: #a7abb2;
+  margin-top: 18px;
+  padding-inline: 24px;
+  border-color: #43464a;
+}
+#unlock.confirm { color: #ffad6b; border-color: #ac6933; }
 #rotate { display: flex; gap: 6px; align-items: center; padding-inline: 12px; }
 button {
   cursor: pointer;

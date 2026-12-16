@@ -1,8 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { statSync } from 'node:fs'
+import { readdirSync, statSync } from 'node:fs'
 import { GameSound, handCalls, groinCalls, spokenClips } from '../public/sound.js'
-import { voices } from '../public/audio/voices.js'
+import { countCues } from '../public/audio/counts.js'
 
 test('German scores keep whole tens, hundreds and the correct form of eins', () => {
   for (let n = 0; n < 100; n++) assert.deepEqual(spokenClips(n),[n])
@@ -11,27 +11,22 @@ test('German scores keep whole tens, hundreds and the correct form of eins', () 
   assert.deepEqual(spokenClips(999),[108,99])
   assert.deepEqual(spokenClips(1001),[110,109,1])
   assert.deepEqual(spokenClips(101000),[100,110,109])
-  assert.deepEqual(spokenClips(1000001),[111,112,1])
-  assert.deepEqual(spokenClips(2000000),[2,113])
+  assert.deepEqual(spokenClips(999999),[108,99,109,108,99])
+  assert.deepEqual(spokenClips(1000001),[1,0,0,0,0,0,1])
+  assert.deepEqual(spokenClips(2000000),[2,0,0,0,0,0,0])
   for (const n of [-1,1.3,NaN,Number.MAX_SAFE_INTEGER+1]) assert.deepEqual(spokenClips(n),[])
 })
 
-test('all counting voices provide a full set of ordered clips', () => {
-  const maxClip = Math.max(...spokenClips(Number.MAX_SAFE_INTEGER))
-  assert.ok(Object.hasOwn(voices,new GameSound().voice))
-  for (const [voice,{cues}] of Object.entries(voices)) {
-    assert.equal(cues.length,maxClip+2)
-    assert.equal(cues[0],0)
-    assert.ok(cues.slice(1).every((time,i) => time > cues[i]))
-    assert.ok(statSync(new URL('../public/audio/count-' + voice + '.mp3',import.meta.url)).size > 0)
-  }
-})
-
-test('unknown selections keep the recorded count and chosen reactions', () => {
+test('only the recorded German voice is installed and used for scores', async () => {
+  const files = readdirSync(new URL('../public/audio/',import.meta.url))
+  assert.deepEqual(files.filter(name => name.startsWith('count-')),['count-recorded.mp3'])
+  assert.equal(countCues.length,112)
+  assert.equal(countCues[0],0)
+  assert.ok(countCues.slice(1).every((time,i) => time > countCues[i]))
   const game = new GameSound()
-  game.setVoice('stadium')
+  game.numbers.play = (name,volume,clips,cues) => ({name,clips,cues})
+  assert.deepEqual(await game.count(21),{name:'count-recorded',clips:[21],cues:countCues})
   game.setHand('missing')
-  assert.equal(game.voice,'recorded')
   assert.equal(game.hand,'hand-frechheit')
 })
 
@@ -46,7 +41,6 @@ test('live calls use the selection, sound check plays each clip independently', 
   assert.equal(game.effect('hand'),'hand-frechheit')
   game.setHand('hand-short')
   assert.equal(game.effect('hand'),'hand-short')
-  assert.equal(game.voice,'recorded')
 })
 
 test('each groin hit draws from four equal ranges and previews never reroll', t => {
@@ -62,6 +56,25 @@ test('each groin hit draws from four equal ranges and previews never reroll', t 
     assert.equal(game.effect('groin'),id)
   }
   assert.equal(draws.length,0)
+})
+
+test('late landings cancel counting and frequent drops do not spam the floor sample', () => {
+  const game = new GameSound()
+  const heard = []
+  game.effects.play = name => heard.push(name)
+  game.endRound('floor',1000,3)
+  game.endRound('floor',4200,2)
+  game.endRound('floor',12500,0)
+  assert.deepEqual(heard,['floor'])
+  let stopped=false
+  game.numbers.current={cancel(){stopped=true}}
+  game.endRound('floor',18000,4,false,true)
+  assert.ok(stopped)
+  assert.deepEqual(heard,['floor'])
+  game.endRound('floor',19200,1)
+  game.endRound('hand',20100,0)
+  game.endRound('floor',21500,0,true)
+  assert.deepEqual(heard,['floor','floor','hand-frechheit','floor'])
 })
 
 test('a fast run finishes the audible word, discards old scores and cancels speech on a foul', async () => {

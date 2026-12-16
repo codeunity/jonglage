@@ -1,3 +1,5 @@
+import { GRAVITY } from './motion.js'
+
 // The same pixel can be a nearby knee or a distant patch of floor.
 // Estimate support only near this ball, at a comparable apparent scale.
 // No position in the frame ends play on its own.
@@ -15,7 +17,8 @@ export class Floor {
 
   reset() {
     this.samples = []
-    this.lastRest = this.lastLoss = -Infinity
+    this.lastRest = this.lastLoss = this.lastDescent = -Infinity
+    this.blind = null
     this.airborne = false
   }
 
@@ -79,22 +82,63 @@ export class Floor {
     if (!ball || ball.confidence < .42) {
       // An occlusion alone is common. Only consider an exit following a
       // measured descent all the way to support or the bottom image edge.
-      if (!last || !this.airborne || now-last.time < 155 || now-last.time > 430 ||
+      if (!last || !this.airborne || now-last.time < 155 || now-last.time > 850 ||
           this.lastLoss === last.time) return null
-      const prior = this.samples.filter(p => p.time < last.time && last.time-p.time < 310)
-      const prev = prior.at(-1), r = last.r*aspect
+      const prior = this.samples.filter(p => p.time < last.time && last.time-p.time < 420)
+      const r = last.r*aspect
+      // Slow cameras can deliver the endpoint twice. Measure the final
+      // approach over real motion, without extrapolating across a long gap.
+      const prev = prior.findLast(p => last.time-p.time <= 215 && last.y-p.y > .45*r)
       const edge = last.y > 1-r*2.7
-      if (prior.length < 2 || last.y-prev.y < .45*r) return null
+      const level = this.height(last)
+      if (now-last.time > 430) {
+        // A foreground desk can hide the last part of a steep descent.
+        // Only infer a loss after a sustained absence, with two successive
+        // downward steps at consistent scale and a short path to the edge.
+        const a = prior.at(-2), b = prior.at(-1)
+        if (now-last.time < 600 || !a || last.y < .75 || last.time-a.time > 240 ||
+            b.y-a.y < r || last.y-b.y < r || last.y-a.y < 5*r ||
+            [a,b,last].some(p => p.confidence < .65 || ratio(p.r,last.r) < .75)) return null
+        const speed = (last.y-a.y)/(last.time-a.time)
+        if (last.y+speed*190 < (level ?? 1)-r) return null
+        this.lastLoss = last.time
+        return { time:last.time, lost:true, obscured:true }
+      }
+      if (this.blind && last.time-this.blind.time < 170 && this.samples.length >= 2 &&
+          last.confidence > .55 && level !== null && Math.abs(last.y-level) < 1.3*r) {
+        this.lastLoss = last.time
+        return { time:last.time, lost:true, hidden:true }
+      }
+      if (prior.length < 2 || !prev) return null
       const descent = edge ? this.samples.filter(s => last.time-s.time < 620) : prior
       if (last.y-Math.min(...descent.map(s => s.y)) < 3*r) return null
-      const level = this.height(last)
-      if (!edge && (level === null || last.y < level-Math.min(r*2,last.y-prev.y))) return null
+      if (!edge && (level === null || last.y < level-Math.min(r*2,last.y-prev.y))) {
+        // A fast descending ball can cross support between two sparse
+        // samples. Check that extrapolated travel *and* the slowing of the
+        // observed path agree, then require a loss, not an upward kick.
+        if (level === null || last.y < level-5.5*r || last.time-prev.time < 125) return null
+        const before = prior.findLast(p => p.time <= prev.time-65 && prev.time-p.time <= 170)
+        if (!before) return null
+        const dt = last.time-prev.time
+        const expected = prev.y+(prev.y-before.y)*dt/(prev.time-before.time) +
+          .5*r*GRAVITY*dt*(last.time-before.time)
+        if (expected < level || expected-last.y < 3*r) return null
+      }
       this.lastLoss = last.time
       return { time:last.time, lost:true }
     }
     const p = { ...ball, time:now }
     this.samples = this.samples.filter(s => now-s.time <= 1450)
-    if (last && now-last.time > 275) this.samples = []
+    if (last && now-last.time > 275) {
+      // A descent may pass behind a player before the ball is briefly
+      // visible again by the planted feet. Require a second low sighting
+      // and subsequent loss before declaring a hidden landing.
+      const r = p.r*aspect
+      this.blind = now-last.time < 650 && last.time-this.lastDescent <= 100 &&
+        p.y-last.y > 5*r && Math.abs(last.x-p.x) < 14*p.r &&
+        Math.abs(p.y-(this.height(p) ?? -1)) < 1.3*r ? p : null
+      this.samples = []
+    }
     this.samples.push(p)
     const r = p.r*aspect
     const fall = p.y-Math.min(...this.samples.map(s => s.y))
@@ -103,6 +147,7 @@ export class Floor {
     // A rolling ball can travel sideways and change depth. Look at its
     // vertical speed over time, including after a long gap behind furniture.
     const recent = this.samples.filter(s => now-s.time <= 420)
+    if (recent.length >= 3 && p.y-Math.min(...recent.map(s => s.y)) > 3*r) this.lastDescent = now
     if (recent.length < 4 || now-recent[0].time < 220 || now-this.lastRest < 500) return null
     const level = this.height(p)
     const settled = recent.filter(s => now-s.time <= 180)
@@ -115,12 +160,16 @@ export class Floor {
     const tail = recent.filter(s => now-s.time <= 330)
     if (tail.length < 3 || now-tail[0].time < 205 ||
         tail.some(s => Math.abs(s.y-p.y) > .84*r || ratio(s.r,p.r) < .68)) return null
-    const low = level === null ? p.y > .6 : p.y > level-2*r
-    if (!low) return null
     const rolling = Math.abs(p.x-tail[0].x) > p.r*1.8
-    if (level !== null || rolling || fall > 4*r) {
-      this.remember({ ...p, r:median(tail.map(s => s.r)), y:median(tail.map(s => s.y)) })
-    }
+    // A catch or the top of a very shallow pass can also appear motionless
+    // for several frames. Never train the floor on those pixels. Without
+    // nearby feet, look for a roll or a clear descent ending abruptly.
+    const approach = this.samples.filter(s => s.time < tail[0].time && tail[0].time-s.time <= 180)
+    const stopped = approach.length >= 2 && tail[0].y-Math.min(...approach.map(s => s.y)) > 3.5*r
+    if (level === null) {
+      if (p.y < .57 || (!rolling && !(stopped && fall > 4*r))) return null
+    } else if (p.y < level-2*r) return null
+    this.remember({ ...p, r:median(tail.map(s => s.r)), y:median(tail.map(s => s.y)) })
     if (!this.airborne || !(fall > 3*r || rolling || now-recent[0].time >= 345)) return null
     this.lastRest = now
     return { time:tail[0].time, resting:true }

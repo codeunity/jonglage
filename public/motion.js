@@ -1,5 +1,8 @@
 // Distances are in frame heights, time in milliseconds. Use ball radius
 // as the local length scale so a portrait feed can see the same motion.
+// 9.81 m/s² for a nominal 7 cm ball radius, in radii/ms².
+export const GRAVITY = .00014
+
 export function nearest(list, time, limit) {
   let answer = null
   for (const item of list) {
@@ -9,10 +12,72 @@ export function nearest(list, time, limit) {
   return answer
 }
 
-function continuous(a,b,aspect) {
+export function continuous(a,b,aspect) {
   const size = Math.max(a.r,b.r)
   return b.time-a.time <= 210 && Math.min(a.r,b.r) >= .53*size &&
     Math.hypot((b.x-a.x)*aspect,b.y-a.y) < size*aspect*(2.5+.125*(b.time-a.time))
+}
+
+// A ball that passes behind a player can first reappear at the bottom of
+// the arc. Require the projected descent to reach the new position and a
+// sustained departure. A lone blue patch after a gap is not a kick.
+export function returningImpact(path, aspect) {
+  const d = path.at(-1)
+  if (path.length < 5) return null
+  for (let i=path.length-3; i>=2 && d.time-path[i].time <= 230; i--) {
+    const b = path[i-1], c = path[i], gap = c.time-b.time
+    if (gap <= 210 || gap > 420 || d.time-c.time < 75) continue
+    const a = nearest(path.slice(0,i-1),b.time-105,65)
+    if (!a || !continuous(a,b,aspect) || !continuous(c,d,aspect)) continue
+    const r = (b.r+c.r)*aspect/2
+    if (Math.min(b.r,c.r) < .57*Math.max(b.r,c.r) ||
+        c.y-b.y < 4*r || c.y-d.y < 3*r || b.y-a.y < .45*r ||
+        path[i+1].y >= c.y || d.y >= path[i+1].y) continue
+    const dt = b.time-a.time
+    const x = b.x + (b.x-a.x)*gap/dt
+    const y = b.y + (b.y-a.y)*gap/dt + .5*GRAVITY*r*gap*(dt+gap)
+    if (Math.abs(x-c.x)*aspect > 5*r || y < c.y-3*r || y > c.y+14*r) continue
+    return { kind:'hit', time:c.time, point:c, bridge:true }
+  }
+  return null
+}
+
+// Estimate the change in vertical velocity at an overhead reversal. An
+// unimpeded ball also changes direction, but only at gravity's rate. Using
+// the local ball radius as a ruler makes this test work at different depths.
+// Allow for perspective, motion blur, air resistance and timing jitter.
+export function overheadImpact(path, aspect, people) {
+  const last = path.at(-1)
+  if (path.length < 4) return null
+  for (let i=path.length-2; i>=1 && last.time-path[i].time <= 180; i--) {
+    const b = path[i], prior = path[i-1]
+    if (b.y >= prior.y || b.y > path[i+1].y) continue
+    if (last.time-b.time < 55) continue
+    const a = nearest(path.slice(0,i),b.time-105,65)
+    if (!a || !continuous(a,b,aspect) || !continuous(b,last,aspect)) continue
+    const r = (a.r+2*b.r+last.r)*aspect/4
+    const up = (a.y-b.y)/(b.time-a.time), down = (last.y-b.y)/(last.time-b.time)
+    const gravity = r*GRAVITY
+    const duration = (last.time-a.time)/2
+    const excess = (up+down-gravity*duration)/r
+    if (excess < .015 || Math.min(up,down) < .011*r || Math.min(a.y-b.y,last.y-b.y) < .84*r) {
+      // Expose an ambiguous high arc in the replay without sounding a hit.
+      if (b.y < 3.5*r && last.time-b.time >= 120 && up > 0 && down > 0) {
+        return {kind:'apex', time:b.time, excess}
+      }
+      continue
+    }
+    // Inside the frame, one jump each way between otherwise frozen
+    // samples is too little to distinguish a ceiling from a chest pass.
+    const approach = path[path.indexOf(a)-1]
+    const sustained = (approach && continuous(approach,a,aspect) && approach.y-a.y > .6*r) ||
+      (last !== path[i+1] && last.y-path[i+1].y > .6*r)
+    const overhead = b.y < 5*r || sustained && people(b.time).some(p =>
+      p.scale > r*3 && p.scale < r*13 && Math.abs(p.shoulders.x-b.x*aspect) < 3*p.scale &&
+      b.y < p.shoulders.y-p.scale*.9)
+    if (overhead) return {kind:'ceiling', time:b.time, excess, launch:a.time}
+  }
+  return null
 }
 
 // Reconstruct one impact behind a leg or furniture. Extend the incoming
@@ -32,7 +97,7 @@ export function hiddenImpact(path, aspect) {
     const dx = (b.x-a.x)*aspect/before, ex = (d.x-c.x)*aspect/after
     const dy = (b.y-a.y)/before, ey = (d.y-c.y)/after
     const returns = dx*ex < 0 && Math.abs(dx-ex) > .016*r
-    const g = r*.00015
+    const g = r*GRAVITY
     const down = dy + g*before/2, up = -ey + g*after/2
     // A pass can strike a head or chest while barely changing height.
     // Intersect the two horizontal paths and check the independent
@@ -120,7 +185,8 @@ export function rebound(path, point, aspect, level) {
   const near = level !== null && Math.abs(level-point.y) < r*2.1
   const grounded = near && point.y >= level-.84*r
   const low = point.y > .69 || (level === null ? point.y > .59 : point.y > level-2*r)
-  const drained = span >= 125 && fall > r*4.8 && rise < fall*.67
+  const drained = rise < fall*.67 && ((span >= 125 && fall > r*4.8) ||
+    (near && span >= 95 && fall > r*3.5 && rise < r*3))
   const weak = !!(low && drained && !turned && (near || fall > 7*r || rise < 3.2*r))
   const saved = span >= 105 && rise > r*3 && (turned || rise > Math.max(4*r,fall*.9))
   return { fall, rise, weak, grounded, saved, near, turned, level, r, span }

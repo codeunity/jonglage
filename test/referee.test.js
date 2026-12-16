@@ -70,12 +70,117 @@ test('one point per change of player, even with late pose data and a second came
   assert.deepEqual(kinds(), ['count', 'repeat', 'count', 'count'])
 })
 
+test('a shared track distinguishes passes and repeats when different cameras see each kick', () => {
+  const {ref,views,observe,kinds} = round([1,1])
+  const queries = []
+  const link = {id:12,confidence:.92}
+  ref.resolvePlayer = (view,id,time) => {
+    queries.push([views.indexOf(view),id,time])
+    return link
+  }
+  // Both cameras happened to assign local ID 1 to different people.
+  // A later track replacement on the laptop still belongs to player 13.
+  for (const [t,i,id,shared] of [[100,0,1,12],[700,1,1,13],[1300,0,6,13]]) {
+    link.id = shared
+    observe(t,.7,.045,true,i)
+    views[i].pose([player(views[i],id)],t-60)
+    ref.flush(t+500)
+    assert.equal(ref.detection.player,shared)
+    assert.equal(ref.detection.identityConfidence,.92)
+  }
+  assert.deepEqual(queries,[[0,1,40],[1,1,640],[0,6,1240]])
+  assert.deepEqual(kinds(),['count','count','repeat'])
+})
+
+test('a direct kick on a phone beats the same bystander along the laptop flight path', () => {
+  const {ref,views:[front,side],observe,kinds} = round([1,1])
+  ref.resolvePlayer = view => ({id:view === front ? 1 : 2, confidence:.93})
+  front.pose([player(front)],100)
+  observe(100,.7,.045,true)
+  ref.flush(600)
+  front.pose([player(front)],700)
+  observe(620,.61,.045)
+  observe(700,.7,.045)
+  side.pose([player(side)],700)
+  observe(700,.7,.045,true,1)
+  ref.flush(1200)
+  assert.deepEqual(kinds(),['count','count'])
+  assert.equal(ref.detection.player,2)
+})
+
+test('weak, expired or estimated associations cannot establish a cross-camera pass', () => {
+  for (const reason of ['weak','estimated','old pose','interpolated impact','long gap','conflict']) {
+    const {ref,views,observe,kinds} = round([1,1,1])
+    ref.resolvePlayer = view => ({
+      id:views.indexOf(view)+1, confidence:reason==='weak' && view===views[1] ? .6 : .97,
+      estimated:reason==='estimated' && view===views[1]
+    })
+    views[0].pose([player(views[0])],100)
+    observe(100,.7,.045,true)
+    ref.flush(600)
+    const time = reason==='long gap' ? 3500 : 700
+    views[1].pose([player(views[1])],time-(reason==='old pose' ? 180 : 0))
+    if (reason==='interpolated impact') {
+      ref.queue(views[1],{kind:'hit',time,bridge:true,point:{x:.545,y:.7,r:.022,time}})
+    } else observe(time,.7,.045,true,1)
+    if (reason==='conflict') {
+      views[2].pose([player(views[2])],time)
+      observe(time,.7,.045,true,2)
+    }
+    ref.flush(time+500)
+    assert.deepEqual(kinds(),['count','unknown'],reason)
+  }
+})
+
+test('a shared ID change cannot split a stable track or merge two players seen together', () => {
+  for (const [next,dx,outcome] of [[2,0,'repeat'],[1,.3,'count']]) {
+    const {ref,views:[view],observe,kinds} = round([1,1])
+    ref.resolvePlayer = (v,id,time) => ({id:time===100 ? 1 : next,confidence:.99})
+    for (const time of [100,700]) {
+      view.pose([player(view,1),player(view,2,.8)],time)
+      observe(time,.7,.045+(time===100 ? 0 : dx),true)
+      ref.flush(time+500)
+    }
+    assert.deepEqual(kinds(),['count',outcome])
+    assert.equal(ref.detection.player,undefined)
+  }
+})
+
+test('a direct local repeat still counts as a repeat when that view loses its alignment', () => {
+  const {ref,views:[front,side],observe,kinds} = round([1,1])
+  ref.resolvePlayer = (view,id,time) => {
+    if (view === front && time > 100) return null
+    return {id:view === front ? 1 : 2, confidence:.95}
+  }
+  front.pose([player(front)],100)
+  observe(100,.7,.045,true)
+  ref.flush(600)
+  front.pose([player(front)],700)
+  side.pose([player(side)],700)
+  observe(700,.7,.045,true)
+  observe(700,.7,.045,true,1)
+  ref.flush(1200)
+  assert.deepEqual(kinds(),['count','repeat'])
+  assert.equal(ref.detection.player,undefined)
+})
+
 test('an ambiguous overlap never establishes a new player', () => {
   const { ref, views: [view], observe, kinds } = round()
   view.pose([player(view, 1), player(view, 2)], 100)
   observe(100, .7, .045, true)
   ref.flush(500)
   assert.deepEqual(kinds(), ['unknown'])
+})
+
+test('a stale anonymous impact cannot block subsequent identifiable passes', () => {
+  const { ref, views:[view], observe, kinds } = round([1])
+  ref.lastPlayer.set(view,{ id:null, ball:{x:.5,r:.022}, time:0, strength:.3 })
+  for (const [time,id,dx] of [[3000,1,0],[3600,1,0],[4200,2,.25]]) {
+    view.pose([player(view,id,.5+dx)],time)
+    observe(time,.7,dx+.045,true)
+    ref.flush(time+500)
+  }
+  assert.deepEqual(kinds(),['unknown','repeat','count'])
 })
 
 test('solo mode counts successive touches despite missing poses', () => {
@@ -324,4 +429,195 @@ test('a kick continuing in another view overrules a low, weak-looking return', (
   }
   ref.flush(800)
   assert.deepEqual(kinds(),['count'])
+})
+
+test('a late roll-in quietly closes the old round and cannot restart it across a second view', () => {
+  const {ref,observe,kinds,events} = round([1,1])
+  ref.onEvent = event => {
+    events.push(event)
+    if (event.kind === 'floor') ref.reset('waiting',4000)
+  }
+  for (const [i,y] of [.31,.45,.56].entries()) observe(i*50,y)
+  for (let i=0;i<10;i++) {
+    observe(3000+i*50,.91,i*.025)
+    ref.flush(3000+i*50)
+  }
+  ref.flush(3900)
+  assert.deepEqual(kinds(),['floor'])
+  assert.equal(events[0].silent,true)
+  // The other view had no sight of the landing. Rolling toward and
+  // away from it and making small hops must not unlock a new round.
+  for (const [i,y] of [.92,.88,.85,.83,.84,.88,.92,.89,.86,.88,.92].entries()) {
+    observe(6000+i*70,y,-.4+i*.06,false,1)
+    ref.flush(6000+i*70)
+  }
+  assert.deepEqual(kinds(),['floor'])
+  for (const [i,y] of [.9,.77,.65,.56,.52,.56,.61].entries()) observe(7400+i*70,y,0,false,1)
+  assert.deepEqual(kinds(),['floor','toss'])
+})
+
+test('a real low pass above a supporting foot beats a weak rebound', () => {
+  const {views:[view],path,kinds} = round()
+  view.pose([player(view)],160)
+  path([.42,.51,.62,.75,.80,.76,.68,.61,.58],.045,6)
+  assert.deepEqual(kinds(),['count'])
+})
+
+test('a descending ball disappearing beside a lowered wrist is not a catch', () => {
+  const {views:[view],path,kinds,ref} = round([1])
+  const bystander = player(view)
+  bystander.landmarks[16].y = .71
+  bystander.landmarks[20].y = .74
+  for (const time of [0,100,200,300,400]) view.pose([bystander],time)
+  path([.43,.49,.59,.65,.74,null,null,null,null,null],.23)
+  assert.deepEqual(kinds(),[])
+  assert.equal(ref.detection.kind,'ignored')
+  assert.ok(ref.detection.scores.hand > 0 && ref.detection.scores.hand < .5)
+})
+
+test('no foul on a virtual impact behind a hand or on a wrist from a non-impact camera', () => {
+  for (const hidden of [true,false]) {
+    const {ref,views,observe,kinds} = round([1,1])
+    views[0].pose([player(views[0])],100)
+    if (hidden) {
+      ref.queue(views[0],{kind:'hit',bridge:true,time:100,point:{x:.73,y:.4,r:.022,time:100}})
+    } else {
+      for (const [t,y] of [[0,.22],[100,.4],[200,.5]]) observe(t,y,.23)
+      views[1].pose([player(views[1])],100)
+      observe(100,.7,.045,true,1)
+    }
+    ref.flush(600)
+    assert.deepEqual(kinds(),['count'])
+    assert.ok(ref.detection.scores.hand < .5)
+  }
+})
+
+test('a projected pelvis, a forward knee and a side-on stance suppress the groin effect', () => {
+  for (const caseName of ['depth','knee','side']) {
+    const {ref,views:[view],observe,events} = round([1])
+    const body = player(view)
+    if (caseName === 'depth') {
+      for (const p of body.landmarks) if (p) p.y = .53+(p.y-.53)*.46
+    } else if (caseName === 'knee') body.landmarks[26].z = -.35
+    else body.landmarks[23].x = .525
+    view.pose([body],100)
+    if (caseName === 'side') observe(100,.557,.03,true)
+    else observe(100,caseName === 'depth' ? .542 : .557,0,true)
+    ref.flush(500)
+    assert.equal(events[0].kind,'count')
+    assert.equal(events[0].effect,null)
+    assert.equal(ref.detection.scores.groin,0)
+  }
+})
+
+test('an overhead strike below the upper edge works on a tilted view with a nearby tall player', () => {
+  const {ref,views:[view],observe,kinds} = round([1])
+  const far = player(view)
+  for (const p of far.landmarks) if (p) p.y = .49+(p.y-.31)*.72
+  const tall = player(view,2,.15)
+  for (const p of tall.landmarks) if (p) p.y = p.y-.12
+  const reports = []
+  ref.onDetection = report => reports.push(report)
+  view.pose([far,tall],130)
+  for (const [time,y] of [[0,.32],[65,.26],[130,.20],[195,.23],[260,.31]]) observe(time,y)
+  ref.flush(680)
+  assert.deepEqual(kinds(),['ceiling'])
+  assert.equal(reports.length,1)
+  assert.equal(reports[0].views,1)
+  assert.ok(reports[0].scores.ceiling > .6)
+  assert.ok(Object.values(reports[0].scores).every(v=>v>=0 && v<=1))
+})
+
+test('a smooth arc close to the image edge is reported without a ceiling sound', () => {
+  const {ref,observe,kinds} = round()
+  for (let t=0;t<=420;t+=35) observe(t,.045+.5*.00014*.022*(t-210)**2)
+  ref.flush(810)
+  assert.deepEqual(kinds(),[])
+  assert.equal(ref.detection.kind,'ignored')
+  assert.ok(ref.detection.scores.ceiling < .45)
+})
+
+test('a sparse descent can still land between sampled frames and before a duplicate endpoint', () => {
+  const {ref,views:[view],observe,kinds,events} = round([1])
+  view.floor.remember({x:.5,y:.93,r:.022,time:0})
+  for (const [t,y] of [[0,.38],[100,.54],[200,.7],[350,.84],[400,.84],[600,null]]) observe(t,y)
+  ref.flush(810)
+  assert.deepEqual(kinds(),['floor'])
+  assert.equal(events[0].silent,false)
+})
+
+test('a brief reappearance at support after a hidden fall requires confirmation', () => {
+  for (const confirmed of [false,true]) {
+    const {ref,views:[view],observe,kinds} = round([1])
+    view.floor.remember({x:.5,y:.93,r:.022,time:0})
+    for (const [t,y] of [[0,.3],[90,.35],[180,.43],[580,.92],[650,confirmed ? .93 : null],[850,null]]) observe(t,y)
+    ref.flush(1100)
+    assert.deepEqual(kinds(),confirmed ? ['floor'] : [])
+  }
+})
+
+test('a high pass continuing downwards overrules a stationary floor lookalike', () => {
+  for (const flying of [true,false]) {
+    const {ref,views,observe,kinds} = round([1,1])
+    views[1].floor.remember({x:.5,y:.78,r:.022,time:0})
+    for (let t=0;t<=650;t+=50) {
+      observe(t,Math.min(.78,.48+t*.0015),0,false,1)
+      observe(t,.2+(flying ? t*.0005 : 0))
+      ref.flush(t)
+    }
+    ref.flush(1000)
+    assert.deepEqual(kinds(),flying ? [] : ['floor'])
+  }
+})
+
+test('a foreground kick belongs to the raised leg even across a distant torso', () => {
+  const {ref,views:[view],observe,kinds} = round([1])
+  const kicker = player(view,1,.26)
+  const behind = player(view,2,.5)
+  for (const joint of behind.landmarks) if (joint) joint.y = .45+(joint.y-.45)*.55
+  for (const i of [25,27,31]) {
+    kicker.landmarks[i] = {x:i===25 ? .38 : .49,y:.51,visibility:1}
+  }
+  view.pose([kicker,behind],100)
+  observe(100,.45,0,true)
+  ref.flush(500)
+  assert.equal(ref.lastPlayer.get(view).id,1)
+  view.pose([player(view,1,.26),behind],700)
+  observe(700,.7,-.195,true)
+  ref.flush(1100)
+  assert.deepEqual(kinds(),['count','repeat'])
+})
+
+test('overlapping players can be separated by a side view of the kicking leg', () => {
+  const {ref,views:[front,side]} = round([1,1])
+  const contact = (id,strength,extra) => ({id,part:'player',strength,...extra})
+  ref.lastPlayer = new Map([[front,contact(1,.75)],[side,contact(2,.28)]])
+  const same = contact(1,.27)
+  const other = contact(3,.62,{visibleIds:[2,3],swing:true})
+  assert.equal(ref.changed(new Map([[front,same],[side,other]])),true)
+  assert.equal(ref.changed(new Map([[front,same]])),false)
+})
+
+test('a low, fast descent behind a desk needs a sustained loss, and a high loss stays live', () => {
+  for (const end of [.78,.56]) {
+    const {ref,observe,kinds} = round([1])
+    for (const [t,y] of [[0,end-.18],[115,end-.10],[165,end],[390,null]]) observe(t,y)
+    ref.flush(700)
+    assert.deepEqual(kinds(),[])
+    observe(810,null)
+    ref.flush(900)
+    assert.deepEqual(kinds(),end>.7 ? ['floor'] : [])
+  }
+})
+
+test('a stationary target switching to a second tiny blue patch cannot start play', () => {
+  const {ref,kinds} = round([9/16])
+  ref.reset('waiting',0)
+  const ys = [.60,.60,.60,.54,.54,.54,.60,.54,.54]
+  ys.forEach((y,i) => {
+    ref.observe(0,{x:y===.60 ? .2 : .29,y,r:.013,confidence:.85,hit:i===8,hitTime:600},100*i)
+    ref.flush(100*i)
+  })
+  ref.flush(1300)
+  assert.deepEqual(kinds(),[])
 })

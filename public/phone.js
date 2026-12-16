@@ -1,4 +1,5 @@
 import { readSetting, writeSetting } from './settings.js'
+import { FramingGuide, telemetry } from './framing.js'
 import { Tracker } from './vision.js'
 import { Preview, previewFrame } from './preview.js'
 import { PoseTracker } from './pose.js'
@@ -8,6 +9,12 @@ const video = document.querySelector('video')
 const view = document.querySelector('#preview')
 const toggle = document.querySelector('#toggle')
 const rotate = document.querySelector('#rotate')
+const dim = document.querySelector('#dim')
+const guard = document.querySelector('#guard')
+const guardState = document.querySelector('#guardState')
+const guardWake = document.querySelector('#guardWake')
+const guardRecording = document.querySelector('#guardRecording')
+const unlock = document.querySelector('#unlock')
 const connection = document.querySelector('#connection')
 const cameraName = document.querySelector('#cameraName')
 const tip = document.querySelector('#tip')
@@ -22,8 +29,6 @@ const placeholder = document.querySelector('#placeholder')
 const tracker = new Tracker(201)
 const preview = new Preview()
 const PREVIEW_EDGE = 800
-const canvas = document.createElement('canvas')
-const context = canvas.getContext('2d')
 const upright = document.createElement('canvas')
 const rotated = upright.getContext('2d')
 const token = location.hash.slice(1)
@@ -59,11 +64,10 @@ let epochStart = 0
 let turns = 0
 let width = 0, height = 0
 let bounds
-let encoding = false
+let encoding, previewCanvas, lastPreview = 0, litePreview = false
 let nextPreview = 0
 let poseStatus = { type: 'poseStatus', state: 'loading', detail: '' }
-let framingHint = ''
-let hintSince = 0
+let guide = new FramingGuide(), stats
 let visibility, latestPose
 let lastCheck = -Infinity
 
@@ -86,35 +90,13 @@ function sendFrame(type, capturedAt, data) {
   send({ type, epoch, width, height, capturedAt, ...data })
 }
 
-// A persistent tilt across all visible players is a useful setup hint. A
-// single player bending for the ball must never change the camera axes.
-function framing(people) {
-  if (!people.length) return ''
-  if (people.every(({ landmarks: p }) => {
-    const [a, b, c, d] = [p[11], p[12], p[23], p[24]]
-    if (Math.min(a.visibility, b.visibility, c.visibility, d.visibility) < .5) return false
-    const dx = (c.x + d.x - a.x - b.x) * width
-    const dy = (c.y + d.y - a.y - b.y) * height
-    return dy < .5 * Math.abs(dx)
-  })) return 'Sideways? Tap Rotate'
-  const missing = indices => people.every(({ landmarks }) =>
-    indices.every(index => landmarks[index].visibility < .4))
-  if (missing([27, 28, 31, 32])) return 'Include feet and floor'
-  if (missing([0, 7, 8])) return 'Include heads in view'
-  return ''
-}
-
 const pose = new PoseTracker({
   onResult({ time, players: people }) {
     if (!peerConnected || clockOffset == null || time < epochStart + clockOffset) return
     latestPose = { time:time - clockOffset, people }
-    const hint = framing(people)
-    if (hint !== framingHint) {
-      framingHint = hint
-      hintSince = time
-    }
+    const hint = guide.update(people,width/height,time)
     const count = people.length === 1 ? '1 player in view' : people.length + ' players in view'
-    const label = hint && time - hintSince > 1500 ? hint : count
+    const label = hint || count
     if (players.textContent !== label) players.textContent = label
     sendFrame('pose', time, { players: people })
   },
@@ -135,6 +117,7 @@ function setConnection(message, connected = false) {
   recording.hidden = true
   connection.classList.toggle('online', connected)
   connection.textContent = message
+  updateGuard()
 }
 
 function resetMotion(keepTarget = false) {
@@ -146,8 +129,11 @@ function resetMotion(keepTarget = false) {
 function resetView() {
   epoch++
   epochStart = fpsStart = performance.now()
-  frameCount = nextPreview = 0
-  framingHint = ''
+  frameCount = nextPreview = lastPreview = 0
+  if (encoding) previewCanvas = null
+  encoding = null
+  guide = new FramingGuide()
+  stats = null
   latestPose = null
   lastCheck = -Infinity
   visibility?.reset()
@@ -169,6 +155,7 @@ function disconnect() {
   clearTimeout(reconnectTimer)
   clearTimeout(clockTimer)
   preview.close()
+  encoding = previewCanvas = null
   socket?.close()
   socket = null
   setConnection('Camera paused')
@@ -213,6 +200,7 @@ function connect() {
     if (message.type === 'reset') resetMotion(true)
     if (message.type === 'recording') {
       recording.hidden = !message.active
+      updateGuard()
       nextPreview = 0
     }
   }
@@ -287,29 +275,62 @@ function updateDiagnostics(fps) {
   diagnostics.textContent = orientation + ' · ' + width + '×' + height + (fps ? ' · ' + fps + ' fps' : '')
 }
 
-function sharePreview(input, result, now, capturedAt) {
-  const channel = preview.socket
-  if (encoding || now < nextPreview || channel?.readyState !== WebSocket.OPEN || channel.bufferedAmount) return
-  const scale = Math.min(1, PREVIEW_EDGE / Math.max(width, height))
-  const w = Math.round(width * scale)
-  const h = Math.round(height * scale)
-  if (canvas.width !== w || canvas.height !== h) {
-    canvas.width = w
-    canvas.height = h
+// Under sustained camera load, browsers can defer toBlob indefinitely.
+// A smaller synchronous JPEG keeps the picture moving on those devices.
+async function jpegBytes(canvas, fallback) {
+  if (fallback) {
+    const data = canvas.toDataURL('image/jpeg',.48)
+    const raw = atob(data.slice(data.indexOf(',')+1))
+    const bytes = new Uint8Array(raw.length)
+    for (let i=0; i<raw.length; i++) bytes[i] = raw.charCodeAt(i)
+    return bytes
   }
-  context.drawImage(input, 0, 0, w, h)
-  const interval = 1000 / (recording.hidden ? 8 : 14)
+  const blob = await new Promise(resolve => canvas.toBlob(resolve,'image/jpeg',.58))
+  return blob && new Uint8Array(await blob.arrayBuffer())
+}
+
+async function sharePreview(input, result, now, capturedAt) {
+  preview.check(now)
+  const channel = preview.socket
+  if (now < nextPreview || channel?.readyState !== WebSocket.OPEN || channel.bufferedAmount > 4096) return
+  if (encoding) {
+    if (encoding.channel === channel && now-encoding.start < 420) return
+    // A replacement socket invalidates the job. A missed deadline switches
+    // this session to small frames, without periodically stalling again.
+    if (encoding.channel === channel) litePreview = true
+    previewCanvas = null
+  }
+  const job = encoding = {start:now,channel}
+  const fallback = litePreview
+  const interval = 1000 / (fallback ? 5 : recording.hidden ? 8 : 14)
   nextPreview = Math.max(now + interval / 2, nextPreview + interval)
-  const capturedEpoch = epoch
-  encoding = true
-  canvas.toBlob(blob => {
-    encoding = false
-    if (blob && capturedEpoch === epoch && performance.now() - now < 500 &&
-        channel === preview.socket && channel.readyState === WebSocket.OPEN && !channel.bufferedAmount) {
-      const frame = previewFrame(blob, capturedEpoch, capturedAt, result)
-      if (frame.size <= 192 * 1024) channel.send(frame)
+  try {
+    const scale = Math.min(1, (fallback ? 480 : PREVIEW_EDGE) / Math.max(width,height))
+    const w = Math.round(width*scale), h = Math.round(height*scale)
+    const canvas = previewCanvas ??= document.createElement('canvas')
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w
+      canvas.height = h
     }
-  }, 'image/jpeg', .58)
+    canvas.getContext('2d').drawImage(input,0,0,w,h)
+    const bytes = await jpegBytes(canvas,fallback)
+    if (encoding !== job || channel !== preview.socket || channel.readyState !== WebSocket.OPEN) return
+    if (!bytes || bytes[0] !== 255 || bytes[1] !== 216 || bytes.length+26 > 192*1024 ||
+        performance.now()-now > 420) {
+      litePreview = true
+      return
+    }
+    if (channel.bufferedAmount > 4096) return
+    channel.send(previewFrame(bytes,epoch,capturedAt,result))
+    lastPreview = preview.activity = performance.now()
+  } catch {
+    if (encoding === job) {
+      litePreview = true
+      previewCanvas = null
+    }
+  } finally {
+    if (encoding === job) encoding = null
+  }
 }
 
 function scheduleFrame() {
@@ -335,12 +356,14 @@ function processFrame(now, metadata) {
   frameAt = now
   const input = source()
   const result = tracker.update(input, captured)
+  guide.observe(result,width/height,captured+(clockOffset ?? 0))
   if (peerConnected && clockOffset != null) {
     // Bind both observations to the same timestamp before asynchronous
     // pose inference, even if a clock correction arrives in the meantime.
     const capturedAt = captured + clockOffset
     if (result?.hitTime != null) result.hitTime += clockOffset
-    sendFrame('frame', capturedAt, { result })
+    sendFrame('frame', capturedAt, { result, stats })
+    stats = undefined
     pose.update(input, capturedAt)
     sharePreview(input, result, frameAt, capturedAt)
   }
@@ -350,7 +373,9 @@ function processFrame(now, metadata) {
   }
   frameCount++
   if (frameAt - fpsStart >= 1000) {
-    updateDiagnostics(Math.round(frameCount * 1000 / (frameAt - fpsStart)))
+    stats = telemetry(tracker,pose,frameCount * 1000 / (frameAt - fpsStart))
+    updateDiagnostics(Math.round(stats.fps))
+    if (peerConnected) diagnostics.textContent += !lastPreview || now-lastPreview>1800 ? ' · Preview retrying' : litePreview ? ' · Preview lite' : ' · Preview live'
     fpsStart = frameAt
     frameCount = 0
   }
@@ -366,18 +391,70 @@ function processFrame(now, metadata) {
   marker.style.width = Math.max(24, 2 * result.r * bounds.width + 10) + 'px'
 }
 
+// The camera page has to stay visible. A modal prevents taps on the
+// underlying controls while the live video remains mounted and playing.
+let unlockTimer, requestingWake = false, retryWakeAt = 0
+
+function updateGuard() {
+  if (!guard.open) return
+  const fresh = !document.hidden && performance.now()-frameAt < 2000
+  guardState.classList.toggle('live',peerConnected && fresh)
+  guardState.textContent = cameraName.textContent+' · '+(!fresh ? 'Camera paused' :
+    peerConnected ? 'Camera live' : connection.textContent)
+  guardRecording.hidden = recording.hidden
+  const awake = wakeLock && !wakeLock.released
+  guardWake.classList.toggle('warning',!awake && !requestingWake)
+  guardWake.textContent = awake ? 'Screen wake lock active' : requestingWake ?
+    'Requesting screen wake lock…' : 'Auto-lock may pause tracking. The phone declined or lacks screen wake lock.'
+}
+
+function resetUnlock() {
+  clearTimeout(unlockTimer)
+  unlockTimer = null
+  unlock.textContent = 'Unlock controls'
+  unlock.classList.remove('confirm')
+}
+dim.onclick = () => {
+  if (!stream || guard.open) return
+  resetUnlock()
+  guard.showModal()
+  keepAwake()
+  updateGuard()
+}
+unlock.onclick = () => {
+  if (unlockTimer != null) return guard.close()
+  unlock.textContent = 'Tap again to unlock'
+  unlock.classList.add('confirm')
+  unlockTimer = setTimeout(resetUnlock,3000)
+}
+guard.onclose = resetUnlock
+
 async function keepAwake() {
-  if (!navigator.wakeLock || document.hidden || !stream || (wakeLock && !wakeLock.released)) return
+  if (!navigator.wakeLock || document.hidden || !stream || requestingWake ||
+      (wakeLock && !wakeLock.released)) return
+  requestingWake = true
+  retryWakeAt = performance.now()+30000
   try {
     const lock = await navigator.wakeLock.request('screen')
     if (!stream || document.hidden) await lock.release()
-    else wakeLock = lock
+    else {
+      wakeLock = lock
+      lock.addEventListener('release',() => {
+        if (wakeLock !== lock) return
+        wakeLock = null
+        updateGuard()
+      },{once:true})
+    }
   } catch {
-    // Low power mode can prevent wake locks. Tracking still works while visible.
+    // The device may reject the request during low power mode.
+  } finally {
+    requestingWake = false
+    updateGuard()
   }
 }
 
 function pause() {
+  resetUnlock()
   clearInterval(watchdog)
   cancelFrame()
   visibility?.stop()
@@ -386,6 +463,7 @@ function pause() {
   disconnect()
   wakeLock?.release().catch(() => {})
   wakeLock = null
+  updateGuard()
 }
 
 function resume() {
@@ -401,6 +479,8 @@ function resume() {
   keepAwake()
   watchdog = setInterval(() => {
     if (document.hidden) return
+    if (!wakeLock && performance.now() >= retryWakeAt) keepAwake()
+    updateGuard()
     // A Wi-Fi handover can leave a WebSocket apparently open for minutes.
     // Replace the stale socket without reopening the camera.
     if (socket && performance.now() - lastReplyAt > 12000) {
@@ -418,11 +498,14 @@ function resume() {
 }
 
 function stop(message = defaultTip) {
+  if (guard.open) guard.close()
+  dim.hidden = true
   pause()
   pose.stop()
   stream?.getTracks().forEach(track => track.stop())
   stream = null
   video.srcObject = null
+  litePreview = false
   turns = width = height = 0
   bounds = null
   placeholder.hidden = false
@@ -446,7 +529,7 @@ async function start() {
     await video.play()
     stream.getVideoTracks()[0].onended = () => stop('Camera interrupted. Start again to resume.')
     placeholder.hidden = true
-    status.hidden = diagnostics.hidden = rotate.hidden = false
+    status.hidden = diagnostics.hidden = rotate.hidden = dim.hidden = false
     toggle.textContent = 'Stop camera'
     toggle.classList.add('running')
     tip.textContent = 'Sideways? Tap Rotate until everyone is upright. Keep heads and feet in view.'

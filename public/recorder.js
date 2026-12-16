@@ -76,14 +76,60 @@ function drawFrame(ctx, views, { score, clock, label, event }) {
   }
 }
 
-function download(chunks, mimeType) {
+function download(chunks, mimeType, extension = mimeType.includes('mp4') ? '.mp4' : '.webm') {
   const file = new Blob(chunks, { type: mimeType })
   const link = document.createElement('a')
   const stamp = new Date().toISOString().slice(0, 19).replaceAll(':', '-')
-  link.download = 'jonglage-' + stamp + (mimeType.includes('mp4') ? '.mp4' : '.webm')
+  link.download = 'jonglage-' + stamp + extension
   link.href = URL.createObjectURL(file)
   link.click()
   setTimeout(() => URL.revokeObjectURL(link.href), 60000)
+}
+
+// Preserve capture and arrival times on the laptop clock. Video previews
+// have a different frame rate and can repeat while tracking stays live.
+// Batch into blobs so a long recording need not retain thousands of poses
+// as JS objects or stringify the entire session on the final video frame.
+export class TrackingLog {
+  chunks = []
+  buffer = ''
+  views = new Map()
+
+  constructor(state) {
+    this.write('start',{ version:1,...state })
+  }
+
+  write(type,data) {
+    this.buffer += JSON.stringify({ at:performance.now(),type,...data })+'\n'
+    if (this.buffer.length >= 262144) {
+      this.chunks.push(new Blob([this.buffer]))
+      this.buffer = ''
+    }
+  }
+
+  input(view,type,time,value) {
+    // Only session-local numbers identify cameras in the file.
+    let camera = this.views.get(view)
+    if (!camera) {
+      camera = { id:this.views.size }
+      this.views.set(view,camera)
+    }
+    const { width,height,epoch } = view
+    if (camera.width !== width || camera.height !== height || camera.epoch !== epoch) {
+      Object.assign(camera,{ width,height,epoch })
+      this.write('camera',{ camera:camera.id,name:view.name,width,height,epoch })
+    }
+    this.write(type,{ camera:camera.id,time,value })
+  }
+
+  finish() {
+    this.write('stop')
+    this.views.clear()
+  }
+
+  download() {
+    download([...this.chunks,this.buffer],'application/x-ndjson','.tracking.jsonl')
+  }
 }
 
 export class SessionRecorder {
@@ -105,7 +151,9 @@ export class SessionRecorder {
     const canvas = document.createElement('canvas')
     canvas.width = width
     canvas.height = height
-    const ctx = canvas.getContext('2d', { alpha: false })
+    // The encoder reads the entire composite on every frame. Avoid waiting
+    // for GPU readback while the pose workers are starting up.
+    const ctx = canvas.getContext('2d', { alpha:false, willReadFrequently:true })
     const chunks = []
     let stream
     try {
@@ -116,15 +164,25 @@ export class SessionRecorder {
       const mp4 = 'video/mp4;codecs=avc1.42E01F'
       if (MediaRecorder.isTypeSupported?.(mp4)) options.mimeType = mp4
       const recorder = new MediaRecorder(stream, options)
-      const session = { recorder, stream }
+      const session = {}
+      recorder.onstart = () => {
+        session.ready = true
+        if (session.drain) {
+          clearTimeout(session.drain)
+          session.drain = setTimeout(session.finalize,100)
+        }
+      }
+      session.finalize = () => {
+        if (recorder.state !== 'inactive') recorder.stop()
+      }
       recorder.ondataavailable = ({ data }) => {
         if (data.size) chunks.push(data)
       }
       recorder.onerror = () => { session.failed = true }
       recorder.onstop = () => {
-        this.release(session)
-        this.session = null
-        this.onState(false)
+        clearTimeout(session.drain)
+        this.endCapture(session)
+        stream.getTracks().forEach(track => track.stop())
         if (!chunks.length) return this.onError('No video was recorded. Try recording again.')
         try {
           download(chunks, chunks[0].type || recorder.mimeType)
@@ -153,15 +211,21 @@ export class SessionRecorder {
     }
   }
 
-  release(session) {
+  endCapture(session) {
+    if (session !== this.session) return
     clearInterval(session.frames)
     clearTimeout(session.timeout)
-    session.stream.getTracks().forEach(track => track.stop())
+    this.session = null
+    this.onState(false)
   }
 
   stop() {
-    if (!this.session || this.session.recorder.state === 'inactive') return
-    this.session.recorder.stop()
-    this.release(this.session)
+    const session = this.session
+    if (!session) return
+    this.endCapture(session)
+    // A cold encoder can still be starting when Stop is pressed. Freeze
+    // the canvas and log immediately, then let queued frames finish encoding.
+    if (session.ready) session.finalize()
+    else session.drain = setTimeout(session.finalize,1800)
   }
 }

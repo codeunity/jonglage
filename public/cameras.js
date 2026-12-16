@@ -1,4 +1,5 @@
 import { readSetting, writeSetting } from './settings.js'
+import { FramingGuide, telemetry } from './framing.js'
 import { Tracker } from './vision.js'
 import { PoseTracker } from './pose.js'
 import { Preview, previewInfo } from './preview.js'
@@ -42,7 +43,7 @@ function people(view, now) {
 }
 
 function previewHint(view) {
-  text(viewHint,view.warning || defaultHint)
+  text(viewHint,view.warning || view.guidance || defaultHint)
   viewHint.classList.toggle('warning',!!view.warning)
 }
 
@@ -57,6 +58,7 @@ function warn(view, message) {
 
 function resetVisibility(view) {
   view.lastCheck = -Infinity
+  view.overview = null
   view.visibility.reset()
   warn(view,'')
 }
@@ -121,6 +123,8 @@ function draw(view, canvas, detailed) {
 
 function showPreview(view, now) {
   const waiting = now-view.imageAt > 1800
+  if (waiting) text(el('waitingImage'),view.id === 'laptop' ? 'Waiting for laptop camera…' :
+    now-view.frameTime < 1450 ? 'Tracking is live · Restoring phone picture…' : 'Waiting for phone frames · Keep the camera page open')
   if (largeCanvas.hidden !== waiting) {
     el('waitingImage').hidden = !waiting
     largeCanvas.hidden = waiting
@@ -143,13 +147,18 @@ function paint(view, now) {
 }
 
 async function remotePreview(view, blob) {
-  if (view.decoding) return
-  view.decoding = true
+  const now = performance.now()
+  if (view.decoding && now-view.decoding.start < 850) return
+  const job = view.decoding = {start:now}
   let image
   try {
     const info = await previewInfo(blob)
     image = await createImageBitmap(blob)
-    if (ref.views.get(view.id) !== view || (info && info.epoch !== view.epoch)) return
+    if (view.decoding !== job || ref.views.get(view.id) !== view) return
+    // JPEG and pose streams arrive independently after a rotation. Discard
+    // older epochs, but don't wait for tracking to show the new picture.
+    if (info && (info.epoch < view.epoch || info.epoch < view.imageEpoch)) return
+    view.imageEpoch = info?.epoch
     const source = view.source
     if (image.width !== source.width || image.height !== source.height) {
       source.width = image.width
@@ -160,7 +169,10 @@ async function remotePreview(view, blob) {
     view.captured = info ? info.capturedAt - performance.timeOrigin : null
     paint(view, performance.now())
   } catch { /* A damaged JPEG can be discarded independently. */ }
-  finally { image?.close(); view.decoding = false }
+  finally {
+    image?.close()
+    if (view.decoding === job) view.decoding = null
+  }
 }
 
 function add(id, name) {
@@ -185,9 +197,12 @@ function add(id, name) {
   }
   tileList.append(tile)
   Object.assign(view, { id,name,tile,canvas:tile.querySelector('canvas'), state:'loading',
-    warning:'', alert:tile.querySelector('.warning'), lastCheck:-Infinity,
+    guide:new FramingGuide(), guidance:'', warning:'', alert:tile.querySelector('.warning'), lastCheck:-Infinity,
     label:tile.querySelector('.camState'), imageAt:-Infinity, lastPaint:-Infinity })
-  view.visibility = new Visibility(message => warn(view,message), (people,time) => view.scene(people,time))
+  view.visibility = new Visibility(message => warn(view,message), (people,time) => {
+    view.overview = {time,people}
+    view.scene(people,time)
+  })
   if (id === 'laptop') view.source = video
   else {
     view.source = document.createElement('canvas')
@@ -211,10 +226,17 @@ function remove(id) {
 function geometry(view, width, height, epoch) {
   if (!view.resize(width,height,epoch)) return
   ref.invalidate(view)
+  view.guide = new FramingGuide()
+  view.guidance = ''
+  view.stats = view.sample = null
+  view.fpsSince = performance.now()
+  view.frames = 0
   resetVisibility(view)
-  view.imageAt = -Infinity
-  view.lastPaint = -Infinity
-  view.canvas.width = 0
+  if (view.imageEpoch == null || view.imageEpoch < epoch) {
+    view.imageAt = -Infinity
+    view.lastPaint = -Infinity
+    view.canvas.width = 0
+  }
   if (view === selected) showPreview(view,performance.now())
 }
 
@@ -242,6 +264,14 @@ function frame(now, metadata) {
       view.recorded.height = view.height
     }
     view.recorded.getContext('2d').drawImage(video,0,0)
+  }
+  view.sample = view.ball
+  view.guide.observe(view.sample,view.aspect,captured)
+  view.frames++
+  if (now-view.fpsSince >= 1000) {
+    view.stats = telemetry(tracker,pose,view.frames*1000/(now-view.fpsSince))
+    view.frames = 0
+    view.fpsSince = now
   }
   ref.observe('laptop',view.ball,captured)
   pose.update(video,captured)
@@ -289,6 +319,7 @@ async function startCamera() {
     await video.play()
     const view = add('laptop','Laptop')
     pose = new PoseTracker({
+      parallel:true,
       onStatus(state) { view.state = state },
       onResult({time, players}) { view.pose(players,time) }
     })
@@ -320,6 +351,9 @@ function packet(data) {
   if (type === 'pose') view.pose(data.players,time)
   else {
     if (data.result?.hitTime != null) data.result.hitTime -= performance.timeOrigin
+    view.sample = data.result
+    view.guide.observe(view.sample,view.aspect,time)
+    if (data.stats) view.stats = data.stats
     ref.observe(id,data.result,time)
   }
 }
@@ -360,8 +394,10 @@ export function setupCameras(referee, isRecording, showMessage) {
   ref = referee
   recording = isRecording
   notify = showMessage
-  connect()
-  restoreCamera()
+  return () => {
+    connect()
+    restoreCamera()
+  }
 }
 
 export function status(now) {
@@ -371,11 +407,20 @@ export function status(now) {
   const active = list.filter(v => now-v.frameTime < 1450)
   let poseReady = false, tracking = false
   for (const view of list) {
-    const count = people(view,now).length
+    const current = people(view,now)
+    const count = current.length
+    const hint = view.guide.update(current,view.aspect,now)
+    if (hint !== view.guidance) {
+      view.guidance = hint
+      if (view === selected) previewHint(view)
+    }
+    text(view.alert,view.warning || hint)
+    view.alert.hidden = !view.warning && !hint
     const seen = now-view.seen < 350
     const live = active.includes(view)
+    if (live) view.preview?.check(now)
     view.tile.classList.toggle('seen', live && seen)
-    text(view.label, !live ? 'Waiting for frames…' : now-view.imageAt > 1800 ? 'Preview paused' :
+    text(view.label, !live ? 'Waiting for frames…' : now-view.imageAt > 1800 ? 'Tracking live · Restoring picture…' :
       view.state === 'error' ? 'Players unavailable' : view.state !== 'ready' ? 'Finding players…' :
       count + (count === 1 ? ' player' : ' players') + (seen ? ' · Ball in view' : ''))
     if (now-view.imageAt > 1800) {
@@ -395,7 +440,8 @@ export function status(now) {
   el('camera').querySelector('i').style.setProperty('--icon',laptop ? 'url(/icons/video-off.svg)' : 'url(/icons/video.svg)')
   text(el('phoneStatus'), phones ? phones + ' connected · Scan again to add' : 'Cover another angle')
   text(el('paired'), phones ? list.filter(v => v.id !== 'laptop').map(v => v.name).join(' · ') + ' connected' : 'Waiting for a phone…')
-  text(el('cameraHelp'), !list.length ? defaultHelp : list.every(v => v.state === 'error') ?
+  const advice = list.find(view => view.guidance)
+  text(el('cameraHelp'), !list.length ? defaultHelp : advice ? 'Try a second view from the side, facing across the group. Keep the floor and high arcs in view.' : list.every(v => v.state === 'error') ?
     'Player detection unavailable. Use Solo for ball tracking or try another camera.' :
     'Open a view to check player numbers. The orange ring follows the blue ball.')
   return { active:active.length, tracking, poseReady }

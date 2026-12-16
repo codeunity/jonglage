@@ -1,11 +1,18 @@
 import { Floor } from './floor.js'
 import { tossTime } from './vision.js'
-import { bodies, nearestContact, differentPlayer, playerInReach, liftedLeg } from './contact.js'
-import { nearest, hiddenImpact, reversal, rebound } from './motion.js'
+import { bodies, nearestContact, differentPlayer, playerInReach, liftedLeg, raisedContact, measuredContact } from './contact.js'
+import { GRAVITY, nearest, continuous, hiddenImpact, returningImpact, reversal, rebound, overheadImpact } from './motion.js'
 
-const MERGE_MS = 165
+const MERGE_MS = 205
 const DECISION_MS = 290
 const MAX_WAIT_MS = 475
+const unit = value => Math.max(0, Math.min(1,value))
+
+// Independent evidence strengths, not calibrated class probabilities. A
+// rejected candidate still gets a reading, useful for camera placement.
+function detection(kind,time,views,evidence,scores = {}) {
+  return { kind,time,views,evidence,scores:{touch:0,hand:0,groin:0,face:0,floor:0,ceiling:0,...scores} }
+}
 
 function nearestBox(list,x,scale) {
   let nearest = null, distance = Infinity
@@ -20,7 +27,8 @@ function nearestBox(list,x,scale) {
 }
 
 class View {
-  constructor() {
+  constructor(ref) {
+    this.ref = ref
     this.floor = new Floor()
     this.poses = []
     this.frameTime = this.seen = -Infinity
@@ -47,11 +55,13 @@ class View {
   reset() {
     this.floor.reset()
     this.path = []
+    this.lastImpact = null
     this.lastBridge = this.lastTurn = this.handCheck = this.lastTop = -Infinity
   }
 
   pose(players, time) {
     if (this.poses.length && this.poses.at(-1).time >= time) return
+    this.ref.trace?.input(this,'pose',time,players)
     this.poses = this.poses.filter(p => p.time > time-1700)
     const people = bodies(players, this.aspect, time)
     this.poses.push({ people, time })
@@ -62,6 +72,7 @@ class View {
   // legs. Keep a separate, short-lived track for visible upper bodies.
   // Box IDs are local to this camera and never assert a specific body part.
   scene(boxes,time) {
+    this.ref.trace?.input(this,'scene',time,boxes)
     this.people = this.people.filter(p => time-p.time < 1700)
     const used = new Set()
     for (const b of boxes) {
@@ -140,12 +151,25 @@ class View {
       const closer = nearestContact(pose.people,{...p, y:p.y+gap},this.aspect)
       if (closer && (!match || closer.distance+.1 < match.distance)) match = closer
     }
+    // At a kick, the nearest torso/wrist in projection is often a bystander.
+    // Keep the identity of the leg that actually moved into the ball.
+    if (impact) {
+      const kick = raisedContact(this.poses,p,this.aspect)
+      const projected = match && ['hand','body','arm'].includes(match.part) &&
+        (kick?.distance <= 1.05 || match.scale < 4.5*p.r*this.aspect ||
+          match.part === 'hand')
+      if (kick && !kick.ambiguous && kick.distance <= 1.9 &&
+          (!match || match.ambiguous || projected || kick.distance < match.distance)) {
+        kick.raised = true
+        kick.distance = Math.min(1.34,kick.distance)
+        return kick
+      }
+    }
     if (!match || match.distance > 1.38) {
       if (!impact) return null
       const reach = playerInReach(this.poses,p,this.aspect)
       return reach ?? this.visiblePlayer(p)
     }
-    if (impact && match.part === 'hand' && liftedLeg(this.poses,p,this.aspect)) match.part = 'leg'
     match.strength *= 1 - Math.abs((match.poseTime ?? pose.time)-p.time)/420
     match.strength *= 1 - Math.abs(p.time-time)/200
     return match
@@ -157,36 +181,69 @@ class View {
       Math.hypot((q.x-p.x)*this.aspect,q.y-p.y) > p.r*this.aspect)
   }
 
-  held(time) {
+  // Keep the 2D location from the other angles too. In a pass one camera
+  // often sees the approaching ball but misses the moment of reversal.
+  flightPoint(time) {
+    const p = nearest(this.path,time,115)
+    if (!p || p.confidence < .55) return null
+    const nearby = this.path.filter(q => Math.abs(q.time-p.time) <= 250)
+    if (!nearby.some((q,i) => i && continuous(nearby[i-1],q,this.aspect) &&
+        Math.hypot((q.x-nearby[i-1].x)*this.aspect,q.y-nearby[i-1].y) > 1.5*p.r*this.aspect)) return null
+    return p
+  }
+
+  held(time, hand) {
     const p = nearest(this.path,time,85)
     if (!p) return false
     const before = nearest(this.path,time-140,90)
     const after = nearest(this.path,time+225,110)
-    if (!after) return !!before && before.y < p.y
+    if (!after) {
+      // Disappearing behind a player is not a catch. Only consider a
+      // descending ball meeting a raised hand that stays there afterwards.
+      if (!before || before.y >= p.y || p.y > hand.hips.y-.3*hand.scale ||
+          hand.distance > .4 || p.confidence < .72) return false
+      return this.poses.some(pose => {
+        if (pose.time < p.time+95 || pose.time > p.time+275) return false
+        const c = nearestContact(pose.people,p,this.aspect)
+        return c?.part === 'hand' && c.id === hand.id && !c.ambiguous && c.distance < .45
+      })
+    }
     if (before && before.y > p.y+.04 && after.y > p.y+.01) return false
     if (before && before.y > p.y+.04 && this.path.some(q =>
         q.time > time && q.time <= after.time && q.y < p.y-.014)) return false
     const separation = Math.hypot((after.x-p.x)*this.aspect,after.y-p.y)
     // A ball that passes a wrist in projection continues on its way.
     // A catch either stops it or carries it along with that wrist.
-    if (separation < Math.max(.048,p.r*this.aspect*2)) return true
     const contact = this.contact(after.time)
-    return contact?.part === 'hand' && contact.distance < .94 && !contact.ambiguous
+    if (contact?.part !== 'hand' || contact.id !== hand.id || contact.ambiguous ||
+        contact.distance > .8 || contact.poseTime === hand.poseTime) return false
+    if (separation < p.r*this.aspect*2) return true
+    return this.path.some(q => {
+      if (q.time <= p.time+60 || q.time >= after.time-55) return false
+      const middle = this.contact(q.time)
+      return middle?.part === 'hand' && middle.id === hand.id && !middle.ambiguous
+    })
   }
 
   // A soft ball can bounce for more than a second. Avoid starting another
-  // round on a smaller hop from the same landing unless it settled first.
+  // round on a smaller hop from the same landing.
   residualBounce(start,now) {
     const landing = this.landing
-    if (!landing || now-landing.time > 1900 || start-landing.time > 1150) return false
+    if (!landing) return false
     const launch = nearest(this.path,start,90)
-    if (!launch || Math.abs(launch.x-landing.x) > launch.r*7) return false
+    if (!launch) return false
     const r = launch.r*this.aspect
-    const settled = this.path.filter(p => p.time <= start && start-p.time < 350)
-    if (settled.length >= 3 && start-settled[0].time > 150 &&
-        settled.every(p => Math.abs(p.y-launch.y) < r*.7)) return false
-    const rise = launch.y-Math.min(...this.path.filter(p => p.time >= start).map(p => p.y))
-    return Math.abs(launch.y-landing.y) < 3.5*r && rise < Math.min(landing.fall*.6,7*r)
+    const arc = this.path.filter(p => p.time >= launch.time)
+    const top = arc.reduce((a,b) => a.y < b.y ? a : b)
+    const level = this.floor.height(top)
+    const rise = launch.y-top.y
+    // Keep the landing latched, even after a roll across the room or a
+    // camera losing the ball. A new play must leave the supporting surface.
+    if (level !== null && level-top.y < 3*top.r*this.aspect) return true
+    if (rise < 4.5*r && (level === null || level-top.y < 5*r)) return true
+    if (rise < 7*r && top.time-launch.time > 350 && Math.abs(launch.x-top.x) > 8*launch.r) return true
+    return now-landing.time < 1900 && start-landing.time < 1300 &&
+      Math.abs(launch.y-landing.y) < 3.5*r && rise < Math.min(landing.fall*.65,8*r)
   }
 
   recovery() {
@@ -196,21 +253,31 @@ class View {
       this.lastBridge = bridge.time
       return bridge
     }
-    return reversal(this.path,this.aspect)
+    return reversal(this.path,this.aspect) ?? returningImpact(this.path,this.aspect)
   }
 
   highReturn() {
     const c=this.path.at(-1), b=this.path.at(-2), exit=this.path.at(-3), prior=this.path.at(-4)
     if (!prior || c.time-this.lastTop < 550) return null
+    const overhead = overheadImpact(this.path,this.aspect,t => this.at(t))
+    if (overhead) {
+      this.lastTop = c.time
+      return overhead
+    }
     // Only extrapolate a rapid exit through the actual image edge.
     const r = (b.r+exit.r)*this.aspect/2
-    if (b.time-exit.time > 480 || b.time-exit.time < 125 ||
-        Math.max(b.y,exit.y) > 4*r || Math.min(b.y,exit.y) > 2.5*r ||
+    if (b.time-exit.time > 540 || b.time-exit.time < 90 ||
+        Math.max(b.y,exit.y) > 5*r || Math.min(b.y,exit.y) > 3*r ||
+        Math.min(b.r,exit.r) < .6*Math.max(b.r,exit.r) ||
         Math.abs(exit.x-b.x)*this.aspect > 15*r) return null
-    if (c.y-b.y < 2*r || prior.y-exit.y < 2*r || exit.time-prior.time > 165 ||
+    if (c.y-b.y < r || prior.y-exit.y < r || exit.time-prior.time > 165 ||
         c.time-b.time > 165) return null
+    const up = (prior.y-exit.y)/(exit.time-prior.time)
+    const down = (c.y-b.y)/(c.time-b.time)
+    const excess = (up+down)/r-GRAVITY*((c.time-prior.time)+(b.time-exit.time))/2
+    if (excess < .016) return null
     this.lastTop = c.time
-    return { kind:'ceiling', time:(exit.time+b.time)/2, launch:prior.time }
+    return { kind:'ceiling', time:(exit.time+b.time)/2, launch:prior.time, excess, outside:true }
   }
 
   rebound(time, point = null) {
@@ -223,6 +290,32 @@ class View {
     if (later.length < 2) return false
     const last = later.at(-1), r = last.r*this.aspect
     return later[0].y-last.y > 2.45*r && later.at(-1).time-later[0].time > 45
+  }
+
+  // A camera can lock onto a blue sock while another sees an uninterrupted
+  // flight. Check downward and sideways travel too, not just upward saves.
+  airborneAt(time) {
+    const latest = this.path.findLast(p => p.time <= time+400)
+    if (!latest || latest.time < time-110) return false
+    let first, previous, moving = 0
+    for (const p of this.path) {
+      if (p.time < time-320 || p.time > time+400) continue
+      const r = p.r*this.aspect
+      if (!previous || !continuous(previous,p,this.aspect)) {
+        first = p
+        moving = 0
+      } else if (Math.hypot((p.x-previous.x)*this.aspect,p.y-previous.y) > r) moving++
+      previous = p
+      if (moving < 2 || first.time > time+100 || p.time < time-110 || p.confidence < .55) continue
+      // Before a gap only trust a clearly high trajectory. Near support
+      // require continued motion after the reported landing.
+      if (p.time < time+105 && (p.y > .4 || p !== latest &&
+          !this.path.some(q => q.time > p.time && q.time <= time+400 && q.break))) continue
+      if (Math.hypot((p.x-first.x)*this.aspect,p.y-first.y) < 3*r) continue
+      const level = this.floor.height(p)
+      if (p.y < (level == null ? .56 : level-3*r)) return true
+    }
+    return false
   }
 
   // Distinguish an abrupt change of direction from the smooth top of a
@@ -246,14 +339,6 @@ class View {
     if (before < minimum || after < minimum*(lateral ? .5 : .78)) return null
     const sharpTop = dy < -minimum && ey > minimum*.75 &&
       Math.min(-dy/(b.time-a.time),ey/(c.time-b.time)) > r*.021
-    if (sharpTop) {
-      const people = this.at(b.time)
-      const overhead = people.length && people.every(p => b.y < p.shoulders.y-p.scale*.9)
-      if (overhead || b.y < 5*r) {
-        this.lastTurn = c.time
-        return { kind:'ceiling', time:b.time }
-      }
-    }
     // A downward hand swat can resemble an apex. Check for the hand at
     // decision time, with the same latency allowance as a regular hit.
     if (sharpTop && Math.abs(ex-dx) < minimum) {
@@ -297,7 +382,7 @@ export class Referee {
   }
 
   add(id) {
-    const view = new View()
+    const view = new View(this)
     view.reset()
     this.views.set(id, view)
     return view
@@ -321,6 +406,7 @@ export class Referee {
     this.pending = []
     this.lastPlayer = new Map()
     this.lastDecision = this.lastCeiling = -Infinity
+    if (phase !== 'waiting') this.detection = null
     for (const view of this.views.values()) {
       if (phase !== 'waiting') view.landing = null
       view.reset()
@@ -331,7 +417,18 @@ export class Referee {
     const view = this.views.get(id)
     if (!view || time <= view.frameTime) return
     view.frameTime = time
+    this.trace?.input(view,'ball',time,result)
     if (time < this.earliest) return
+    const prev = view.path.at(-1)
+    // Pixel-based search windows are intentionally wide enough for a close
+    // ball. Do not splice a distant tiny target onto the same flight.
+    if (result && prev && time-prev.time <= 210 &&
+        Math.hypot((result.x-prev.x)*view.aspect,result.y-prev.y) >
+          Math.max(prev.r,result.r)*view.aspect*(5+.18*(time-prev.time))) {
+      view.path = []
+      view.seen = -Infinity
+      view.floor.reset()
+    }
     const drop = view.floor.observe(result, time, view.aspect)
     if (result) {
       view.path = view.path.filter(p => time-p.time < 1650)
@@ -340,7 +437,8 @@ export class Referee {
     }
     const high = result && view.highReturn()
     let hit = null
-    if (result?.hit) {
+    if (result?.hit && (result.hitTime == null ||
+        (result.hitTime >= time-350 && result.hitTime >= view.path[0].time-1))) {
       const bottom = view.path.filter(p => time-p.time <= 275).reduce((a,b) => a.y > b.y ? a : b)
       const eventTime = result.hitTime != null && result.hitTime <= time && result.hitTime >= time-350 ?
         result.hitTime : bottom.time
@@ -352,21 +450,25 @@ export class Referee {
       // A low foot lift can turn into a kick between successive frames.
       // Keep that first contact even if the opening toss was partly hidden.
       const start = toss ?? (hit && this.openingArc(view,hit))
-      if (start == null || view.residualBounce(start,time)) return
+      if (start == null || (high?.kind !== 'ceiling' && view.residualBounce(start,time))) return
       // A stale preview or a stationary lookalike elsewhere cannot veto
       // an observed kick on the tracked launch arc.
       for (const other of this.views.values()) {
-        if (hit && view.contact(hit.time,true,hit.point)?.distance < 1.1) break
+        if (hit && (view.contact(hit.time,true,hit.point)?.distance < 1.1 ||
+          view.rebound(hit.time,hit.point)?.saved)) break
         if (other === view) continue
         const fixed = other.floor.placement(time)
         const height = fixed && other.floor.height(fixed)
         if (fixed && height != null && Math.abs(fixed.y-height) < fixed.r*other.aspect*1.5) return
       }
       this.phase = 'live'
+      for (const camera of this.views.values()) camera.landing = null
       // The first descent may be hidden completely. A later rolling or
       // resting ball in this same view still belongs to this launch.
       view.floor.airborne = true
-      this.earliest = Math.max(start,hit?.time ?? time-(high ? 500 : 195))
+      this.earliest = Math.max(start,hit?.time ?? time-(high?.kind === 'ceiling' ? 500 : 195))
+      this.detection = detection('toss',start,1,'Launch arc')
+      this.trace?.write('decision',this.detection)
       this.onEvent({ kind:'toss', time:start })
     }
     if (this.phase !== 'live') return
@@ -386,14 +488,26 @@ export class Referee {
     const top = before.reduce((a,b) => a.y < b.y ? a : b)
     const r = p.r*view.aspect, rise = p.y-view.path.at(-1).y
     if (p.y-top.y < (hit.short ? .56 : 1.33)*r || rise < 1.55*r || p.time-top.time > 510) return null
-    const launch = view.path.find(q => q.time < top.time && top.time-q.time < 620 && q.y-top.y > 2.4*r)
-    if (launch) return launch.time
-    if (p.y-top.y > 4*r && rise > 3*r && (hit.turn || view.contact(p.time,true,p))) return top.time
+    const launch = view.path.find(q => q.time < top.time && top.time-q.time < 620 && q.y-top.y > 2.4*r &&
+      !view.path.some(s => s.time > q.time && s.time <= top.time && s.break))
+    // Two stationary blue patches can alternate when one is briefly
+    // occluded. A single jump up and back cannot establish an opening arc.
+    const steps = samples => samples.slice(1).filter((q,i) => q.y-samples[i].y > .35*r).length
+    const fall = [...before.filter(q => q.time >= top.time),p]
+    if (launch) {
+      const rise = before.filter(q => q.time >= launch.time && q.time <= top.time).reverse()
+      return steps(rise) >= 2 || steps(fall) >= 2 ? launch.time : null
+    }
+    if (steps(fall) < 2) return null
+    if (p.y-top.y > 4*r && rise > 3*r && (hit.turn || view.contact(p.time,true,p)?.distance < 1.1)) return top.time
     return null
   }
 
   queue(view, signal) {
     if (signal.time < this.earliest) return
+    // A flat bottom sampled several times can generate both a recovered
+    // reversal and a later tracker-reported hit for the same kick.
+    if (signal.kind === 'hit' && view.lastImpact && signal.time-view.lastImpact.time < MERGE_MS) return
     const ending = signal.kind === 'floor' || signal.kind === 'catch'
     if (signal.time - this.lastDecision < MERGE_MS && !ending) return
     if (signal.time < this.lastDecision-170) return
@@ -432,6 +546,8 @@ export class Referee {
       })) break
       this.pending.shift()
       this.decide({ time:at, signals:group.signals })
+      this.trace?.write('decision',this.detection)
+      this.onDetection?.(this.detection)
     }
   }
 
@@ -444,6 +560,7 @@ export class Referee {
       if (!own && !view.movingAt(time)) continue
       const contact = view.contact(own?.time ?? time,has('hit') || has('turn'),own?.point)
       if (contact && contact.distance <= 1.38) {
+        contact.measured = measuredContact(contact,own)
         if (!own) {
           contact.support = true
           // A person next to the flight path in projection is poor evidence
@@ -456,45 +573,119 @@ export class Referee {
     }
     const ranked = [...contacts.values()].sort((a,b) => b.strength-a.strength)
     const best = ranked[0]
-    const hand = [...contacts].find(([view,c]) => {
-      if (c.part !== 'hand' || c.ambiguous) return false
-      if (has('catch') && time-this.lastDecision >= 260 && c.distance < 1.05 && view.held(time)) return true
-      const swat = has('swat') || has('turn') || has('ceiling')
-      if (!swat && !has('hit')) return false
-      const hips = view.at(time).find(p => p.id === c.id)?.hips
-      const p = nearest(view.path,time,85)
-      const low = hips && p && p.y > hips.y-.08
-      return c.distance < (low ? .46 : .91)
-    })?.[1]
-    const handTouch = hand && hand.strength >= best.strength*.64
-    const rebounds = hits.map(s => s.view.rebound(s.time,s.point)).filter(Boolean)
+    const bounces = hits.map(s => s.view.rebound(s.time,s.point))
+    const rebounds = bounces.filter(Boolean)
     const floor = signals.find(s => s.resting) ?? signals.find(s => s.kind === 'floor')
     const lifted = hits.some(s => {
       const p = s.point ?? nearest(s.view.path,s.time,80)
       return p && liftedLeg(s.view.poses,p,s.view.aspect)
     })
-    const save = hits.some(s => s.turn) || rebounds.some(r => r.saved || r.turned) ||
-      (lifted && rebounds.some(r => r.rise > r.r*1.8 && !r.grounded))
+    // Weak rebounds can also be deliberate passes. Trust a visible kick
+    // well clear of support, but not a leg projected onto the floor.
+    const kicked = hits.some((s,i) => {
+      const c = contacts.get(s.view)
+      if (!c || !['foot','leg'].includes(c.part) || c.ambiguous || c.distance > .75) return false
+      const p = s.point ?? nearest(s.view.path,s.time,80)
+      const r = bounces[i]
+      return p && r && r.level != null && r.level-p.y > 2.5*r.r && r.rise > 3*r.r
+    })
+    const save = kicked || hits.some(s => s.turn) || rebounds.some(r => r.saved || r.turned) ||
+      (lifted && rebounds.some(r => r.rise > r.r*1.8 && !r.grounded && !(r.near && r.weak)))
     const continued = floor && [...this.views.values()].some(v =>
-      (v !== floor.view || floor.lost) && v.stillFlying(floor.time))
-    const low = !best || ['foot','leg','player'].includes(best.part)
-    const grounded = (floor && !continued && (floor.resting || !save)) ||
-      (!save && low && rebounds.some(r => r.weak || (r.grounded && r.fall > 2*r.r)))
+      (v !== floor.view || floor.lost) && (v.stillFlying(floor.time) || v.airborneAt(floor.time) ||
+        (floor.obscured && v.airborneAt(floor.time+340))))
+    const low = !best || best.support || ['foot','leg','player'].includes(best.part)
+    const weakDrop = !save && low && hits.some((s,i) => {
+      const r = bounces[i]
+      if (!r || !(r.weak || (r.grounded && r.fall > 2*r.r))) return false
+      return ![...this.views.values()].some(v => v !== s.view && v.airborneAt(s.time))
+    })
+    const grounded = !continued && ((floor && (floor.resting || !save)) || weakDrop)
+    // A crossing in a second view, a reconstructed point behind a player
+    // and a stale pose can each suggest a hand. None proves a foul.
+    const views = new Set(signals.map(s => s.view)).size
+    const report = this.detection = detection('ignored',time,views,'No confirmed impact')
+    const scores = report.scores
+    const overhead = signals.find(s => s.kind === 'ceiling') ?? signals.find(s => s.kind === 'apex')
+    if (overhead?.kind === 'apex') {
+      scores.ceiling = Math.min(.4,unit(.15+overhead.excess*8))
+      report.evidence = 'High arc without a sharp return'
+    } else if (overhead) {
+      scores.ceiling = Math.min(.97,(overhead.outside ? .55 : .65) + overhead.excess*5)
+    }
+    if (floor) scores.floor = (floor.resting ? .96 : .76) * (continued ? .22 : 1)
+    for (const r of rebounds) {
+      const loss = unit(1-r.rise/Math.max(r.r,r.fall))
+      const support = r.grounded ? .65 : r.near ? .37 : r.weak ? .35 : 0
+      scores.floor = Math.max(scores.floor,unit(support+.55*loss)*(save ? .3 : 1))
+    }
+    if (hits.length || has('turn')) {
+      const direct = hits.some(h => !h.bridge)
+      const strength = best && !best.ambiguous ? unit(1-best.distance/1.5) : 0
+      scores.touch = unit((direct ? .56 : .33)+.32*strength+.13*(views-1)+
+        (save ? .11 : 0)) * (grounded ? .25 : 1)
+    }
+    let caught = false
+    for (const [view,c] of contacts) {
+      if (!['hand','face','groin'].includes(c.part)) continue
+      const own = signals.filter(s => s.view === view)
+      const p = nearest(view.path,c.time,65)
+      const age = Math.abs(c.poseTime-c.time)
+      const quality = unit(1-c.distance*.5-age/480)
+      const direct = p && !c.support && !c.ambiguous && age <= 95 &&
+        own.some(s => !s.bridge && s.kind !== 'floor') && c.strength >= best.strength*.75
+      if (c.part === 'hand') {
+        const hold = direct && own.some(s => s.kind === 'catch') && time-this.lastDecision >= 260 &&
+          c.distance < .78 && view.held(c.time,c)
+        const impact = direct && own.some(s => ['hit','turn','swat'].includes(s.kind) && !s.bridge)
+        const raised = p && p.y < c.hips.y-.22*c.scale
+        const contact = impact && raised && c.distance < .55 && p.confidence >= .62 &&
+          c.scale < 13*p.r*view.aspect && c.scale > 3.8*p.r*view.aspect
+        const confirmed = (hold || contact) && !lifted && !grounded &&
+          !ranked.some(other => other !== c && !other.support && other.part !== 'hand' && other.distance <= 1)
+        if (confirmed && hold) caught = true
+        scores.hand = Math.max(scores.hand,confirmed ? .65+.35*quality : .42*quality)
+        if (!confirmed) report.evidence = 'Unconfirmed wrist overlap'
+      } else {
+        const supported = direct && c === best && (c.part !== 'groin' || !lifted) &&
+          !ranked.some(other => other !== c && other.part !== c.part && other.distance < 1)
+        scores[c.part] = Math.max(scores[c.part],quality*(supported ? 1 : .35))
+      }
+    }
+    const handTouch = scores.hand >= .65
     if (handTouch || grounded) {
       this.phase = 'waiting'
       const end = handTouch ? time : floor?.time ?? time
       for (const v of this.views.values()) {
         const p = nearest(v.path,end,120)
         const fall = p && p.y-Math.min(...v.path.filter(q => q.time <= p.time && q.time > end-550).map(q => q.y))
-        v.landing = !handTouch && p && fall > 3*p.r*v.aspect ? { ...p,fall } : null
+        v.landing = handTouch ? null : { time:end,y:p?.y,fall:fall ?? 0 }
       }
-      this.onEvent({ kind:handTouch ? 'hand' : 'floor', time:end })
+      report.kind = handTouch ? 'hand' : 'floor'
+      report.time = end
+      report.evidence = handTouch ? (caught ? 'Ball held at the hand' : 'Raised hand at deflection') :
+        floor?.resting ? 'Ball settled after descent' : floor?.obscured ? 'Low descent out of sight' :
+        floor?.lost ? 'Descent to support, then lost' :
+        rebounds.some(r => r.grounded) ? 'Rebound at floor height' : 'Weak low rebound'
+      // If the ball only comes back rolling seconds after it disappeared,
+      // close the previous round quietly. Do not announce a new impact.
+      const silent = !!(!handTouch && floor?.resting && !hits.length &&
+        [...this.views.values()].every(v => end-v.floor.lastDescent > 1200))
+      if (silent) report.evidence = 'Already on the floor when sighted again'
+      this.onEvent({ kind:report.kind, time:end, silent })
       return
     }
     if (time-this.lastDecision < MERGE_MS) return
+    if (hits.length === 1 && !lifted) {
+      if (!save && (continued || rebounds.some(r => r.weak && !r.turned && low))) return
+      if (rebounds.length && rebounds[0].fall < .5*rebounds[0].r && !rebounds[0].turned &&
+          !hits[0].turn && !has('turn')) return
+    }
     if (has('ceiling') && time-this.lastCeiling > 550 && !has('hit') &&
         (!best || !['head','face'].includes(best.part))) {
       this.lastCeiling = time
+      report.kind = 'ceiling'
+      report.evidence = overhead.outside ? 'Fast return above frame' : 'Abrupt overhead reversal'
       this.onEvent({ kind:'ceiling', time })
       return
     }
@@ -517,29 +708,96 @@ export class Referee {
         clear.set(s.view,{ id:null, ball:p, time:s.time, strength:.3 })
       }
     }
-    const change = this.team ? this.changed(clear) : true
+    if (clear.size && this.team) {
+      for (const view of this.views.values()) {
+        const c = clear.get(view)
+        if (c?.ball || contacts.get(view)?.ambiguous) continue
+        const ball = view.flightPoint(time)
+        if (!ball) continue
+        if (c) c.ball = ball
+        else clear.set(view,{ id:null,ball,time,strength:0,support:true })
+      }
+    }
+    const owner = this.team && this.resolvePlayer && this.sharedPlayer(clear,time)
+    const change = this.team ? owner?.change ?? this.changed(clear) : true
     const kind = change === null ? 'unknown' : change ? 'count' : 'repeat'
     // An unresolved observation must not suppress a late, identifiable
-    // contact from another view. It has not changed either score or owner.
-    if (change !== null) this.lastDecision = time
+    // contact from another view.
+    if (change !== null) {
+      this.lastDecision = time
+      for (const hit of hits) hit.view.lastImpact = {time:hit.time}
+    }
     if (change) this.lastPlayer = clear
-    else if (change === false) {
+    else if (change === null && [...this.lastPlayer.values()].every(c => c.id == null) &&
+        [...clear.values()].some(c => c.id != null && !c.support)) {
+      // An anonymous impact expires as a position reference. Establish a
+      // known player without awarding a point for the uncertain handoff,
+      // or every subsequent pass could stay unresolved for the whole round.
+      this.lastPlayer = clear
+    } else if (change === false) {
       for (const [view,c] of clear) {
         if (c.id != null && (!c.support || !this.lastPlayer.has(view))) this.lastPlayer.set(view,c)
       }
     }
-    const effect = ['face','groin'].includes(best?.part) && !best.ambiguous && best.distance < 1.06 ? best.part : null
-    this.onEvent({ kind, time, effect, part:best?.part === 'hand' ? 'player' : best?.part })
+    const effect = scores.groin > .72 ? 'groin' : scores.face > .54 ? 'face' : null
+    const part = !effect && ['hand','groin','face'].includes(best?.part) ? 'player' : best?.part
+    report.kind = kind
+    report.effect = effect
+    report.evidence = kind === 'unknown' ? 'Player unclear' : kind === 'repeat' ? 'Same player' :
+      hits.some(s => s.bridge) ? 'Deflection across a gap' : 'Deflection · '+(part ?? 'player')
+    if (owner) {
+      report.player = owner.id
+      report.identityConfidence = owner.confidence
+    }
+    this.onEvent({ kind, time, effect, part })
+  }
+
+  sharedPlayer(contacts,time) {
+    const matched = []
+    let owner, strongest = 0, mapped = 0
+    for (const [view,c] of contacts) {
+      if (!c.measured) continue
+      strongest = Math.max(strongest,c.strength)
+      const link = this.resolvePlayer(view,c.id,c.poseTime)
+      if (!Number.isInteger(link?.id) || !(link.confidence >= .8 && link.confidence <= 1) ||
+          link.estimated || link.faded) continue
+      if (owner && owner.id !== link.id) return null
+      if (!owner || link.confidence > owner.confidence) {
+        owner = {id:link.id,confidence:link.confidence,time}
+      }
+      mapped = Math.max(mapped,c.strength)
+      matched.push(c)
+    }
+    if (!owner || mapped < .75*strongest) return null
+    const prior = [...this.lastPlayer.values()].find(c => c.owner?.time === this.lastDecision)?.owner
+    if (prior && time-prior.time <= 2300) {
+      owner.change = owner.id !== prior.id
+      // Fall back to the local evidence if alignment would split a stable
+      // player track or merge two players seen together in the same view.
+      for (const [view,c] of contacts) {
+        const a = this.lastPlayer.get(view)
+        if (!a?.measured || !c.measured || Math.abs(a.time-prior.time) > MERGE_MS) continue
+        if (owner.change && a.id === c.id) return null
+        if (!owner.change && a.id !== c.id &&
+            (a.visibleIds?.includes(c.id) || c.visibleIds?.includes(a.id))) return null
+      }
+    }
+    // Snapshot the match. A later reassignment must not change a previous
+    // call, and invalidating a camera removes just its own evidence.
+    for (const c of matched) c.owner = owner
+    return owner
   }
 
   changed(clear) {
     if (!this.lastPlayer.size) return clear.size ? true : null
     const known = map => new Map([...map].filter(([,c]) => c.id != null))
     const previous = known(this.lastPlayer), current = known(clear)
-    if (previous.size && current.size) {
-      const change = differentPlayer(previous,current)
-      if (change !== null) return change
-    }
+    const change = previous.size && current.size ? differentPlayer(previous,current) : null
+    if (change || (change === false && [...current].some(([view,c]) => {
+      const before = previous.get(view)
+      return before && !c.support && !before.support && c.part !== 'player' && before.part !== 'player'
+    }))) return change
+    let wideViews = 0
     for (const [view,c] of clear) {
       const prior = this.lastPlayer.get(view)
       if (!prior?.ball || !c.ball || c.time-prior.time > 2300) continue
@@ -548,11 +806,17 @@ export class Referee {
       const player = view.at(other.time).find(p => p.id === body.id) ?? body
       const radius = Math.max(prior.ball.r,c.ball.r)
       const separation = Math.abs(prior.ball.x-c.ball.x)/radius
+      if (separation > 8) wideViews++
+      const sizeRatio = Math.min(prior.ball.r,c.ball.r)/radius
+      // When the two players line up, separation in depth can be much
+      // larger than the distance between their projected contact points.
+      if (c.time-prior.time > 400 && sizeRatio < .53 &&
+          (c.raised || prior.raised || separation > 5)) return true
       if (player.hips) {
         const reach = Math.abs(other.ball.x*view.aspect-player.hips.x)/player.scale
         if (reach > 1.55 && separation > 6) return true
       } else if (separation > 14) return true
     }
-    return null
+    return wideViews >= 2 ? true : change
   }
 }

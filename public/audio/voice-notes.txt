@@ -28,23 +28,15 @@ floor.mp3 — “Mann!”
   These show excerpts are for the local office soundboard. No
   redistribution license for the original recordings has been verified.
 
-Counting voices
-
-count-jonas.mp3 — Jonas, Austrian German
-count-tanja.mp3 — Tanja, German
-count-christoph.mp3 — Christoph, German
-  Pre-rendered with Microsoft Edge German neural speech using edge-tts.
-  Only German number words were used as input. Each number was cut at
-  a pause in a spoken list, faded at its boundaries and level-matched.
-  The game plays the files locally and makes no speech service calls.
-  https://github.com/rany2/edge-tts
+German counting
 
 count-recorded.mp3 — Recorded
   Spoken numbers 1 to 100 from “Counting Numbers 1 to 100 in Easy German”
   by Get Germanized, via Ramin’s German Numbers Trainer. The words were
   trimmed, tempo-adjusted and level-matched. Larger hundreds combine
-  pieces of those recordings. Jonas supplies zero and the extra scale
-  words for thousands and above.
+  pieces of those recordings. “Null” and “tausend” are phonetic edits
+  from the same speaker. Scores of a million or more are read digit by
+  digit. All counting audio is stored and played locally.
   https://www.youtube.com/watch?v=auf82gOdh8A
   https://github.com/rasadeghnasab/german-numbers-trainer
   The trainer repository's MIT notice is included in numbers-license.txt.

@@ -1,8 +1,10 @@
 import { readSetting, writeSetting } from './settings.js'
+import { setupLab } from './lab.js'
+import { setupFusion } from './fusion.js'
 import { Referee } from './referee.js'
 import { GameSound } from './sound.js'
 import { setupSoundPanel } from './sound-panel.js'
-import { SessionRecorder } from './recorder.js'
+import { SessionRecorder, TrackingLog } from './recorder.js'
 import { setupCameras, resetCameras, status, clips, recordingStatus } from './cameras.js'
 
 const el = id => document.getElementById(id)
@@ -126,6 +128,7 @@ function refresh() {
 }
 
 function paintScore() {
+  ref.trace?.write('score',{ score:total,phase,team:ref.team })
   score.textContent = total
   score.className = total >= 1000 ? 'wide' : total >= 100 ? 'long' : ''
   el('subtract').disabled = total === 0
@@ -168,7 +171,7 @@ function saveRound(reason) {
   el('clock').textContent = '00:00'
 }
 
-function endRound(kind, time, manual = false) {
+function endRound(kind, time, manual = false, silent = false) {
   if (phase !== 'live') return
   // A delayed second view may confirm that a just-scored rebound was the
   // drop itself. Preserve earlier kicks and all manual adjustments.
@@ -179,13 +182,16 @@ function endRound(kind, time, manual = false) {
   previousPlayer = ref.lastPlayer
   saveRound(ending)
   phase = 'armed'
-  reset('waiting',endedAt+500)
+  // The referee already waited for the rebound before confirming a drop.
+  // Let it see the next lift immediately. Residual hops are held back by
+  // the per-camera landing check.
+  reset('waiting',endedAt)
   eventUntil = 0
   showPhase()
-  sound.effect(kind)
+  sound.endRound(kind,endedAt,rounds.at(-1).score,manual,silent)
 }
 
-function onCall({ kind, time, effect, part }) {
+function onCall({ kind, time, effect, part, silent }) {
   if (kind === 'toss') {
     previousPlayer = null
     phase = 'live'
@@ -195,7 +201,7 @@ function onCall({ kind, time, effect, part }) {
     return
   }
   if (phase !== 'live') return
-  if (kind === 'hand' || kind === 'floor') return endRound(kind,time)
+  if (kind === 'hand' || kind === 'floor') return endRound(kind,time,false,silent)
   if (kind === 'ceiling') {
     showEvent('Ceiling!')
     sound.effect('ceiling')
@@ -278,6 +284,7 @@ function showPhase() {
 for (const mode of ['team','solo']) {
   el(mode).onclick = () => {
     ref.team = mode === 'team'
+    ref.trace?.write('mode',{ team:ref.team })
     el('team').setAttribute('aria-pressed',String(ref.team))
     el('solo').setAttribute('aria-pressed',String(!ref.team))
     showEvent(ref.team ? 'Only a different player can score next' : 'Every legal touch counts')
@@ -334,6 +341,19 @@ const recorder = new SessionRecorder({
     event:eventText || (phase === 'armed' ? el('call').textContent : '') }),
   onState(active) {
     recordingStatus(active)
+    recordingState(active)
+    const save = el('saveTracking')
+    if (active) {
+      save.hidden = true
+      save.onclick = null
+      ref.trace = new TrackingLog({score:total,phase,team:ref.team})
+    } else {
+      const log = ref.trace
+      ref.trace = null
+      log.finish()
+      save.hidden = false
+      save.onclick = () => log.download()
+    }
     recordAt = performance.now()
     el('record').classList.toggle('recording',active)
     tool('record',active ? 'circle-stop' : 'circle-dot',active ? 'Stop and download video' : 'Record a session')
@@ -394,7 +414,17 @@ sound.enabled = !muted
 const stopPreview = setupSoundPanel(sound,notify)
 audioButton()
 ref.reset('waiting',performance.now())
-setupCameras(ref,() => recorder.active,notify)
+setupFusion(ref)
+const recordingState=setupLab(ref)
+const connect = setupCameras(ref,() => recorder.active,notify)
+// A direct review link should not take over live phones or start a camera.
+if (location.hash === '#replay') {
+  el('lab').addEventListener('close',() => {
+    window.history.replaceState(null,'',location.pathname+location.search)
+    connect()
+  },{once:true})
+  el('openLab').click()
+} else connect()
 history()
 showPhase()
 setInterval(refresh,250)

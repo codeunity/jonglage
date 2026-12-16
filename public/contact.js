@@ -14,7 +14,10 @@ export function bodies(players, aspect, poseTime) {
   // players from adjacent poses. Two tracks seen together are distinct.
   const visibleIds = players.map(p => p.id)
   return players.flatMap(({ id, landmarks, shirt }) => {
-    const points = landmarks.map(p => p && p.visibility >= .48 ? { x:p.x*aspect, y:p.y } : null)
+    // z, when available, is in metres relative to the person's hips. Keep
+    // it for joint comparisons only. It is not distance from the camera.
+    const points = landmarks.map(p => p && p.visibility >= .48 ?
+      { x:p.x*aspect, y:p.y, ...(Number.isFinite(p.z) ? {z:p.z} : {}) } : null)
     const shoulders = mid(points[11], points[12])
     const hips = mid(points[23], points[24])
     if (!shoulders || !hips) return []
@@ -26,6 +29,9 @@ export function bodies(players, aspect, poseTime) {
 
 function contactFor(person, p, radius) {
   const { points:k, scale:s, hips, shoulders } = person
+  // Compare apparent torso and ball sizes before trusting pixel overlap.
+  // Allow wide margins for foreshortening and a partially occluded ball.
+  if (s < 3.4*radius || s > 14*radius) return null
   let best = null
   function test(part, distance, padding) {
     // Constrain generous body-region matches when pose data is uncertain.
@@ -46,7 +52,7 @@ function contactFor(person, p, radius) {
         y:finger.y + reach*(finger.y-wrist.y)
       })
     }))
-    if (hand < radius*1.15 + s*.105) test('hand', hand, .112)
+    if (wrist && hand < radius*1.15 + s*.105) test('hand', hand, .112)
     test('leg', lineDistance(p, k[23+side], k[25+side]), .128)
     test('leg', lineDistance(p, k[25+side], k[27+side]), .087)
     test('foot', lineDistance(p, k[29+side] || k[27+side], k[31+side]), .09)
@@ -65,9 +71,14 @@ function contactFor(person, p, radius) {
     const crown = { x:head.x, y:head.y-.15*s }
     test(face ? 'face' : 'head', lineDistance(p, head, crown), .18)
   }
-  if (k[23] && k[24] && p.y > hips.y + s*.025 && p.y < hips.y + s*.225 &&
-      Math.abs(p.x - hips.x) < Math.min(.09*s, .33*dist(k[23], k[24]))) {
-    if (best && best.part !== 'hand') best.part = 'groin'
+  // A foreground kick can project directly across a distant person's
+  // pelvis. Require comparable depth, a frontal stance and both legs down.
+  if (best?.part === 'body' && k[23] && k[24] && k[25] && k[26] &&
+      radius > .075*s && radius < .205*s && Math.abs(k[23].x-k[24].x) > .21*s &&
+      p.y > hips.y + s*.055 && p.y < hips.y + s*.19 &&
+      Math.abs(p.x - hips.x) < .075*s &&
+      [k[25],k[26]].every(knee => knee.y > hips.y+.46*s && !(knee.z < -.23))) {
+    best.part = 'groin'
   }
   if (!best) return null
   const { id, shirt, scale, poseTime, visibleIds } = person
@@ -96,16 +107,27 @@ export function playerInReach(poses, ball, aspect) {
       const { id, shirt, points:k, scale, hips, shoulders, visibleIds } = person
       const poseTime = person.poseTime ?? pose.time
       const age = Math.abs(poseTime-ball.time)
-      if (age > 600) continue
+      if (age > 600 || scale < 3.4*ball.r*aspect || scale > 14*ball.r*aspect) continue
       if (p.y < shoulders.y-scale*1.1 || p.y > hips.y+scale*2.15) continue
       const spine = lineDistance(p,shoulders,hips)
       const limbs = k.filter(Boolean).reduce((d,point) => Math.min(d,dist(p,point)),Infinity)
-      const distance = (.7*limbs+.3*spine)/(scale+ball.r*aspect) + age/1150
+      const depthMismatch = Math.abs(Math.log(scale/(ball.r*aspect*7)))
+      // A low phone looking across play can see the swinging shoe just
+      // before and after the ball passes over it, a frame apart. Use an
+      // extended kick to identify the player only on a measured reversal.
+      const swing = age <= 175 && [0,1].some(side => {
+        const knee = k[25+side], toe = k[31+side] || k[27+side]
+        if (!knee || !toe || knee.y > hips.y+.16*scale || toe.y > hips.y+.35*scale) return false
+        return Math.abs(toe.x-hips.x) > scale*.74 && Math.abs(toe.x-p.x) < scale*.42 &&
+          p.y <= toe.y && toe.y-p.y < scale*1.35+ball.r*aspect
+      })
+      const distance = swing ? .45+age/600 :
+        (.7*limbs+.3*spine)/(scale+ball.r*aspect) + age/1150 + depthMismatch*.38
       if (distance > 1.48 || distance >= (candidates.get(id)?.d ?? Infinity)) continue
       const crown = k[0] && p.y < k[0].y && dist(p,k[0]) < scale*.42+ball.r*aspect
-      candidates.set(id,{ id, shirt, hips, scale, visibleIds, time:ball.time, poseTime,
+      candidates.set(id,{ id, shirt, hips, scale, visibleIds, time:ball.time, poseTime, swing,
         part:crown ? 'head' : 'player',d:distance,
-        strength:.44/(.65+distance),distance:crown ? 1.08 : 1.32 })
+        strength:(swing ? .68 : .44)/(.65+distance),distance:crown ? 1.08 : 1.32 })
     }
   }
   const [a,b] = [...candidates.values()].sort((a,b) => a.d-b.d)
@@ -115,25 +137,43 @@ export function playerInReach(poses, ball, aspect) {
 
 // A projected wrist is frequently at knee height in a frontal view. A
 // nearby lifted leg makes it unsafe to call a hand on a direction change.
-export function liftedLeg(poses, ball, aspect) {
+export function raisedContact(poses, ball, aspect) {
   const p = { x:ball.x*aspect,y:ball.y }
+  const radius = ball.r*aspect
+  let best, runnerUp
   for (const pose of poses) {
-    if (Math.abs(pose.time-ball.time) > 190) continue
-    for (const {points:k,hips,scale} of pose.people) {
-      if (p.y < hips.y-1.08*scale) continue
+    const age = Math.abs(pose.time-ball.time)
+    if (age > 190) continue
+    for (const person of pose.people) {
+      const {points:k,hips,scale,id,shirt,visibleIds} = person
+      if (p.y < hips.y-1.08*scale || scale < 3.4*radius || scale > 14*radius) continue
       for (const side of [0,1]) {
         const ankle = k[27+side] || k[31+side], knee = k[25+side]
         if (!ankle && !knee) continue
         if (ankle && ankle.y > hips.y+scale*1.13 && (!knee || knee.y > hips.y+scale*.46)) continue
-        const gap = Math.min(lineDistance(p,knee,ankle),lineDistance(p,ankle,k[31+side]))
+        const foot = lineDistance(p,ankle,k[31+side])
+        const leg = lineDistance(p,knee,ankle)
+        const gap = Math.min(leg,foot)
         // A raised knee can hide the ball from this view, with a wrist
         // projected over it. Only extend the margin for an actual high knee.
         const margin = knee && knee.y < hips.y-.1*scale ? .71 : .47
-        if (gap < ball.r*aspect + scale*margin) return true
+        if (gap >= radius + scale*margin) continue
+        const distance = gap/(radius+.17*scale)+age/320
+        const c = {id,shirt,hips,scale,visibleIds,poseTime:pose.time,time:ball.time,
+          part:foot <= leg ? 'foot' : 'leg',distance,strength:1/(.4+distance)}
+        if (!best || distance < best.distance) {
+          if (best && best.id !== id) runnerUp = best
+          best = c
+        } else if (best.id !== id && (!runnerUp || distance < runnerUp.distance)) runnerUp = c
       }
     }
   }
-  return false
+  if (best) best.ambiguous = !!runnerUp && runnerUp.distance-best.distance < .24
+  return best
+}
+
+export function liftedLeg(poses, ball, aspect) {
+  return !!raisedContact(poses,ball,aspect)
 }
 
 // Channel proportions tolerate exposure changes between views. Near black,
@@ -160,15 +200,27 @@ function reacquired(a, b) {
   return hue === null ? rgb < 24 : hue < .08 && rgb < 95
 }
 
-// Player IDs are stable only within a single view. Compare last and current
-// contacts inside each view first. Never equate two cameras' local IDs.
+// A projected ball, a player passing by or a body carried forward for the
+// animation cannot establish a shared identity for a touch.
+export function measuredContact(c, signal) {
+  return (signal?.kind === 'hit' || signal?.kind === 'turn') && !signal.bridge &&
+    !c.ambiguous && Number.isInteger(c.id) && c.id >= 0 &&
+    Math.abs(c.poseTime-c.time) <= 145 && c.part !== 'hand' &&
+    (c.part !== 'player' || c.swing) && (c.distance <= 1.1 || c.raised || c.swing)
+}
+
+// Compare local IDs only within the camera that assigned them.
 export function differentPlayer(previous, contacts) {
   if (!previous.size) return contacts.size ? true : null
   let same = 0, different = 0
   for (const [view, now] of contacts) {
     const before = previous.get(view)
     if (!before) continue
-    const weight = Math.min(now.strength, before.strength)
+    let weight = Math.min(now.strength, before.strength)
+    // A view that separates both players and sees an extended kick beats
+    // another camera's generic nearest-player guess through an overlap.
+    if ((now.swing || before.swing) && (now.visibleIds?.includes(before.id) ||
+        before.visibleIds?.includes(now.id))) weight *= 1.5
     // Negative IDs are auxiliary upper-body detections. If a normal
     // skeleton returns in the same position, this alone is no new pass.
     const partial = (now.id < 0 || before.id < 0) && now.hips && before.hips &&

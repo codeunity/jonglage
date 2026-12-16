@@ -7,6 +7,7 @@
   <title>Jonglage · codeunity</title>
   <link rel="icon" href="/ball.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/lab.css">
   <script type="module" src="/app.js"></script>
 </head>
 <body>
@@ -15,7 +16,7 @@
     <div class="tools">
       <button id="record" title="Record a session"><i data-icon="circle-dot"></i><span>Record</span></button>
       <button id="help" title="How to play" aria-label="How to play"><i data-icon="circle-help"></i></button>
-      <button id="effects" title="Choose your speaker, counting voice and sounds" aria-haspopup="dialog"><i data-icon="audio-lines"></i>Sounds</button>
+      <button id="effects" title="Choose your speaker and sounds" aria-haspopup="dialog"><i data-icon="audio-lines"></i>Sounds</button>
       <button id="expand" title="Fullscreen scoreboard" aria-label="Fullscreen scoreboard"><i data-icon="maximize"></i></button>
     </div>
   </nav></header>
@@ -61,6 +62,7 @@
         <div class="preview" id="placeholder"><i data-icon="video-off"></i><span>Camera off</span></div>
         <div id="views" hidden></div>
         <button id="camera"><i data-icon="video"></i><span>Enable laptop camera</span></button>
+        <button id="openLab" aria-haspopup="dialog"><i data-icon="box"></i>3D view &amp; replay<span id="ballSignal"></span></button>
         <button id="pair"><i data-icon="smartphone"></i><span><b>Add phone camera</b><small id="phoneStatus">Cover another angle</small></span><i data-icon="chevron-right"></i></button>
         <p id="cameraHelp" role="status">Keep everyone’s hands and feet in view. Place a second camera at a side angle to cover blind spots.</p>
       </aside>
@@ -72,6 +74,50 @@
     </section>
     <details id="history" hidden><summary>Round history</summary><div id="rows"></div></details>
   </main>
+  <dialog id="lab" aria-labelledby="labTitle">
+    <div class="labHead">
+      <h2 id="labTitle">3D view</h2>
+      <select id="labSource" aria-label="Camera or replay"></select>
+      <button class="close" aria-label="Close 3D view"><i data-icon="x"></i></button>
+    </div>
+    <div class="studio">
+      <div class="monitor">
+        <div class="stage">
+          <canvas id="space" aria-label="Estimated positions of players and ball. Drag to orbit."></canvas>
+          <div class="legend">
+            <span id="labMode"></span><span id="labSeen"></span>
+            <span id="labAlignment" hidden></span>
+          </div>
+          <div id="labMessage"></div>
+          <div class="angles">
+            <button id="orbit">Orbit</button><button id="overhead">Top</button>
+          </div>
+          <small id="depthNote">Estimated depth · Drag to rotate</small>
+        </div>
+        <div class="playback">
+          <button id="labPlay" title="Pause or play"><i data-icon="pause"></i></button>
+          <button id="labBack" title="Previous decision" aria-label="Previous decision">‹</button>
+          <input type="range" id="scrub" aria-label="Replay time" min="0" max="1" value="0" step="1">
+          <button id="labNext" title="Next decision" aria-label="Next decision">›</button>
+          <output id="labTime">0.0 s</output>
+          <button id="labLive">Live</button>
+        </div>
+        <div id="labTip"></div>
+        <div id="labStats"></div>
+      </div>
+      <div class="signals">
+        <div class="reading"><strong id="labDecision">Waiting for a touch</strong><small id="labStamp"></small></div>
+        <div id="labReason"></div>
+        <div id="meters"></div>
+        <small>Evidence strength, not the probability a call is correct. Several signals can overlap.</small>
+        <div id="verdict">
+          <div>Was this call right?</div>
+          <div class="row"><button id="labYes">Yes</button><button id="labNo">No</button></div>
+          <small id="labRate"></small>
+        </div>
+      </div>
+    </div>
+  </dialog>
   <dialog id="guide">
     <button class="close" aria-label="Close"><i data-icon="x"></i></button>
     <h2>How to play</h2>
@@ -80,7 +126,8 @@
     <p>If a chair may be blocking a view, a warning appears below that camera. Move the chair or raise the camera until you can see everyone’s feet. The app can miss obstructions.</p>
     <p>Counting is automatic once a camera is connected. Lift the ball with a foot or toss it up. The next legal touch scores. In <b>Team</b>, pass to another player for the next point. Ambiguous touches are skipped. <b>Solo</b> counts every legal touch.</p>
     <p>A drop or hand touch saves the score and resets the round. Pause briefly, then toss again. Use Undo to reverse the call. A forehead or crown header counts normally. The ceiling, face and groin have their own sounds.</p>
-    <p>Press <kbd>M</kbd> to mute or unmute without interrupting play. Open <b>Sounds</b> to choose a speaker, test the output or pick your German voice and reactions. Previews play even if the game is muted.</p>
+    <p>Open <b>3D view &amp; replay</b> to review the last 30 seconds or a recorded session. With two or more cameras, <b>Combined</b> aligns their views automatically. Keep the cameras still and move the ball where they can all see it. Faded players show estimated positions during gaps. Drag to orbit or choose a single camera to inspect its angle.</p>
+    <p>Press <kbd>M</kbd> to mute or unmute without interrupting play. Open <b>Sounds</b> to choose a speaker, test the recorded German count or choose a hand call. Previews play even if the game is muted.</p>
     <p>Use <kbd>+</kbd> and <kbd>−</kbd> for corrections, <kbd>F</kbd> for floor and <kbd>H</kbd> for hand. Press <kbd>Space</kbd> to finish a round manually, then save or resume.</p>
     <p>Camera processing runs on the devices. Phones share tracking and previews with this laptop over the local network. Scores are saved in this browser. Recording is optional.</p>
   </dialog>
@@ -107,18 +154,16 @@
   <dialog id="soundPanel" aria-labelledby="soundTitle">
     <button class="close" aria-label="Close"><i data-icon="x"></i></button>
     <h2 id="soundTitle">Sound check</h2>
-    <p>Pick a voice or hand call to save it. Previews play even when muted.</p>
+    <p>Scores use the recorded German voice. Previews play even when muted.</p>
     <div class="speakerRow">
       <label for="speaker">Speaker</label>
       <select id="speaker" aria-describedby="speakerNote"><option value="">System default</option></select>
-      <button id="testSpeaker" title="Play the selected voice on this speaker"><i data-icon="volume-2"></i>Test</button>
+      <button id="testSpeaker" title="Play eins, zwei, drei on this speaker"><i data-icon="volume-2"></i>Test</button>
     </div>
     <div class="speakerAccess">
       <small id="speakerNote" role="status"></small>
       <button id="moreSpeakers" hidden>Show speakers</button>
     </div>
-    <h3 id="countLabel">German counting</h3>
-    <div id="voiceOptions" class="soundChoices" role="group" aria-labelledby="countLabel"></div>
     <form id="tryScore">
       <label for="sampleScore">Try a score</label>
       <input id="sampleScore" type="number" min="0" max="9007199254740991" required value="21" inputmode="numeric">
@@ -146,7 +191,9 @@
     <button class="close" aria-label="Close"><i data-icon="x"></i></button>
     <h2>Record a session</h2>
     <p>Get everyone’s agreement first. The clip includes the score and all camera views, including phones that join later. Each camera label shows the frame delay in milliseconds. No microphone audio is recorded.</p>
-    <p>The video downloads to this laptop when you stop or after five minutes. Keep this tab open. Nothing is uploaded.</p>
+    <p>The video downloads to this laptop when you stop or after five minutes. The 3D replay and tracking log stay in this tab until you reload or record again. Nothing is uploaded.</p>
+    <p>To review a missed touch, reopen Record after playing. You can save the camera timings, ball positions, player poses and scoring decisions separately.</p>
+    <button id="saveTracking" hidden>Save tracking log</button>
     <p id="recordNote" role="status"></p>
     <button id="recordStart" class="primary"><i data-icon="circle-dot"></i>Start recording</button>
   </dialog>
