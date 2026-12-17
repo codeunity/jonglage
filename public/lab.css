@@ -11,6 +11,12 @@
 .labHead h2{flex:1}
 #labSource{max-width:52%;color:white;background:#202936;border:1px solid var(--line);padding:10px;font:inherit;font-size:14px;border-radius:8px}
 #lab .close{position:static;padding:7px}
+#labSessions{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(158px,100%),1fr));gap:7px;padding:10px 20px;border-bottom:1px solid var(--line)}
+#labSessions a{display:grid;gap:3px;padding:7px 12px;border:1px solid var(--line);border-radius:8px;color:#e3eaf3;background:#1a222c;text-decoration:none;font-size:13px;font-weight:700;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+#labSessions small{font-weight:400;color:#afbdcc;font-size:12px}
+#labSessions a:hover{background:#263442}
+#labSessions a[aria-current]{background:#ff760d12;color:#ffab69;border-color:#ff8a2c}
+#labNotice{padding:10px 20px;color:#ffc585;font-size:13px}
 .studio{display:grid;grid-template-columns:minmax(0,1fr) 295px}
 .monitor{min-width:0;background:#10171e;padding-bottom:18px}
 .stage{position:relative;height:clamp(300px,54vh,590px);overflow:hidden}
@@ -60,10 +66,16 @@
   #labReason{min-height:0}
   #meters{gap:10px}
 }
+@media(max-width:745px){
+  #labSessions{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
 @media(max-width:510px){
   .labHead{padding:10px;gap:6px}
   .labHead h2{font-size:17px}
   #labSource{font-size:12px;padding:8px 5px}
+  #labSessions{gap:5px;padding:7px 10px}
+  #labSessions a{font-size:12px;padding:6px;gap:2px}
+  #labSessions small{font-size:11px}
   .playback{gap:3px;padding:10px 6px}
   .playback button,.angles button{padding:7px}
   #depthNote{font-size:11px;bottom:16px;left:8px;max-width:55%}

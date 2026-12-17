@@ -1,7 +1,7 @@
 import { Floor } from './floor.js'
 import { tossTime } from './vision.js'
-import { bodies, nearestContact, differentPlayer, playerInReach, liftedLeg, raisedContact, measuredContact } from './contact.js'
-import { GRAVITY, nearest, continuous, hiddenImpact, returningImpact, reversal, rebound, overheadImpact } from './motion.js'
+import { bodies, nearestContact, differentPlayer, playerInReach, liftedLeg, raisedContact, measuredContact, swingingFoot } from './contact.js'
+import { GRAVITY, nearest, continuous, hiddenImpact, returningImpact, reversal, rebound, overheadImpact, risingEntry, descendingExit } from './motion.js'
 
 const MERGE_MS = 205
 const DECISION_MS = 290
@@ -98,7 +98,7 @@ class View {
     const pose = this.at(ball.time).find(p => Math.abs(p.hips.x-first.x) < p.scale*.8)
     return { id:pose?.id ?? first.id, hips:pose?.hips ?? {x:first.x,y:first.top+first.scale*1.6},
       shirt:pose?.shirt, time:ball.time, scale:pose?.scale ?? first.scale,
-      distance:1.35, part:'player', strength:.42 }
+      distance:1.35, part:'player', strength:.42, overview:true }
   }
 
   at(time) {
@@ -181,6 +181,33 @@ class View {
       Math.hypot((q.x-p.x)*this.aspect,q.y-p.y) > p.r*this.aspect)
   }
 
+  // Two frozen patches can produce a large apparent reversal in a phone
+  // preview. Without a player or another view, insist on actual travel
+  // through several distinct positions on a single, continuous track.
+  flightSteps(time) {
+    let previous, steps = 0
+    for (const p of this.path) {
+      if (Math.abs(p.time-time) > 360) continue
+      if (previous && !continuous(previous,p,this.aspect)) {
+        if (p.time > time) break
+        steps = 0
+      } else if (previous && Math.hypot((p.x-previous.x)*this.aspect,p.y-previous.y) >
+          this.aspect*Math.max(previous.r,p.r)*.8) steps++
+      previous = p
+    }
+    return steps
+  }
+
+  // A single blurred or clipped radius is unreliable. Check the apparent
+  // depth on the short flight either side of a measured contact.
+  flightRadius(ball) {
+    const sizes = this.path.filter(p => Math.abs(p.time-ball.time) <= 165 &&
+      p.confidence >= .6 && Math.abs(p.x-ball.x) < 7*ball.r).map(p => p.r)
+    if (sizes.length < 3) return null
+    sizes.sort((a,b) => a-b)
+    return sizes[sizes.length >> 1]
+  }
+
   // Keep the 2D location from the other angles too. In a pass one camera
   // often sees the approaching ball but misses the moment of reversal.
   flightPoint(time) {
@@ -242,16 +269,27 @@ class View {
     if (level !== null && level-top.y < 3*top.r*this.aspect) return true
     if (rise < 4.5*r && (level === null || level-top.y < 5*r)) return true
     if (rise < 7*r && top.time-launch.time > 350 && Math.abs(launch.x-top.x) > 8*launch.r) return true
+    // Resetting during a rebound can leave only its apex and descent in
+    // the new path. A second low return does not prove a fresh launch.
+    if (start-landing.time < 1000 && start === top.time && now-landing.time < 1400) {
+      const bottom = arc.reduce((a,b) => a.y > b.y ? a : b)
+      const support = this.floor.height(bottom)
+      if (support !== null && bottom.y >= support-bottom.r*this.aspect &&
+          !liftedLeg(this.poses,bottom,this.aspect)) return true
+    }
     return now-landing.time < 1900 && start-landing.time < 1300 &&
       Math.abs(launch.y-landing.y) < 3.5*r && rise < Math.min(landing.fall*.65,8*r)
   }
 
   recovery() {
     const bridge = hiddenImpact(this.path,this.aspect)
-    if (bridge && bridge.time-this.lastBridge > MERGE_MS &&
-        (!bridge.lateral || this.contact(bridge.time,true,bridge.point))) {
-      this.lastBridge = bridge.time
-      return bridge
+    if (bridge && bridge.time-this.lastBridge > MERGE_MS) {
+      const body = (bridge.lateral || bridge.needsPlayer) && this.contact(bridge.time,true,bridge.point)
+      if ((!bridge.lateral || body) && (!bridge.needsPlayer ||
+          body && !body.ambiguous && body.part !== 'hand' && (body.raised || body.distance <= 1.1))) {
+        this.lastBridge = bridge.time
+        return bridge
+      }
     }
     return reversal(this.path,this.aspect) ?? returningImpact(this.path,this.aspect)
   }
@@ -297,19 +335,22 @@ class View {
   airborneAt(time) {
     const latest = this.path.findLast(p => p.time <= time+400)
     if (!latest || latest.time < time-110) return false
-    let first, previous, moving = 0
+    let first, previous, moving = 0, movedAt = -Infinity
     for (const p of this.path) {
       if (p.time < time-320 || p.time > time+400) continue
       const r = p.r*this.aspect
       if (!previous || !continuous(previous,p,this.aspect)) {
         first = p
         moving = 0
-      } else if (Math.hypot((p.x-previous.x)*this.aspect,p.y-previous.y) > r) moving++
+      } else if (Math.hypot((p.x-previous.x)*this.aspect,p.y-previous.y) > r) {
+        moving++
+        movedAt = p.time
+      }
       previous = p
       if (moving < 2 || first.time > time+100 || p.time < time-110 || p.confidence < .55) continue
       // Before a gap only trust a clearly high trajectory. Near support
       // require continued motion after the reported landing.
-      if (p.time < time+105 && (p.y > .4 || p !== latest &&
+      if (movedAt < time+105 && (p.y > .4 || p !== latest &&
           !this.path.some(q => q.time > p.time && q.time <= time+400 && q.break))) continue
       if (Math.hypot((p.x-first.x)*this.aspect,p.y-first.y) < 3*r) continue
       const level = this.floor.height(p)
@@ -347,7 +388,7 @@ class View {
     }
     // Vertical reversals come from the arc detector. A smooth apex can
     // also reverse the vertical component without any contact.
-    if ((dy > 0 && ey < 0) || (dy < 0 && ey > 0 && !lateral)) return null
+    if (dy*ey < 0 && !lateral) return null
     if ((dx*ex + dy*ey)/(before*after) > .34) return null
     this.lastTurn = c.time
     return { kind:'turn', time:b.time }
@@ -395,7 +436,9 @@ export class Referee {
   }
 
   invalidate(view) {
-    for (const group of this.pending) group.signals = group.signals.filter(s => s.view !== view)
+    for (const group of this.pending) {
+      group.signals = group.signals.filter(s => s.view !== view && !s.flight?.some(f => f.view === view))
+    }
     this.pending = this.pending.filter(g => g.signals.length)
     this.lastPlayer.delete(view)
   }
@@ -405,7 +448,7 @@ export class Referee {
     this.earliest = earliest
     this.pending = []
     this.lastPlayer = new Map()
-    this.lastDecision = this.lastCeiling = -Infinity
+    this.lastDecision = this.lastCeiling = this.lastUnknown = -Infinity
     if (phase !== 'waiting') this.detection = null
     for (const view of this.views.values()) {
       if (phase !== 'waiting') view.landing = null
@@ -474,10 +517,33 @@ export class Referee {
     if (this.phase !== 'live') return
     if (drop) this.queue(view, { ...drop, kind:'floor' })
     if (hit) this.queue(view,hit)
+    else if (result && this.views.size > 1 && time-this.lastDecision > 550) this.crossing(view)
     const turn = result && (high || view.turn())
     if (turn) this.queue(view, turn)
     const hand = view.catchTime(time)
     if (hand !== null) this.queue(view, { kind:'catch', time:hand })
+  }
+
+  // One camera loses a descending pass, a different one picks it up in
+  // flight. Only bridge that blind spot if a unique high swing is visible
+  // in the short interval. Never invent a ball location in the leg view.
+  crossing(outgoing) {
+    const start = risingEntry(outgoing.path,outgoing.aspect)
+    if (!start) return
+    for (const incoming of this.views.values()) {
+      if (incoming === outgoing) continue
+      const end = descendingExit(incoming.path,incoming.aspect,start.time)
+      if (!end) continue
+      const floor = incoming.floor.height(end)
+      if (floor != null && floor-end.y < 2*end.r*incoming.aspect) continue
+      const time = (end.time+start.time)/2
+      if (time-this.lastDecision < 425 || nearest(this.pending,time,MERGE_MS)) continue
+      const swing = swingingFoot(this.views.values(),time)
+      if (!swing) continue
+      this.queue(swing.view,{kind:'hit',bridge:true,time,swing:swing.contact,
+        flight:[{view:incoming,ball:end},{view:outgoing,ball:start}]})
+      return
+    }
   }
 
   openingArc(view,hit) {
@@ -509,7 +575,7 @@ export class Referee {
     // reversal and a later tracker-reported hit for the same kick.
     if (signal.kind === 'hit' && view.lastImpact && signal.time-view.lastImpact.time < MERGE_MS) return
     const ending = signal.kind === 'floor' || signal.kind === 'catch'
-    if (signal.time - this.lastDecision < MERGE_MS && !ending) return
+    if ((signal.began ?? signal.time) - this.lastDecision < MERGE_MS && !ending) return
     if (signal.time < this.lastDecision-170) return
     let group = nearest(this.pending, signal.time, MERGE_MS)
     if (!group) {
@@ -558,7 +624,7 @@ export class Referee {
     for (const view of this.views.values()) {
       const own = hits.find(s => s.view === view) ?? signals.find(s => s.view === view && s.kind !== 'floor')
       if (!own && !view.movingAt(time)) continue
-      const contact = view.contact(own?.time ?? time,has('hit') || has('turn'),own?.point)
+      const contact = own?.swing ?? view.contact(own?.time ?? time,has('hit') || has('turn'),own?.point)
       if (contact && contact.distance <= 1.38) {
         contact.measured = measuredContact(contact,own)
         if (!own) {
@@ -573,7 +639,7 @@ export class Referee {
     }
     const ranked = [...contacts.values()].sort((a,b) => b.strength-a.strength)
     const best = ranked[0]
-    const bounces = hits.map(s => s.view.rebound(s.time,s.point))
+    const bounces = hits.map(s => s.swing ? null : s.view.rebound(s.time,s.point))
     const rebounds = bounces.filter(Boolean)
     const floor = signals.find(s => s.resting) ?? signals.find(s => s.kind === 'floor')
     const lifted = hits.some(s => {
@@ -589,21 +655,28 @@ export class Referee {
       const r = bounces[i]
       return p && r && r.level != null && r.level-p.y > 2.5*r.r && r.rise > 3*r.r
     })
+    // A missed swing can sit several radii above a weak bounce. A lifted
+    // knee in another view is not proof that the shoe reached the ball.
     const save = kicked || hits.some(s => s.turn) || rebounds.some(r => r.saved || r.turned) ||
-      (lifted && rebounds.some(r => r.rise > r.r*1.8 && !r.grounded && !(r.near && r.weak)))
+      (lifted && hits.some((s,i) => {
+        const r = bounces[i], c = contacts.get(s.view)
+        return r && r.rise > r.r*1.8 && !r.grounded &&
+          (!r.weak || (!r.near && c?.distance <= 1 && ['foot','leg'].includes(c.part)))
+      }))
     const continued = floor && [...this.views.values()].some(v =>
       (v !== floor.view || floor.lost) && (v.stillFlying(floor.time) || v.airborneAt(floor.time) ||
         (floor.obscured && v.airborneAt(floor.time+340))))
     const low = !best || best.support || ['foot','leg','player'].includes(best.part)
+    const shrinking = !save && !lifted && !best && hits.length === 1 && bounces[0]?.bounceStart != null
     const weakDrop = !save && low && hits.some((s,i) => {
       const r = bounces[i]
-      if (!r || !(r.weak || (r.grounded && r.fall > 2*r.r))) return false
+      if (!r || !(shrinking || r.weak || (r.grounded && r.fall > 2*r.r))) return false
       return ![...this.views.values()].some(v => v !== s.view && v.airborneAt(s.time))
     })
     const grounded = !continued && ((floor && (floor.resting || !save)) || weakDrop)
     // A crossing in a second view, a reconstructed point behind a player
     // and a stale pose can each suggest a hand. None proves a foul.
-    const views = new Set(signals.map(s => s.view)).size
+    const views = new Set(signals.flatMap(s => s.flight ? [s.view,...s.flight.map(f => f.view)] : [s.view])).size
     const report = this.detection = detection('ignored',time,views,'No confirmed impact')
     const scores = report.scores
     const overhead = signals.find(s => s.kind === 'ceiling') ?? signals.find(s => s.kind === 'apex')
@@ -655,7 +728,7 @@ export class Referee {
     const handTouch = scores.hand >= .65
     if (handTouch || grounded) {
       this.phase = 'waiting'
-      const end = handTouch ? time : floor?.time ?? time
+      const end = handTouch ? time : floor?.time ?? (shrinking ? bounces[0].bounceStart : time)
       for (const v of this.views.values()) {
         const p = nearest(v.path,end,120)
         const fall = p && p.y-Math.min(...v.path.filter(q => q.time <= p.time && q.time > end-550).map(q => q.y))
@@ -666,6 +739,7 @@ export class Referee {
       report.evidence = handTouch ? (caught ? 'Ball held at the hand' : 'Raised hand at deflection') :
         floor?.resting ? 'Ball settled after descent' : floor?.obscured ? 'Low descent out of sight' :
         floor?.lost ? 'Descent to support, then lost' :
+        shrinking ? 'Shrinking bounces in place' :
         rebounds.some(r => r.grounded) ? 'Rebound at floor height' : 'Weak low rebound'
       // If the ball only comes back rolling seconds after it disappeared,
       // close the previous round quietly. Do not announce a new impact.
@@ -696,14 +770,41 @@ export class Referee {
         [...this.views.values()].some(v => v !== hits[0].view && v.stillFlying(time-70))) return
     const deflected = has('turn') && best && best.distance < 1.1
     if (!hits.length && !deflected) return
+    // Two changes between frozen patches can look like a reversal even
+    // next to a stationary shoe. Keep real raised legs on sparse cameras.
+    const weakContact = !best?.measured || best.support || best.overview || bounces[0]?.grounded
+    if (this.team && hits.length === 1 && !hits[0].bridge &&
+        (!best || (!lifted && weakContact && hits[0].view.path.length >= 4)) &&
+        hits[0].view.flightSteps(time) < 3) {
+      report.evidence = 'Too few distinct positions'
+      return
+    }
     const clear = new Map([...contacts].filter(([,c]) => !c.ambiguous))
     // Where a chair blocks a player completely, retain the position of a
     // verified impact. Never compare positions across different cameras.
     for (const s of hits) {
+      if (s.swing) {
+        for (const {view,ball} of s.flight) {
+          const c=clear.get(view)
+          if (!c || c.support) {
+            clear.set(view,{id:null,ball,time,strength:0,support:true})
+          } else if (c.crossing && Math.abs(ball.time-s.time)<=100 && ball.confidence>=.55 &&
+              Math.abs(ball.x*view.aspect-c.hips.x)<1.6*c.scale) {
+            // This camera saw both the lifted shoe and a nearby measured
+            // endpoint. Keep its actual position for pass separation, even
+            // though the precise impact was hidden between the two views.
+            c.ball=ball
+          }
+        }
+        continue
+      }
       const p = s.point ?? nearest(s.view.path,s.time,80)
       if (!p) continue
       const c = contacts.get(s.view)
-      if (c) c.ball = p
+      if (c) {
+        c.ball = p
+        c.radius = s.view.flightRadius(p)
+      }
       else if (!ranked.some(c => c.ambiguous) && (s.turn || rebounds.some(r => r.rise > 2*r.r && r.fall > r.r))) {
         clear.set(s.view,{ id:null, ball:p, time:s.time, strength:.3 })
       }
@@ -711,7 +812,7 @@ export class Referee {
     if (clear.size && this.team) {
       for (const view of this.views.values()) {
         const c = clear.get(view)
-        if (c?.ball || contacts.get(view)?.ambiguous) continue
+        if (c?.ball || c?.crossing || contacts.get(view)?.ambiguous) continue
         const ball = view.flightPoint(time)
         if (!ball) continue
         if (c) c.ball = ball
@@ -721,6 +822,13 @@ export class Referee {
     const owner = this.team && this.resolvePlayer && this.sharedPlayer(clear,time)
     const change = this.team ? owner?.change ?? this.changed(clear) : true
     const kind = change === null ? 'unknown' : change ? 'count' : 'repeat'
+    // A flat or occluded kick can be reported twice, first by the motion
+    // recovery path and then by a delayed camera. Leave the second chance
+    // to identify the player, but only prompt for a correction once.
+    if (change === null) {
+      if (Math.abs(time-this.lastUnknown) < MERGE_MS) return
+      this.lastUnknown = time
+    }
     // An unresolved observation must not suppress a late, identifiable
     // contact from another view.
     if (change !== null) {
@@ -728,11 +836,12 @@ export class Referee {
       for (const hit of hits) hit.view.lastImpact = {time:hit.time}
     }
     if (change) this.lastPlayer = clear
-    else if (change === null && [...this.lastPlayer.values()].every(c => c.id == null) &&
+    else if (change === null && [...this.lastPlayer.values()].every(c =>
+        c.id == null || c.support || c.overview || c.crossing) &&
         [...clear.values()].some(c => c.id != null && !c.support)) {
-      // An anonymous impact expires as a position reference. Establish a
-      // known player without awarding a point for the uncertain handoff,
-      // or every subsequent pass could stay unresolved for the whole round.
+      // An anonymous or indirectly attributed impact can expire as a
+      // position reference. Establish a new baseline without a point or
+      // every subsequent pass could stay unresolved for the whole round.
       this.lastPlayer = clear
     } else if (change === false) {
       for (const [view,c] of clear) {
@@ -743,7 +852,14 @@ export class Referee {
     const part = !effect && ['hand','groin','face'].includes(best?.part) ? 'player' : best?.part
     report.kind = kind
     report.effect = effect
+    // Renderers can constrain depth using the observed limb. A local
+    // camera number is never a shared player number.
+    if (best?.measured && !best.support && !best.ambiguous) {
+      report.part=part
+      if (this.views.size===1) report.localPlayer=best.id
+    }
     report.evidence = kind === 'unknown' ? 'Player unclear' : kind === 'repeat' ? 'Same player' :
+      hits.some(s => s.swing) ? 'High kick between camera views' :
       hits.some(s => s.bridge) ? 'Deflection across a gap' : 'Deflection · '+(part ?? 'player')
     if (owner) {
       report.player = owner.id
@@ -808,10 +924,25 @@ export class Referee {
       const separation = Math.abs(prior.ball.x-c.ball.x)/radius
       if (separation > 8) wideViews++
       const sizeRatio = Math.min(prior.ball.r,c.ball.r)/radius
+      if (prior.id != null && prior.id === c.id && !prior.support && !c.support &&
+          (prior.part === 'player' || c.part === 'player')) {
+        // A foreground player can hide a second one. A loose torso match
+        // at the wrong depth should not turn their pass into a repeat.
+        // Conversely, following the same moving player across the picture
+        // does not change ownership just because the ball travelled far.
+        const ratio = c.radius && prior.radius &&
+          Math.min(c.radius,prior.radius)/Math.max(c.radius,prior.radius)
+        const overlap = [prior,c].some(p => p.part === 'player' &&
+          p.scale > 11*p.ball.r*view.aspect)
+        if (c.time-prior.time > 400 && overlap && sizeRatio < .56 && ratio && ratio < .66) return true
+        if (prior.overview && prior.scale > 14*prior.ball.r*view.aspect &&
+            [...clear.values()].some(p => p.measured && p.swing) && c.time-prior.time > 500) return true
+        if (!overlap && sizeRatio > .65) continue
+      }
       // When the two players line up, separation in depth can be much
       // larger than the distance between their projected contact points.
       if (c.time-prior.time > 400 && sizeRatio < .53 &&
-          (c.raised || prior.raised || separation > 5)) return true
+          (c.raised || prior.raised || c.measured && prior.support || separation > 5)) return true
       if (player.hips) {
         const reach = Math.abs(other.ball.x*view.aspect-player.hips.x)/player.scale
         if (reach > 1.55 && separation > 6) return true

@@ -4,6 +4,7 @@ use std::cell::RefCell;
 
 const EDGE: usize = 480;
 const SAMPLES: usize = 20;
+const MAX_PATCHES: usize = 8;
 
 #[derive(Clone, Copy)]
 struct Color {
@@ -36,6 +37,8 @@ struct Detector {
     queue: Vec<usize>,
     rim: [(f64, f64); SAMPLES],
     result: [f64; 6],
+    exclusions: [[f64; 2]; MAX_PATCHES],
+    excluded: usize,
 }
 
 impl Detector {
@@ -207,6 +210,13 @@ impl Detector {
             let x = (left + right + 1) as f64 / 2.;
             let y = (top + bottom + 1) as f64 / 2.;
             let r = (w + h) / 4.;
+            if r <= 0.019 * edge
+                && self.exclusions[..self.excluded]
+                    .iter()
+                    .any(|[u, v]| (x - u).powi(2) + (y - v).powi(2) < 49.)
+            {
+                continue;
+            }
             // A saturated fold on dark clothing is not a new ball.
             if !locked
                 && core_only
@@ -332,6 +342,11 @@ pub extern "C" fn result() -> *const f64 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn exclusions() -> *mut [f64; 2] {
+    CAMERA.with_borrow_mut(|camera| camera.exclusions.as_mut_ptr())
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn detect(
     hue: f64,
     tolerance: f64,
@@ -344,8 +359,10 @@ pub extern "C" fn detect(
     dx: f64,
     dy: f64,
     dt: f64,
+    excluded: usize,
 ) -> bool {
     CAMERA.with_borrow_mut(|camera| {
+        camera.excluded = excluded.min(MAX_PATCHES);
         camera.detect(
             Color {
                 hue,

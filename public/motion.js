@@ -18,6 +18,38 @@ export function continuous(a,b,aspect) {
     Math.hypot((b.x-a.x)*aspect,b.y-a.y) < size*aspect*(2.5+.125*(b.time-a.time))
 }
 
+// When different cameras see the approach and the departure, keep the
+// two measured positions in their own image spaces. The only quantity
+// compared between them is time. A fast foot must still confirm the gap.
+export function risingEntry(path,aspect) {
+  const c = path.at(-2), d = path.at(-1)
+  if (!c?.break || d.time-c.time < 45 || d.time-c.time > 310 ||
+      c.confidence < .45 || d.confidence < .66 || c.y-d.y < 1.8*c.r*aspect ||
+      c.y < .15 || c.y > .75 || Math.abs(c.x-d.x) > .23 ||
+      Math.min(c.r,d.r) < .64*Math.max(c.r,d.r)) return null
+  return c
+}
+
+export function descendingExit(path,aspect,time) {
+  const i = path.findLastIndex(p => p.time <= time)
+  if (i < 2) return null
+  const b = path[i], r = b.r*aspect
+  if (time-b.time > 330 || b.y > .75 || b.y < .27 || b.confidence < .62) return null
+  // A reliable, uninterrupted descent past the other camera's reentry
+  // contradicts the apparent kick. A clipped patch is inconclusive.
+  const next = path[i+1]
+  if (next && continuous(b,next,aspect) && next.y > b.y+.5*r && next.confidence > .6 &&
+      Math.min(b.r,next.r) > .68*Math.max(b.r,next.r)) return null
+  let steps = 0
+  for (let j=i-1; j>=0 && b.time-path[j].time<500; j--) {
+    const p = path[j], q = path[j+1]
+    if (!continuous(p,q,aspect) || p.y > q.y+.35*r) break
+    if (p.y < q.y-.65*r) steps++
+    if (steps >= 2 && b.y-p.y > 4*r) return b
+  }
+  return null
+}
+
 // A ball that passes behind a player can first reappear at the bottom of
 // the arc. Require the projected descent to reach the new position and a
 // sustained departure. A lone blue patch after a gap is not a kick.
@@ -114,18 +146,24 @@ export function hiddenImpact(path, aspect) {
         return { kind:'hit', time:point.time, point, bridge:true, turn:true, lateral:true }
       }
     }
-    if (gap > 620 || dy < .009*r || ey > (returns ? .002 : -.009)*r ||
-        dy-ey < (returns ? .022 : .038)*r) continue
+    // A quick lift can vanish just after the apex, leaving only a short
+    // descent. Accept a shallower approach only if both trajectories fit
+    // tightly, a clear launch follows, and a player confirms the point.
+    const needsPlayer = dy < .009*r || (gap > 330 && !returns)
+    if (gap > 620 || dy < .004*r || ey > (returns ? .002 : -.009)*r ||
+        dy-ey < (returns || needsPlayer ? .022 : .038)*r) continue
+    if (needsPlayer && (gap > 540 || ey > -.016*r || down+up+g*gap < .08*r ||
+        Math.min(a.confidence,b.confidence,c.confidence,d.confidence) < .6)) continue
     // Solve b.y + down*t + g*t²/2 = c.y + up*(gap-t) + g*(gap-t)²/2.
     const t = (c.y-b.y + gap*(up + g*gap/2))/(down+up+g*gap)
     if (t < -25 || t > gap+25) continue
     const x1 = b.x*aspect+dx*t, x2 = c.x*aspect-ex*(gap-t)
-    if (Math.abs(x1-x2) > r*(3+gap*.013)) continue
+    if (Math.abs(x1-x2) > r*(needsPlayer ? 3 : 3+gap*.013)) continue
     const x = (x1+x2)/(2*aspect), y = b.y+t*(down+g*t/2)
     if (x < 0 || x > 1 || y > 1+r) continue
-    if (gap > 330 && !returns) continue
+    if (needsPlayer && (Math.min(t,gap-t) < 30 || y > .93 || y-d.y < 3*r)) continue
     const point = { x, y, r:r/aspect, time:b.time+t }
-    return { kind:'hit', time:point.time, point, bridge:true, turn:returns }
+    return { kind:'hit', time:point.time, point, bridge:true, turn:returns, needsPlayer }
   }
   return null
 }
@@ -137,17 +175,27 @@ export function reversal(path, aspect) {
   const d = path.at(-1)
   for (let i=path.length-2; i>=2 && d.time-path[i].time <= 265; i--) {
     const b = path[i], r = b.r*aspect
-    if (b.y <= path[i-1].y || b.y < path[i+1].y || b.y-d.y < 1.35*r) continue
-    const a = nearest(path.slice(0,i),b.time-160,103)
+    if (b.y <= path[i+1].y || b.y-d.y < 1.35*r) continue
+    // A slow camera can report one frozen image several times. Locate
+    // the approach relative to the first copy and the departure relative
+    // to the last. Do not treat a roll along the ground as a frozen kick.
+    let first = i
+    while (first > 1 && b.time-path[first-1].time < 250 &&
+        Math.abs(path[first-1].y-b.y) < .16*r &&
+        Math.abs(path[first-1].x-b.x) < b.r && continuous(path[first-1],path[first],aspect)) first--
+    const arrival = path[first]
+    if (arrival.y <= path[first-1].y || !continuous(path[first-1],arrival,aspect)) continue
+    const a = nearest(path.slice(0,first),arrival.time-160,103)
     if (!a || d.time-b.time < 50) continue
+    if (first < i && (b.y-a.y < 2*r || b.y-d.y < 2*r)) continue
     const short = b.y-a.y < 1.28*r
     if (short && (b.y-a.y < .56*r || b.y-d.y < 2.5*r || d.time-b.time > 205)) continue
     let valid = true
     for (let j=i+1; j<path.length; j++) {
       if (path[j].y > path[j-1].y+.5*r || !continuous(path[j-1],path[j],aspect)) valid = false
     }
-    if (!valid || !continuous(path[i-1],b,aspect)) continue
-    return { kind:'hit', time:b.time, short }
+    if (!valid) continue
+    return { kind:'hit', time:b.time, short, began:arrival.time }
   }
   return null
 }
@@ -155,8 +203,21 @@ export function reversal(path, aspect) {
 // Compare the same duration of flight before and after the impact. A slow
 // camera or a delayed pose must never turn missing samples into zero rise.
 export function rebound(path, point, aspect, level) {
-  const before = path.filter(s => s.time < point.time && point.time-s.time <= 355)
+  let before = path.filter(s => s.time < point.time && point.time-s.time <= 355)
   const after = path.filter(s => s.time > point.time && s.time-point.time <= 355)
+  // The repeated bottom in a slow camera is not a pause in the descent.
+  // Compare travel into its first copy with travel out of its last copy.
+  let arrival = point
+  for (let i=before.length-1;i>=0;i--) {
+    const p = before[i]
+    if (point.time-p.time >= 250 || Math.abs(p.x-point.x) >= point.r ||
+        Math.abs(p.y-point.y) >= point.r*aspect*.16 || !continuous(p,arrival,aspect)) break
+    arrival = p
+  }
+  if (point.time-arrival.time >= 90) {
+    before = path.filter(s => s.time < arrival.time && arrival.time-s.time <= 355)
+      .map(s => ({ ...s, time:s.time+(point.time-arrival.time) }))
+  }
   if (before.length < 2 || after.length < 2) return null
   const span = Math.min(point.time-before[0].time,after.at(-1).time-point.time,300)
   function travel(points, direction) {
@@ -185,9 +246,23 @@ export function rebound(path, point, aspect, level) {
   const near = level !== null && Math.abs(level-point.y) < r*2.1
   const grounded = near && point.y >= level-.84*r
   const low = point.y > .69 || (level === null ? point.y > .59 : point.y > level-2*r)
-  const drained = rise < fall*.67 && ((span >= 125 && fall > r*4.8) ||
+  const drained = rise < fall*(near ? .73 : .67) && ((span >= 125 && fall > r*4.8) ||
     (near && span >= 95 && fall > r*3.5 && rise < r*3))
   const weak = !!(low && drained && !turned && (near || fall > 7*r || rise < 3.2*r))
   const saved = span >= 105 && rise > r*3 && (turned || rise > Math.max(4*r,fall*.9))
-  return { fall, rise, weak, grounded, saved, near, turned, level, r, span }
+  // The first impact can vanish behind a chair. A complete, shrinking
+  // hop back to the same patch of floor can still reveal that landing.
+  let bounceStart
+  if (low && !turned && !saved && span >= 180 && fall >= 3*r && rise < fall*.76) {
+    const prior = path.filter(s => s.time < point.time && point.time-s.time <= 990)
+    const peak = prior.reduce((a,b) => a.y < b.y ? a : b)
+    const start = prior.findLast(s => s.time < peak.time-85 && point.time-s.time >= 325 &&
+      Math.abs(s.y-point.y) < 1.4*r && Math.abs(s.x-point.x) < 3*point.r)
+    if (start && start.y-peak.y > 4*r && peak.y < point.y-1.6*rise &&
+        prior.filter(s => s.time >= start.time).every((s,i,a) => !i ||
+          (continuous(a[i-1],s,aspect) && Math.abs(s.x-point.x) < 3*point.r))) {
+      bounceStart = start.time
+    }
+  }
+  return { fall, rise, weak, grounded, saved, near, turned, level, r, span, bounceStart }
 }

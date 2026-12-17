@@ -1,3 +1,5 @@
+import { Flight } from './trajectory.js'
+
 // Coordinates are right, up, away from the observing camera. Keep each
 // camera in its own coordinate system until the alignment step. Preserve
 // the original pose time so a held display frame never counts as a new sighting.
@@ -9,6 +11,7 @@ const average = (a,b) => a && b ? a.map((v,i)=>(v+b[i])/2) : a ?? b
 const torso = .51
 const radius = .082
 const joints = [0,7,8,11,12,13,14,15,16,19,20,23,24,25,26,27,28,31,32]
+const parent = {13:11,14:12,15:13,16:14,19:15,20:16,25:23,26:24,27:25,28:26,31:27,32:28}
 
 export class Room {
   constructor(aspect) {
@@ -18,6 +21,7 @@ export class Room {
     this.horizon = .5
     this.anchors = []
     this.players = new Map()
+    this.flight = new Flight()
   }
 
   // Fit y(sole) ≈ horizon + cameraHeight / torsoLength * projectedTorso.
@@ -48,40 +52,71 @@ export class Room {
   }
 
   project(p,t) {
-    const {aspect,focal,cameraHeight,horizon} = this
+    const {aspect,focal} = this
+    if (p.shoulders.y-p.hips.y>.2*p.scale && p.points[0]?.y>p.hips.y) return
     const raw = limit(focal*torso/p.scale,1.05,9)
     const previous = this.players.get(p.id)
-    // At a crossing a local tracker can hand the same number to a person
-    // twice as far away. Do not animate an imaginary run between the two.
+    const seenAt = p.poseTime ?? t
+    const elapsed = previous ? Math.max(25,seenAt-previous.seenAt) : Infinity
+    // At a crossing or deep bend a single partial torso can put a player
+    // twice as far away. Wait for a second measurement before cutting to
+    // a new depth. A held pose keeps its original observation timestamp.
     const change = previous && Math.abs(Math.log(previous.raw/raw))
     const cut = change>.43 || (change>.15 && Math.abs(Math.log(previous.depth/raw))>.41)
+    if (cut && elapsed<210 && Math.abs(Math.log((previous.pending ?? previous.depth)/raw))>.20) {
+      previous.pending = raw
+      return
+    }
     const old = cut ? null : previous
     const depth = old ? mix(old.depth,raw,.24) : raw
-    const hipY = limit(cameraHeight+(horizon-p.hips.y)*depth/focal,.49,1.16)
+    // Position follows the filtered camera distance. Bound its effect on
+    // limb lengths while someone runs towards or away from the camera.
+    const span = limit(depth,raw*.92,raw*1.08)
+    const feet = [27,28,31,32].map(i=>p.points[i]).filter(Boolean)
+    const reach = feet.length ? (Math.max(...feet.map(f=>f.y))-p.hips.y)*span/focal+.045 : 0
+    // If the only visible foot is raised, do not pin it to the floor or
+    // drag the entire body down with the kick.
+    const both = (p.points[27] || p.points[31]) && (p.points[28] || p.points[32])
+    const planted = reach>.57 && (both || !old || reach>old.height-.15)
+    const support = planted ? limit(reach,.60,1.15) : old ? mix(old.height,.94,.13) : .94
+    const height = old && elapsed<220 ? mix(old.height,support,.56) : support
     const k = []
     for (const i of joints) {
       const joint = p.points[i]
       if (!joint) continue
-      const z = depth+limit(joint.z || 0,-1.2,1.2)
-      const x = (joint.x-aspect/2)*z/focal
-      const y = hipY+(p.hips.y-joint.y)*depth/focal
-      k[i] = [x,y,z]
-    }
-    const feet = [27,28,31,32].map(i=>k[i]).filter(Boolean)
-    const base = feet.length ? limit(Math.min(...feet.map(p=>p[1]))-.045,-.2,.25) : hipY-.94
-    for (const i of joints) {
-      if (!k[i]) continue
-      k[i][1] = Math.max(.03,k[i][1]-base)
+      let z = depth+limit(joint.z || 0,-1.2,1.2)
+      let x = ((joint.x-aspect/2)*z+(joint.x-p.hips.x)*(span-depth))/focal
+      let y = height+(p.hips.y-joint.y)*span/focal
       const before = old?.k[i]
-      if (before && t-old.t < 220) {
-        const rate = i >= 13 && i <= 20 || i >= 25 ? .79 : .56
-        k[i] = k[i].map((v,j)=>mix(before[j],v,rate))
+      if (before && elapsed<220) {
+        // Use capture time to suppress small tremors while preserving a
+        // fast kick or wrist movement, even if a worker finished late.
+        // Its inferred depth is noisier than its measured image position.
+        const priorY = before[1]+height-old.height
+        const speed = Math.hypot(x-before[0],y-priorY,(z-before[2])*.3)*1000/elapsed
+        const limb = i >= 13 && i <= 20 || i >= 25
+        const rate = limb ? limit(1-Math.exp(-elapsed*(1+speed*1.5)/124),.3,.93) : .56
+        x = mix(before[0],x,rate)
+        y = mix(priorY,y,rate)
+        z = mix(before[2],z,Math.min(rate,.69))
       }
-      k[i] = k[i].map(rounded)
+      const base=k[parent[i]]
+      if (base) {
+        // Reject extreme monocular depth stretch while preserving the
+        // measured direction of a kick. All lengths are in metres.
+        const max=i>=31 || i===19 || i===20 ? .33 : i>=25 ? .62 : .48
+        const size=Math.hypot(x-base[0],y-base[1],z-base[2])
+        if (size>max) {
+          x=mix(base[0],x,max/size)
+          y=mix(base[1],y,max/size)
+          z=mix(base[2],z,max/size)
+        }
+      }
+      k[i] = [rounded(x),rounded(Math.max(.03,y)),rounded(z)]
     }
     const head = average(k[7],k[8]) ?? k[0]
     k[0] = head?.map(rounded) ?? null
-    this.players.set(p.id,{t,raw,depth,k,id:p.id,shirt:p.shirt,seenAt:p.poseTime ?? t})
+    this.players.set(p.id,{t,raw,depth,k,height,id:p.id,shirt:p.shirt,seenAt})
   }
 
   step(t,pose,ball) {
@@ -106,9 +141,39 @@ export class Room {
       this.ballTime = t
       const x = (ball.x-.5)*this.aspect*depth/this.focal
       const y = this.cameraHeight+(this.horizon-ball.y)*depth/this.focal
+      // When the ball passes a blue shoe, the new patch can be half its
+      // diameter in a single frame. Keep the individual view available
+      // for inspection but don't hand this low patch to another camera.
+      if (elapsed<150 && this.flight.point?.[1]>.6 && y<.17 &&
+          ball.r<this.lastRadius*.63 && ball.confidence<.7) {
+        this.lowPatch={x:ball.x,r:this.lastRadius,until:t+900}
+      }
+      const patch=this.lowPatch
+      if (patch && (t>patch.until || y>.34 || ball.r>patch.r*.84 ||
+          Math.abs(ball.x-patch.x)>4*patch.r)) this.lowPatch=null
+      this.lastRadius=ball.r
       position = [x,Math.max(radius,y),depth,limit(ball.confidence,0,1)].map(rounded)
+      this.flight.measure(position,t)
     }
-    return {t:Math.round(t),players,ball:position,anchored:this.anchors.length>=3}
+    const frame={t:Math.round(t),players,ball:position,anchored:this.anchors.length>=3}
+    if (position) {
+      frame.sight=[0,rounded(this.cameraHeight),0]
+      // Retain the detector's optical bearing and angular size, before
+      // depth smoothing, horizon estimation and floor clipping. These
+      // numbers, never a reconstructed 3D position, train the rig.
+      if (!this.lowPatch && ball.confidence>=.53) {
+        const x=(ball.x-.5)*this.aspect/this.focal,y=(.5-ball.y)/this.focal
+        const z=radius*this.focal/(ball.r*this.aspect)
+        if (z>.75 && z<11 && Number.isFinite(x+y)) {
+          frame.ray={t:frame.t,x,y,z,c:position[3]}
+        }
+      }
+    }
+    if (!position) {
+      frame.ball=this.flight.predict(t)
+      if (frame.ball) frame.ballEstimated=true
+    }
+    return frame
   }
 }
 
@@ -120,60 +185,13 @@ export class Timeline {
   add(frame) {
     this.frames.push(frame)
     const cutoff = frame.t-30000
-    // The selected live view can sample up to 40 Hz, the background at 20 Hz.
+    // A 25 ms minimum capture interval allows at most 40 Hz.
     while (this.frames[0].t < cutoff || this.frames.length > 1201) this.frames.shift()
     while (this.events.length && this.events[0].time < this.frames[0].t) this.events.shift()
   }
 }
 
-// Ball and pose workers finish at different rates. Ease only the displayed
-// coordinates between observations. Never insert estimates in the timeline,
-// project past the newest sample or connect the ball through an occlusion.
-export class LiveMotion {
-  sample(frame,now) {
-    const previous=this.target
-    if (!previous || frame.t<previous.t || frame.t-previous.t>145) {
-      this.poseTime=frame.t
-      this.fromPlayers=this.fromBall=null
-      return this.target=this.shown=frame
-    }
-    if (frame!==previous) {
-      this.target=frame
-      // Start on this refresh instead of waiting a whole additional tick.
-      const start=now-16
-      this.fromBall=frame.ball && this.shown.ball
-      this.ballStart=start
-      this.ballDuration=limit(frame.t-previous.t,1,50)
-      // Room reuses the same joints until there is a new pose. An incoming
-      // ball frame must not restart a transition already in progress.
-      if (frame.players.some(p=>previous.players.find(q=>q.id===p.id)?.k!==p.k)) {
-        this.fromPlayers=this.shown.players
-        this.poseStart=start
-        this.poseDuration=limit(frame.t-this.poseTime,1,75)
-        this.poseTime=frame.t
-      }
-    }
-    let {players,ball}=frame
-    if (this.fromBall) {
-      const f=(now-this.ballStart)/this.ballDuration
-      if (f>=1) this.fromBall=null
-      else ball=ball.map((v,i)=>i===3 ? v : mix(this.fromBall[i],v,f))
-    }
-    if (this.fromPlayers) {
-      const f=(now-this.poseStart)/this.poseDuration
-      if (f>=1) this.fromPlayers=null
-      else players=players.map(p=>{
-        const old=this.fromPlayers.find(q=>q.id===p.id)
-        if (!old || old.faded || p.faded || old.k===p.k) return p
-        const k=p.k.map((xyz,i)=>xyz && old.k[i] ?
-          xyz.map((v,j)=>mix(old.k[i][j],v,f)) : xyz)
-        return {...p,k}
-      })
-    }
-    this.shown=players===frame.players && ball===frame.ball ? frame : {...frame,players,ball}
-    return this.shown
-  }
-}
+export { LiveMotion } from './playback.js'
 
 export function frameIndex(frames,t) {
   let lo=0, hi=frames.length

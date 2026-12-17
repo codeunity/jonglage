@@ -176,6 +176,40 @@ export function liftedLeg(poses, ball, aspect) {
   return !!raisedContact(poses,ball,aspect)
 }
 
+// A single raised limb can be a step or a held pose. During a short
+// handoff between cameras look for one high, actively swinging foot,
+// measured against a planted one and the same player's earlier ankle.
+export function swingingFoot(views,time) {
+  let best
+  for (const view of views) {
+    for (const pose of view.poses) {
+      if (Math.abs(pose.time-time) > 175) continue
+      for (const {id,shirt,points,scale,hips,visibleIds} of pose.people) {
+        for (const side of [0,1]) {
+          const ankle = points[27+side], knee = points[25+side], support = points[28-side]
+          if (!ankle || !knee || !support || ankle.y > hips.y+.48*scale ||
+              knee.y > hips.y+.44*scale || support.y < hips.y+.94*scale ||
+              Math.abs(ankle.x-hips.x) < .36*scale) continue
+          const rising = view.poses.some(frame => {
+            const dt = pose.time-frame.time
+            if (dt < 80 || dt > 350) return false
+            const old = frame.people.find(p => p.id === id)
+            const foot = old?.points[27+side]
+            return foot && Math.abs(old.scale-scale) < .24*scale && foot.y-ankle.y > .56*scale
+          })
+          if (!rising) continue
+          if (best && (best.view !== view || best.contact.id !== id)) return null
+          if (!best || Math.abs(best.contact.poseTime-time) > Math.abs(pose.time-time)) {
+            best = {view,contact:{id,shirt,scale,hips,visibleIds,time,poseTime:pose.time,
+              part:'foot',raised:true,distance:1.32,strength:.48,crossing:true}}
+          }
+        }
+      }
+    }
+  }
+  return best
+}
+
 // Channel proportions tolerate exposure changes between views. Near black,
 // sensor noise is too large a fraction of the signal to trust the hue.
 function shirtDistance(a, b) {

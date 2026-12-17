@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { hiddenImpact, returningImpact, rebound } from '../public/motion.js'
+import { hiddenImpact, returningImpact, reversal, rebound } from '../public/motion.js'
 import { Referee } from '../public/referee.js'
 import { tossTime } from '../public/vision.js'
 
@@ -93,4 +93,39 @@ test('an auxiliary camera with a missing view does not block a drop or restart f
     ref.observe(0,point(1000+i*70,.5,y),1000+i*70)
   }
   assert.deepEqual(events,['floor'])
+})
+
+test('a frozen impact retains its approach and cannot hide the return', () => {
+  const path = [[0,.21],[100,.32],[200,.44],[300,.44],[400,.44],[500,.34],[600,.27]]
+    .map(([t,y])=>point(t,.45,y))
+  const hit = reversal(path,1)
+  assert.equal(hit.time,400)
+  assert.equal(hit.began,200)
+  const result = rebound(path,path[4],1,null)
+  assert.ok(result.fall > .22 && result.rise > .16)
+  assert.equal(reversal(path.map((p,i)=>({...p,x:.45+i*.05})),1),null)
+})
+
+test('a shallow takeoff occluded by a leg needs a player at the predicted crossing', () => {
+  const points = [[0,.31,.66],[150,.33,.68],[450,.42,.28],[500,.445,.174]]
+    .map(([t,x,y])=>point(t,x,y))
+  const hit = hiddenImpact(points,1)
+  assert.ok(hit.needsPlayer)
+  assert.ok(hit.time > 150 && hit.time < 450)
+  assert.equal(hiddenImpact(points.map((p,i)=>i===1 ? {...p,confidence:.3} : p),1),null)
+  const events = []
+  const ref = new Referee(e=>events.push(e.kind))
+  ref.add('camera').resize(900,900,0)
+  ref.reset('live',0)
+  for (const p of points) ref.observe('camera',p,p.time)
+  ref.flush(1000)
+  assert.deepEqual(events,[])
+})
+
+test('an earlier shrinking hop in the same spot identifies the actual landing', () => {
+  const path = [[0,.75],[100,.69],[200,.64],[300,.61],[400,.63],[500,.66],[600,.7],
+    [700,.76],[800,.72],[900,.70],[1000,.71]].map(([t,y])=>point(t,.5,y))
+  assert.equal(rebound(path,path[7],1,null).bounceStart,0)
+  const passing = path.map((p,i)=>({...p,x:.1+i*.06}))
+  assert.equal(rebound(passing,passing[7],1,null).bounceStart,undefined)
 })

@@ -19,6 +19,7 @@ export class Floor {
     this.samples = []
     this.lastRest = this.lastLoss = this.lastDescent = -Infinity
     this.blind = null
+    this.reentry = null
     this.airborne = false
   }
 
@@ -113,6 +114,18 @@ export class Floor {
       const descent = edge ? this.samples.filter(s => last.time-s.time < 620) : prior
       if (last.y-Math.min(...descent.map(s => s.y)) < 3*r) return null
       if (!edge && (level === null || last.y < level-Math.min(r*2,last.y-prev.y))) {
+        // A fast approach in a low phone view can end with one clipped,
+        // smaller sample. Two observations reaching their *own* support
+        // estimates, followed by loss, are stronger than that last size.
+        const prevLevel = this.height(prev), radius = prev.r*aspect
+        if (level != null && prevLevel != null && last.y >= level-2.5*r &&
+            Math.abs(prevLevel-prev.y) < 1.5*radius && last.time-prev.time >= 60 &&
+            last.confidence > .55 && prev.confidence >= .65 && ratio(last.r,prev.r) > .5 &&
+            prior.some(p => prev.time-p.time <= 180 && prev.y-p.y > 4*radius &&
+              ratio(prev.r,p.r) >= .7 && p.confidence >= .6)) {
+          this.lastLoss = last.time
+          return { time:last.time, lost:true }
+        }
         // A fast descending ball can cross support between two sparse
         // samples. Check that extrapolated travel *and* the slowing of the
         // observed path agree, then require a loss, not an upward kick.
@@ -134,6 +147,9 @@ export class Floor {
       // visible again by the planted feet. Require a second low sighting
       // and subsequent loss before declaring a hidden landing.
       const r = p.r*aspect
+      this.reentry = this.airborne && last.time-this.lastDescent<=120 && now-last.time<2200 &&
+        p.y-last.y>5*r && ratio(p.r,last.r)>.55 && Math.abs(last.x-p.x)<16*Math.max(last.r,p.r)
+        ? p : null
       this.blind = now-last.time < 650 && last.time-this.lastDescent <= 100 &&
         p.y-last.y > 5*r && Math.abs(last.x-p.x) < 14*p.r &&
         Math.abs(p.y-(this.height(p) ?? -1)) < 1.3*r ? p : null
@@ -143,6 +159,29 @@ export class Floor {
     const r = p.r*aspect
     const fall = p.y-Math.min(...this.samples.map(s => s.y))
     if (fall > 3*r) this.airborne = true
+
+    // A player's legs can hide the actual impact. Look for measured
+    // roll-out or a shallow, dying hop when the ball comes back. An
+    // isolated low sighting or a kick that immediately rises cannot qualify.
+    const first=this.reentry
+    if (first && now-first.time<=500 && this.samples.length>=3 && now-this.lastRest>=500) {
+      const base=this.samples.slice(0,-1).find(q=>{
+        const dt=now-q.time
+        if (dt<145 || dt>320 || q.confidence<.55 || p.confidence<.55 ||
+            ratio(q.r,p.r)<.55 || Math.abs(q.y-p.y)>r*.8) return false
+        const support=this.height(q)
+        const near=support==null ? q.y>=1-2.5*q.r*aspect : Math.abs(q.y-support)<1.5*q.r*aspect
+        const rolled=Math.abs(q.x-p.x)>1.35*Math.max(p.r,q.r) && q.y-first.y>2.2*r
+        const hop=this.samples.length>=5 && this.samples.some(s=>s.time<q.time &&
+          Math.min(first.y,q.y)-s.y>1.5*r)
+        return near && (rolled || hop) && this.samples.every(s=>s.time<q.time || Math.abs(s.y-p.y)<r)
+      })
+      if (base) {
+        this.lastRest=now
+        this.reentry=null
+        return {time:base.time,resting:true,hidden:true}
+      }
+    }
 
     // A rolling ball can travel sideways and change depth. Look at its
     // vertical speed over time, including after a long gap behind furniture.

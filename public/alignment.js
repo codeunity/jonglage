@@ -53,7 +53,8 @@ function matches(a,b) {
 
 function moving(frame,prev) {
   const p=frame.ball, q=prev?.ball, dt=frame.t-prev?.t
-  if (!p || !q || dt<25 || dt>245 || p[3]<.53 || q[3]<.45 || p[2]>=8.95) return false
+  if (!p || !q || frame.ballEstimated || prev.ballEstimated ||
+      dt<25 || dt>245 || p[3]<.53 || q[3]<.45 || p[2]>=8.95) return false
   // Radius jitter makes a static blue patch move back and forth along
   // the same ray. Require angular or vertical motion and reject jumps.
   const dx=p[0]-q[0]*p[2]/q[2], dy=p[1]-q[1]

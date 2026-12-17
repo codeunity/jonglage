@@ -172,6 +172,121 @@ test('an ambiguous overlap never establishes a new player', () => {
   assert.deepEqual(kinds(), ['unknown'])
 })
 
+test('late duplicates of an ambiguous touch prompt once and still allow identification', () => {
+  const {ref,views:[front,side],observe,kinds} = round([1,1])
+  for (const t of [100,200]) {
+    front.pose([player(front,1),player(front,2)],t)
+    observe(t,.7,.045,true)
+    ref.flush(t+500)
+  }
+  side.pose([player(side,7)],220)
+  observe(220,.7,.045,true,1)
+  ref.flush(800)
+  assert.deepEqual(kinds(),['unknown','count'])
+})
+
+test('a delayed copy of a scored kick does not create another point', () => {
+  const {ref,views:[front,side],observe,kinds} = round([1,1])
+  front.pose([player(front)],100)
+  observe(100,.7,.045,true)
+  ref.flush(500)
+  side.pose([player(side)],380)
+  ref.queue(side,{kind:'hit',began:160,time:380})
+  ref.flush(950)
+  assert.deepEqual(kinds(),['count'])
+})
+
+test('a flat pass reversing left to right at a knee need not rise vertically', () => {
+  const {ref,views:[view],observe,kinds} = round([1])
+  view.pose([player(view)],300)
+  for (const [t,x,y] of [[0,.85,.39],[100,.78,.46],[200,.65,.58],[300,.545,.7],[400,.65,.68]]) {
+    observe(t,y,x-.5)
+  }
+  ref.flush(900)
+  assert.deepEqual(kinds(),['count'])
+})
+
+test('a pass in depth beats a loose torso guess, ordinary lateral motion does not', () => {
+  const {ref,views:[view]} = round([1])
+  const prior = {id:1,part:'leg',scale:.28,hips:{x:.23,y:.65},time:200,
+    ball:{x:.46,r:.044},radius:.04,strength:.8}
+  ref.lastPlayer.set(view,prior)
+  for (const [x,r,radius,expected] of [[.33,.019,.02,true],[.33,.019,.038,false],[.81,.041,.04,false]]) {
+    const current = {...prior,part:'player',time:1050,ball:{x,r},radius}
+    assert.equal(ref.changed(new Map([[view,current]])),expected)
+  }
+})
+
+test('a changing blue patch beside a stationary foot cannot turn a floor bounce into a pass', () => {
+  const {ref,views:[view],kinds} = round([1])
+  view.pose([player(view)],300)
+  view.path = [[0,.46,.74],[100,.46,.74],[200,.55,.89],[300,.55,.89],[400,.48,.74],[500,.48,.74]]
+    .map(([time,x,y])=>({time,x,y,r:.022,confidence:.85}))
+  const point=view.path[3]
+  assert.equal(view.flightSteps(300),2)
+  assert.equal(view.contact(300,true,point).part,'foot')
+  assert.ok(view.rebound(300,point).grounded)
+  ref.decide({time:300,signals:[{view,time:300,point,kind:'hit'}]})
+  assert.ok(!kinds().includes('count'))
+})
+
+test('a high kick retains only a nearby measured endpoint in its own camera',()=>{
+  for (const [x,time,confidence,keep] of [[.28,400,.9,true],[.96,400,.9,false],
+    [.28,280,.9,false],[.28,400,.4,false]]) {
+    const {ref,views:[view,other]}=round([1,1])
+    const swing={id:1,hips:{x:.4,y:.52},scale:.2,time:450,poseTime:400,part:'foot',
+      strength:.48,distance:1.32,raised:true,crossing:true}
+    const ball={x,y:.45,time,r:.022,confidence}
+    const flight=[{view,ball},{view:other,ball:{...ball,x:.6}}]
+    ref.decide({time:450,signals:[{view,time:450,kind:'hit',bridge:true,swing,flight}]})
+    assert.equal(ref.lastPlayer.get(view).ball,keep ? ball : undefined)
+    assert.equal(ref.lastPlayer.get(view).measured,false)
+  }
+})
+
+test('cross-camera recovery needs both flights and one moving, raised shoe', () => {
+  for (const scenario of ['kick','no swing','two players','no descent','continued','late rise','rotation']) {
+    const {ref,views:[front,side,other],observe,kinds} = round([1,1,1])
+    const players = scenario==='two players' ? [1,2] : [1]
+    const raised = id => {
+      const p=player(other,id)
+      p.landmarks[25]={x:.41,y:.51,visibility:1}
+      p.landmarks[27]={x:.28,y:.54,visibility:1}
+      return p
+    }
+    other.pose(players.map(id=>scenario==='no swing' ? raised(id) : player(other,id)),200)
+    other.pose(players.map(raised),420)
+    for (const [t,y] of [[100,.25],[200,.32],[300,.42],[400,.54]]) {
+      observe(t,scenario==='no descent' ? .54 : y)
+    }
+    const t=scenario==='late rise' ? 1000 : 510
+    observe(t,.4,0,false,1)
+    if (scenario==='continued') observe(t+60,.68)
+    observe(t+100,.3,-.08,false,1)
+    if (scenario==='rotation') ref.invalidate(side)
+    ref.flush(t+700)
+    assert.deepEqual(kinds(),scenario==='kick' ? ['count'] : [],scenario)
+    if (scenario==='kick') {
+      assert.equal(ref.detection.views,3)
+      assert.equal(ref.lastPlayer.get(other).ball,undefined)
+      assert.equal(ref.lastPlayer.get(other).measured,false)
+    }
+  }
+})
+
+test('a shrinking, clipped endpoint needs a steep approach and nearby support', () => {
+  for (const scenario of ['drop','level unknown','shallow']) {
+    const floor = new Floor()
+    if (scenario!=='level unknown') {
+      floor.remember({x:.5,y:.578,r:.014,time:0})
+      floor.remember({x:.5,y:.588,r:.008,time:0})
+    }
+    for (const [t,y,r] of [[0,.38,.012],[100,scenario==='shallow' ? .54 : .42,.012],
+         [200,.56,.014],[300,.57,.008]]) floor.observe({x:.5,y,r,confidence:.8},t)
+    assert.equal(floor.observe(null,500)?.time,scenario==='drop' ? 300 : undefined,scenario)
+  }
+})
+
 test('a stale anonymous impact cannot block subsequent identifiable passes', () => {
   const { ref, views:[view], observe, kinds } = round([1])
   ref.lastPlayer.set(view,{ id:null, ball:{x:.5,r:.022}, time:0, strength:.3 })

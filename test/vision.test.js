@@ -32,6 +32,41 @@ const cyan = 0xfff0b500, denim = 0xff523321, blue = 0xffe5a759
 const module = new WebAssembly.Module(readFileSync(new URL('../public/tracker.wasm',import.meta.url)))
 const detector = () => new WebAssembly.Instance(module).exports
 
+test('a flickering monitor is suppressed without hiding a moving ball or persisting across camera resets', () => {
+  for (const wasm of [null,detector()]) {
+    const {tracker,disk,fill,frame} = fixture()
+    tracker.wasm = wasm
+    tracker.initialHue = tracker.color.hue = 201
+    const screen = 0xffb4500a
+    for (let i=0;i<13;i++) {
+      fill(0xff333333)
+      disk(90,140,3+i%2,screen)
+      const result = frame(i*80)
+      if (i===0) assert.ok(result)
+      if (i>=9) assert.equal(result,null)
+    }
+    assert.equal(tracker.patches.length,1)
+    disk(300,140,8,0xffb47800)
+    const real = frame(1040)
+    assert.ok(real.x>.6 && !real.hit)
+    tracker.reset()
+    assert.equal(tracker.patches.length,0)
+  }
+})
+
+test('a resting cyan ball stays visible despite noise in its apparent size', () => {
+  for (const wasm of [null,detector()]) {
+    const {tracker,disk,fill,frame} = fixture()
+    tracker.wasm = wasm
+    for (let i=0;i<20;i++) {
+      fill(0xff333333)
+      disk(90,140,5+i%2,cyan)
+      assert.equal(frame(i*80).hit,false)
+    }
+    assert.equal(tracker.patches.length,0)
+  }
+})
+
 test('backlit teal fills out an existing ball silhouette but cannot create a ball on its own', () => {
   for (const wasm of [null,detector()]) {
     const {tracker,disk,fill,frame} = fixture()

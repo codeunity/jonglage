@@ -1,4 +1,5 @@
-import { Room, Timeline, LiveMotion, frameIndex } from './space.js'
+import { Room, Timeline, frameIndex } from './space.js'
+import { LiveMotion, replaySample, reviewFrames } from './playback.js'
 import { Stage } from './scene.js'
 import { readSetting, writeSetting } from './settings.js'
 
@@ -9,6 +10,24 @@ const pct = n => Math.round(n*100)+'%'
 const time = t => (t/1000).toFixed(1)+' s'
 const set = (id,text) => { if (el(id).textContent !== text) el(id).textContent = text }
 
+// Even a mistyped recording number should stay in review mode. Opening
+// the camera connection here would disconnect a live game in another tab.
+export const isReplayLink = hash => /^#replay(?:\/|$)/.test(hash)
+
+// #replay/1 is the latest session. The last optional segment is in seconds.
+// The first entry for a session is its combined view, or its only camera.
+export function replayTarget(files,hash) {
+  const match=/^#replay(?:\/([1-9]\d*)(?:\/(\d+(?:\.\d+)?))?)?\/?$/.exec(hash)
+  if (!match) return null
+  const number=Number(match[1] ?? 1)
+  const at=match[2]===undefined ? null : Math.round(Number(match[2])*1000)
+  if (at!==null && !Number.isSafeInteger(at)) return null
+  for (const [id,{session}] of files) {
+    if (session.number===number) return {id,at:at===null ? null : Math.min(at,session.end)}
+  }
+  return null
+}
+
 // Only confirmed outcomes contribute to the empirical rate. Keep separate
 // totals for each call and let a reviewer correct a previous rating.
 export function review(totals,kind,old,right) {
@@ -18,8 +37,28 @@ export function review(totals,kind,old,right) {
   return count
 }
 
+// Angles in the same session share decisions, seek bounds and ratings.
+// Each older session gets its own timeline starting at zero.
+export function replayFiles(recording) {
+  const files=new Map()
+  for (const [i,file] of [recording,...(recording.archive ?? [])].entries()) {
+    if (!file?.frames?.length || !Array.isArray(file.events)) continue
+    const id=i ? 'file/archive'+i : 'file'
+    const cameras=[file,...(file.angles ?? []).filter(a=>a?.frames?.length)]
+    const combined=file.combined?.frames?.length && file.combined
+    const end=Math.max(combined ? combined.frames.at(-1).t : 0,...cameras.map(a=>a.frames.at(-1).t))
+    const label=file.name?.replace(/ · Laptop$/,'') || 'Recording '+(i+1)
+    const session={number:i+1,name:file.name,label,end,count:cameras.length}
+    const add=(suffix,angle)=>files.set(id+suffix,{...angle,events:file.events,session})
+    if (combined) add('/combined',{name:'Combined',...combined})
+    cameras.forEach((angle,j)=>add(j ? '/'+j : '',angle))
+  }
+  return files
+}
+
 export function setupLab(ref) {
   const dialog=el('lab'), source=el('labSource'), range=el('scrub')
+  const sessions=el('labSessions'), notice=el('labNotice')
   const stage=new Stage(el('space'))
   const meters = Object.entries(labels).map(([name,label]) => {
     const row=document.createElement('div')
@@ -28,8 +67,8 @@ export function setupLab(ref) {
     el('meters').append(row)
     return {name,bar:row.querySelector('span'),number:row.querySelector('b')}
   })
-  let totals={}, recording, loading, paused, snapshot, frozen, active, key, position=0, follow=true
-  let raf, previous, painted, signature, currentEvent, motion, statusAt
+  let totals={}, recording, loading, archiveAvailable, paused, snapshot, frozen, active, key, position=0, follow=true
+  let raf, previous, painted, signature, currentEvent, motion, motionLog, statusAt
   let rated = new Map()
   try {
     const saved = JSON.parse(readSetting('verified.v2'))
@@ -40,9 +79,9 @@ export function setupLab(ref) {
   } catch {}
   const sessionId = Date.now()
   const replays = new Map()
-  const files = new Map()
+  let files = new Map()
   const liveView = id => id==='combined' ? ref.combined : ref.views.get(id)
-  let collecting=false, takeStart, takeEnd, takeEvents, fileEnd, manual=false
+  let collecting=false, takeStart, takeEnd, takeEvents, manual=false
   ref.onDetection = report => {
     if (!report) return
     for (const v of ref.views.values()) v.log?.events.push(report)
@@ -57,8 +96,9 @@ export function setupLab(ref) {
     const id='take/'+view.id
     if (!replays.has(id)) replays.set(id,{name:view.name,frames:[],events:takeEvents,hits:0})
     const take=replays.get(id)
-    take.frames.push(frame)
-    if (frame.ball) take.hits++
+    take.frames.push(take.log && take.log!==view.log ? {...frame,cut:true} : frame)
+    take.log=view.log
+    if (frame.ball && !frame.ballEstimated) take.hits++
   }
 
   // This ring buffer lives only in this tab. The renderer sleeps while closed.
@@ -67,7 +107,6 @@ export function setupLab(ref) {
       view.room=new Room(view.aspect)
       view.roomEpoch=view.epoch
       view.log=new Timeline()
-      if (view===active) motion=new LiveMotion()
     }
     const t=view.frameTime
     if (t-(view.log.frames.at(-1)?.t ?? -Infinity)<25) return
@@ -94,18 +133,24 @@ export function setupLab(ref) {
     }
     return best
   }
+  let lastStatus=-Infinity
   function capture() {
-    const best=captureAll(performance.now())
+    const now=performance.now()
+    const best=captureAll(now)
+    if (now-lastStatus<100) return
+    lastStatus=now
     set('ballSignal',best ? 'Ball '+pct(best) : '')
     if (dialog.open) sync()
   }
-  setInterval(capture,50)
+  // Sample the latest camera packet at least as often as a 30 Hz feed
+  // while recording, even when the 3D dialog is closed.
+  setInterval(capture,30)
 
   function sync() {
     const views=[...ref.views.values()]
     if (views.length>1 && ref.combined) views.unshift(ref.combined)
     const options=views.map(v=>[v.id,v.name+' · Live'])
-    if (!views.length && location.hash!=='#replay') options.push(['','No live cameras'])
+    if (!views.length && !isReplayLink(location.hash)) options.push(['','No live cameras'])
     if (!collecting) {
       const combined=replays.get('take/combined')
       if (combined && replays.size>2) options.push(['take/combined',combined.name+' · Last recording'])
@@ -114,6 +159,7 @@ export function setupLab(ref) {
       }
     }
     for (const [id,file] of files) options.push([id,file.name+' · Replay'])
+    if (archiveAvailable && !recording) options.push(['archive','Open saved replays…'])
     if (!options.length) options.push(['','No camera'])
     const next=JSON.stringify(options)
     if (next===signature && active===liveView(key)) return
@@ -123,7 +169,27 @@ export function setupLab(ref) {
     const available=options.some(([id])=>id===key)
     if (!available) manual=false
     const keep=available && (manual || !follow)
-    source.replaceChildren(...options.map(([id,name])=>new Option(name,id)))
+    // Keep angles grouped by recording. The short camera names fit a
+    // phone screen while the date stays visible on the recording link.
+    const menu=document.createDocumentFragment(), groups=new Map()
+    for (const [id,name] of options) {
+      const file=files.get(id)
+      if (!file || sessions.children.length<2) {
+        menu.append(new Option(name,id))
+        continue
+      }
+      const {session}=file
+      if (!groups.has(session)) {
+        const group=document.createElement('optgroup')
+        group.label=session.label
+        groups.set(session,group)
+        menu.append(group)
+      }
+      const prefix=session.label+' · '
+      const camera=file.name?.startsWith(prefix) ? file.name.slice(prefix.length) : file.name
+      groups.get(session).append(new Option(camera || 'Laptop',id))
+    }
+    source.replaceChildren(menu)
     source.value=keep ? key : options[0][0]
     if (key!==source.value || active!==liveView(key)) select()
   }
@@ -131,11 +197,12 @@ export function setupLab(ref) {
   function select() {
     const history=frozen?.angles.get(source.value)
     if (!history) frozen=null
-    const changeAngle=!!history || (files.has(key) && files.has(source.value)) ||
+    const changeAngle=!!history || (files.has(key) && files.get(key).session===files.get(source.value)?.session) ||
       (replays.has(key) && replays.has(source.value))
     key=source.value
     active=liveView(key)
     snapshot=history ?? files.get(key) ?? replays.get(key)
+    if (snapshot) snapshot={...snapshot,frames:reviewFrames(snapshot.frames,snapshot.events)}
     follow=!snapshot
     if (!changeAngle) {
       paused=false
@@ -144,14 +211,68 @@ export function setupLab(ref) {
     previous=performance.now()
     painted=null
     currentEvent=undefined
-    motion=new LiveMotion()
+    motion=motionLog=null
     statusAt=-Infinity
     if (changeAngle) stage.dirty=true
     else stage.home()
     el('labLive').hidden=!!snapshot && !history
     el('labLive').disabled=follow
+    const session=files.get(key)?.session
+    notice.hidden=true
+    sessions.hidden=!session || sessions.children.length<2
+    for (const link of sessions.children) {
+      if (link.hash==='#replay/'+session?.number) link.setAttribute('aria-current','true')
+      else link.removeAttribute('aria-current')
+    }
   }
-  source.onchange=()=>{ manual=true;select() }
+  source.onchange=()=>{
+    manual=true
+    if (source.value==='archive') return loadReplays()
+    const next=files.get(source.value)?.session
+    if (next && files.get(key)?.session!==next && isReplayLink(location.hash)) {
+      window.history.replaceState(null,'','#replay/'+next.number)
+    }
+    select()
+  }
+
+  function listSessions() {
+    const unique=new Set([...files.values()].map(file=>file.session))
+    sessions.replaceChildren()
+    for (const {number,label,count,end} of unique) {
+      const link=document.createElement('a'), detail=document.createElement('small')
+      link.href='#replay/'+number
+      link.textContent=label
+      const seconds=Math.round(end/1000)
+      const duration=Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0')
+      detail.textContent=count+(count===1 ? ' camera' : ' cameras')+' · '+duration
+      link.append(detail)
+      link.onclick=event=>{
+        if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
+        event.preventDefault()
+        if (isReplayLink(location.hash)) window.history.replaceState(null,'',link.hash)
+        openRecording(link.hash)
+      }
+      sessions.append(link)
+    }
+  }
+
+  function openRecording(hash) {
+    const target=replayTarget(files,hash)
+    if (target) {
+      source.value=target.id
+      select()
+      paused=target.at!==null
+      position=target.at ?? 0
+    } else if (files.size || !isReplayLink(location.hash)) {
+      if (files.has(key)) paused=true
+      notice.textContent=files.size ? 'This recording is unavailable. Choose a saved recording.' :
+        'No saved recordings are available on this laptop.'
+      notice.hidden=false
+    }
+  }
+  window.addEventListener('hashchange',()=>{
+    if (dialog.open && recording && isReplayLink(location.hash)) openRecording(location.hash)
+  })
 
   function data() { return snapshot ?? active?.log }
   function freeze() {
@@ -165,6 +286,8 @@ export function setupLab(ref) {
       if (view?.log?.frames.length) frozen.angles.set(view.id,{frames:view.log.frames.slice(),events})
     }
     snapshot=frozen.angles.get(key)
+    if (snapshot) snapshot={...snapshot,frames:reviewFrames(snapshot.frames,snapshot.events)}
+    painted=null
     follow=false
     el('labLive').disabled=false
   }
@@ -184,7 +307,7 @@ export function setupLab(ref) {
     showRate(currentEvent)
   }
   const category = event => event.effect || event.kind
-  const eventKey = e => [files.has(key) ? 'file/'+recording.name : sessionId,e.time,category(e)].join('/')
+  const eventKey = e => [files.has(key) ? 'file/'+files.get(key).session.name : sessionId,e.time,category(e)].join('/')
   function showRate(e) {
     el('verdict').hidden=!e || e.kind==='ignored' || e.kind==='unknown'
     if (el('verdict').hidden) return
@@ -212,7 +335,7 @@ export function setupLab(ref) {
       showRate(event)
     }
     for (const {name,bar,number} of meters) {
-      const value=name==='ball' ? frame?.ball?.[3] : event?.scores[name]
+      const value=name==='ball' ? (frame?.ballEstimated ? null : frame?.ball?.[3]) : event?.scores?.[name]
       const text=value==null ? '—' : pct(value)
       if (number.textContent===text) continue
       bar.style.width=value==null ? '0%' : text
@@ -231,7 +354,7 @@ export function setupLab(ref) {
       sources ? 'One active camera' : 'Waiting for cameras'
     set('labAlignment',label)
     badge.classList.toggle('pending',partial)
-    const tracking='Faded players show estimated positions during gaps.'
+    const tracking='Faded players and a dashed ball ring mark estimates.'
     let tip='Blue rings show players seen by several cameras. '+tracking
     if (follow && partial) {
       const missing=cameras?.length && cameras.length===aligned ? [...ref.views.values()]
@@ -241,6 +364,20 @@ export function setupLab(ref) {
         'Keep the cameras still and move the ball within sight of '+target+'.'
     }
     set('labTip',tip)
+    const calibrated=cameras?.filter(c=>c.calibration) ?? []
+    if (calibrated.length) {
+      const details=calibrated.map(({name,calibration:{samples,offset}})=>
+        name+' ('+samples+' pairs, '+(offset>0 ? '+' : '')+offset+' ms)')
+      const fallback=cameras.filter(c=>c.name!==primary && !c.calibration)
+      const extra=fallback.length ? ' Floor alignment only for '+fallback.map(c=>c.name).join(', ')+'.' : ''
+      set('labStats','Ball calibration with '+primary+' · '+details.join(' · ')+'.'+extra)
+      return true
+    }
+    if (sources>1 && frame.fusion.learning) {
+      set('labStats',follow ? 'Learning camera angles from the ball. Pass in different directions where both views overlap.' :
+        'No validated ball calibration at this moment. '+(aligned>1 ? 'Using floor alignment.' : 'Using the reference camera.'))
+      return true
+    }
     const reference=primary ? 'Aligned to '+primary+'. ' : ''
     const context=file ? 'Decisions were recomputed from the recording.' :
       take ? 'Last recording in this tab.' : 'Select an individual camera to check its view.'
@@ -250,7 +387,7 @@ export function setupLab(ref) {
 
   function bounds(log) {
     if (frozen) return frozen.bounds
-    if (files.has(key)) return [0,fileEnd]
+    if (files.has(key)) return [0,files.get(key).session.end]
     if (replays.has(key)) return [takeStart,takeEnd]
     return [log?.frames[0]?.t ?? 0,log?.frames.at(-1)?.t ?? 0]
   }
@@ -263,9 +400,17 @@ export function setupLab(ref) {
       else if (now-active.frameTime<=450) captureView(active)
     }
     const waiting=follow && (!active || now-active.frameTime>950)
-    const log=data(), frames=log?.frames ?? []
+    const log=data(), history=log?.frames ?? []
+    // Rotation or a new reference camera can replace the coordinate system
+    // without changing the selected source's name.
+    if (follow && (!motion || motionLog!==log)) {
+      motionLog=log
+      motion=new LiveMotion()
+    }
     const [first,end]=bounds(log)
-    if (follow) position=end
+    const live=follow && motion.window(history,log?.events ?? [],now)
+    const frames=live ? live.frames : history
+    if (follow) position=live.t
     else if (!paused) {
       position=Math.min(end,position+Math.max(0,now-previous))
       if (position>=end) paused=true
@@ -277,7 +422,8 @@ export function setupLab(ref) {
     // freezing people in place or showing a camera before it joined.
     const gap=snapshot && sample && (sample.t>position+100 || position-sample.t>450)
     const frame=waiting || gap ? null : sample
-    const shown=follow && frame ? motion.sample(frame,now) : frame
+    const shown=!frame ? null : !follow && painted?.t===position ? painted :
+      replaySample(frames,index,position)
     if (painted!==shown || stage.dirty) {
       stage.draw(frame ? frames : [],index,shown)
       painted=shown
@@ -296,7 +442,7 @@ export function setupLab(ref) {
     }
     el('labBack').disabled=!events.some(e=>e.time<position-60 && e.time>=first)
     el('labNext').disabled=!events.some(e=>e.time>position+60 && e.time<=end)
-    el('labPlay').disabled=range.disabled=frames.length<2
+    el('labPlay').disabled=range.disabled=history.length<2
     range.min=first
     range.max=end
     range.value=position
@@ -304,11 +450,13 @@ export function setupLab(ref) {
     set('labMode',follow ? 'Live' : paused ? 'Paused' : 'Replay')
     set('labSeen',frame ? frame.players.length+(frame.players.length===1 ? ' player' : ' players')+
       (frame.fusion?.estimated ? ' · '+frame.fusion.estimated+' estimated' : '')+
-      (frame.ball ? ' · Ball tracked' : ' · Ball out of view') : '')
+      (shown.ballEstimated && shown.ball ? ' · Ball estimated' : shown.triangulated && shown.ball ? ' · Triangulated' : shown.depthAdjusted ? ' · Depth adjusted' :
+        shown.ball ? ' · Ball tracked' : ' · Ball out of view') : '')
     set('labMessage',frame ? '' : gap ? 'No frames from this angle at this time.' : loading ? 'Loading reconstruction…' :
+      isReplayLink(location.hash) ? 'No saved recordings are available on this laptop.' :
       active ? 'Waiting for camera frames…' : 'Enable the laptop camera or add a phone to see live tracking.')
     set('depthNote',frame && !frame.anchored ? 'Floor uncertain · Drag to rotate' : 'Estimated depth · Drag to rotate')
-    readings(frame,event)
+    readings(shown,event)
     if (alignment(frame,file,take)) return
     if (gap) {
       set('labTip','Select another angle to see this part of the rally.')
@@ -319,7 +467,7 @@ export function setupLab(ref) {
     } else if (file) {
       set('labTip',file.feet+'% of player observations had a foot clear of the lower edge. '+
         (file.feet<80 ? 'Move back first, then tilt down slightly if shoes are still cropped.' : 'Keep the floor and high arcs in view.'))
-      const count=files.size-Number(files.has('file/combined'))
+      const count=file.session.count
       const description=count>1 ? 'Decisions combine '+count+' reconstructed views' : 'Single-camera reconstruction'
       set('labStats',description+' · Ball visible to the tracker in '+file.coverage+
         '% of frames. Recomputed decisions may differ from the original session.')
@@ -335,14 +483,17 @@ export function setupLab(ref) {
         'Each camera runs ball and pose detection locally. The laptop combines the evidence.')
     }
   }
-  let tick=0
   function loop(now) {
     if (!dialog.open) return
-    if (now-tick>=15 || stage.dirty) { render(now);tick=now }
+    render(now)
     raf=requestAnimationFrame(loop)
   }
   const resize=new ResizeObserver(()=>stage.dirty=true)
   resize.observe(el('space'))
+  document.addEventListener('visibilitychange',()=>{
+    // A replay should resume where it was when the browser suspended RAF.
+    if (dialog.open) previous=performance.now()
+  })
   range.oninput=()=>{ freeze();paused=true;position=+range.value;statusAt=-Infinity }
   el('labPlay').onclick=()=>{
     freeze()
@@ -373,7 +524,34 @@ export function setupLab(ref) {
   el('labNext').onclick=()=>jump(true)
   el('orbit').onclick=()=>stage.home()
   el('overhead').onclick=()=>stage.home(true)
-  el('openLab').onclick=async()=>{
+  async function loadReplays(checkOnly=false) {
+    if (recording || loading) return
+    loading=true
+    try {
+      // Parsing several minutes of joint data can stall a live frame.
+      // On the host an absent recording is the four-byte JSON value null.
+      const response=await fetch('/api/replay',{method:checkOnly ? 'HEAD' : 'GET'})
+      if (checkOnly) {
+        archiveAvailable=response.ok && response.headers.get('Content-Length')!=='4'
+      } else {
+        const json=response.ok && await response.json()
+        if (json?.frames?.length && Array.isArray(json.events)) {
+          recording=json
+          files=replayFiles(recording)
+          listSessions()
+        }
+      }
+    } catch { /* Live tracking is independent of the optional recording. */ }
+    finally { loading=false }
+    if (dialog.open) {
+      const direct=isReplayLink(location.hash) && !manual
+      const open=source.value==='archive' || direct
+      if (!checkOnly) archiveAvailable=false
+      sync()
+      if (open) openRecording(direct ? location.hash : '#replay')
+    }
+  }
+  el('openLab').onclick=()=>{
     dialog.showModal()
     manual=false
     signature=null
@@ -381,44 +559,23 @@ export function setupLab(ref) {
     select()
     cancelAnimationFrame(raf)
     raf=requestAnimationFrame(loop)
-    if (recording || loading) return
-    loading=true
-    try {
-      const response=await fetch('/api/replay')
-      const json=response.ok && await response.json()
-      if (json?.frames?.length && Array.isArray(json.events)) {
-        recording=json
-        if (recording.combined?.frames?.length) {
-          files.set('file/combined',{name:'Combined',...recording.combined,events:recording.events})
-        }
-        files.set('file',recording)
-        let index=0
-        for (const angle of recording.angles ?? []) {
-          if (angle?.frames?.length) files.set('file/'+(++index),{...angle,events:recording.events})
-        }
-        fileEnd=Math.max(...[...files.values()].map(file=>file.frames.at(-1).t))
-      }
-    } catch { /* Live tracking is independent of the optional recording. */ }
-    finally { loading=false }
-    if (dialog.open) {
-      sync()
-      if (recording && location.hash==='#replay' && !manual) {
-        source.value=files.has('file/combined') ? 'file/combined' : 'file'
-        select()
-      }
-    }
+    loadReplays(!isReplayLink(location.hash) && ref.views.size>0)
   }
   dialog.addEventListener('close',()=>{
     cancelAnimationFrame(raf)
-    frozen=snapshot=painted=active=currentEvent=key=motion=null
+    frozen=snapshot=painted=active=currentEvent=key=motion=motionLog=null
   })
   return function recordingState(on) {
+    if (collecting && !on) captureAll(performance.now())
     collecting=on
     if (on) {
       replays.clear()
       takeStart=Math.round(performance.now())
       takeEvents=[]
-    } else takeEnd=Math.round(performance.now())
+    } else {
+      takeEnd=Math.round(performance.now())
+      for (const take of replays.values()) delete take.log
+    }
     signature=null
   }
 }

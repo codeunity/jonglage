@@ -77,6 +77,24 @@ test('stale poses fade then expire and cannot establish a measured touch',()=>{
   assert.equal(show(9700,[[[10,.32,3]]]).players[0].id,id)
 })
 
+test('only an ongoing foreground overlap can extend a faded player, never a scoring link',()=>{
+  for (const occluded of [true,false]) {
+    const {ref,devices,show,calibrate}=setup(2)
+    calibrate()
+    let frame
+    for (let t=6000;t<=8300;t+=100) {
+      frame=show(t,[[[1,0,2],[2,occluded ? .1 : 1.4,4]],[]])
+    }
+    assert.equal(frame.players.length,2)
+    for (let t=8400;t<=11200;t+=100) frame=show(t,[[[1,0,2]],[]])
+    assert.equal(frame.players.length,occluded ? 2 : 1)
+    assert.equal(frame.fusion.estimated,occluded ? 1 : 0)
+    assert.equal(ref.resolvePlayer(devices[0],2,11200),null)
+    for (let t=11300;t<=12000;t+=100) frame=show(t,[[[1,0,2]],[]])
+    assert.equal(frame.players.length,1)
+  }
+})
+
 test('a rotation, disconnect or reference change cannot leave usable stale links',()=>{
   const {ref,devices,show,calibrate}=setup(2)
   calibrate()

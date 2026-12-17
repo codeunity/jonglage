@@ -1,5 +1,7 @@
 import { Alignment } from './alignment.js'
 import { Timeline, frameIndex } from './space.js'
+import { SharedFlight } from './trajectory.js'
+import { BallCalibration, CalibrationWorker, floorPose, projectPhone, readRays, stereoDepth } from './calibration.js'
 
 const origin = {cos:1,sin:0,tx:0,tz:0,scale:1,quality:1}
 const clamp = (x,lo,hi) => Math.min(hi,Math.max(lo,x))
@@ -72,6 +74,26 @@ function joints(o,track) {
   })
 }
 
+// Attach the other camera's limb relative to the joint we already see.
+// Pasting an absolute ankle from a slightly offset skeleton can double
+// the length of a shin or make the foot jump when the preferred view changes.
+const parents = {13:11,14:12,15:13,16:14,19:15,20:16,25:23,26:24,27:25,28:26,31:27,32:28}
+function completePose(k,other) {
+  for (const i of [0,11,12,23,24,13,14,15,16,19,20,25,26,27,28,31,32]) {
+    if (k[i] || !other[i]) continue
+    const j=parents[i]
+    if (!j) {
+      k[i]=other[i]
+      continue
+    }
+    if (!k[j] || !other[j]) continue
+    const offset=other[i].map((v,n)=>v-other[j][n])
+    if (Math.hypot(...offset)>(i>=31 || i===19 || i===20 ? .34 : .65)) continue
+    k[i]=k[j].map((v,n)=>round(v+offset[n]))
+    k[i][1]=Math.max(.03,k[i][1])
+  }
+}
+
 function move(track,pos,t,rate) {
   const dt=Math.max(35,t-track.updated)
   const amount=Math.min(rate,(.12+dt*.003)/Math.max(.01,distance(track,pos)))
@@ -124,7 +146,7 @@ class People {
         if (previous && o.t-previous.samples.get(cam).t<520) continue
         // A single bad crop or a second detection at a tile seam must
         // not become another player. Remote births need a stable fit.
-        if ((!cam.primary && cam.fit.quality<.42) ||
+        if ((!cam.primary && cam.fit.quality<.60) ||
             this.tracks.some(a=>distance(a,o)<(cam.primary ? .50 : .95)) || this.tracks.length>=16) continue
         track={x:o.x,z:o.z,vx:0,vz:0,t:o.t,updated:t,
           samples:new Map(),hits:0,shirt:o.p.shirt}
@@ -218,12 +240,20 @@ class People {
       const recent=[...a.samples.values()].filter(o=>t-o.t<=365)
       if (recent.length && a.dirty) {
         a.dirty=false
-        const rank=o=>(o.cam.primary ? 1.4 : o.fit.quality)-(t-o.t)/600
+        // A delayed laptop pose used to hide a kick already seen by a
+        // phone. Use a short preference for the current angle only when
+        // capture times and visible joints are otherwise comparable.
+        const rank=o=>{
+          let complete=0
+          for (const i of [13,14,15,16,25,26,27,28,31,32]) if (o.p.k[i]) complete++
+          return .36*o.fit.quality+complete*.027+(o.cam.primary ? .12 : 0)+
+            (o.cam===a.source ? .18 : 0)-(t-o.t)/320
+        }
         const best=recent.sort((l,r)=>rank(r)-rank(l))[0]
         let x=0,z=0,w=0
         for (const o of recent) {
           if (distance(best,o)>1.1) continue
-          const weight=(o.cam.primary ? 2 : o.fit.quality)/(1+(t-o.t)/170)
+          const weight=(o.cam.primary ? 2 : o.fit.quality)/(1+((t-o.t)/145)**2)
           x+=o.x*weight
           z+=o.z*weight
           w+=weight
@@ -232,55 +262,99 @@ class People {
         const k=joints(best,a)
         for (const o of recent.slice(1)) {
           if (Math.abs(o.t-best.t)>115 || distance(best,o)>.8) continue
-          const other=joints(o,a)
-          for (const i of [0,11,12,13,14,15,16,19,20,23,24,25,26,27,28,31,32]) {
-            if (!k[i] && other[i]) k[i]=other[i]
-          }
+          completePose(k,joints(o,a))
         }
         a.k=k
-        if (!a.id && (recent.length>=2 || best.streak>=(best.cam.primary ? 3 : 5))) a.id=this.nextId++
+        a.source=best.cam
+        a.seenAt=best.t
+        if (!a.id) {
+          // A depth error can split one person during a camera handoff.
+          // Give nearby tracks time to converge before showing a duplicate.
+          const uncertain=!best.cam.primary && recent.length===1 && this.tracks.some(b=>
+            b.id && t-b.t<480 && distance(a,b)<1.45 && !b.samples.has(best.cam))
+          if (recent.length>=2 || best.streak>=(best.cam.primary ? 3 : uncertain ? 10 : 5)) {
+            a.id=this.nextId++
+          }
+        }
       }
       if (!a.id || !a.k) continue
       const age=t-a.t
       const hold=a.hits>=12 ? 1650 : 660
-      if (age>hold && !(t-a.boxTime<720 && age<2450)) continue
+      // When a nearer player masks a well established track, retain its
+      // faded silhouette only while the overlap persists. Require a live
+      // foreground pose in the reference camera and an overlap at loss.
+      // This display hold never refreshes the track or its scoring links.
+      if (age<=350) a.maskedAt=undefined
+      else if (age<3500 && a.hits>=20 && (age<720 || t-a.maskedAt<360)) {
+        const blocked=this.tracks.some(b=>{
+          if (!b.id || b.z+.8>a.z || !(t-b.samples.get(cameras[0])?.t<350)) return false
+          return Math.abs(a.x/a.z-b.x/b.z)<.34/b.z+.29/a.z
+        })
+        if (blocked) a.maskedAt=t
+      }
+      if (age>hold && !(t-a.boxTime<720 && age<2450) && !(age<3500 && t-a.maskedAt<360)) continue
       const faded=!recent.length
       // Coast a short, bounded distance, then hold and fade. The projected
       // position never feeds back into the identity or scoring history.
       const dt=clamp(age-350,0,200)
       const k=faded ? a.k.map(v=>v && [round(v[0]+a.vx*dt),v[1],round(v[2]+a.vz*dt)]) : a.k
-      players.push({id:a.id,k,faded,views:recent.length})
+      players.push({id:a.id,k,faded,views:recent.length,seenAt:a.seenAt})
     }
     return players
   }
 }
 
-function combinedBall(cameras,t) {
+function ballSightings(cameras,t) {
   const points=[]
+  const stereo=stereoDepth(cameras,cameras[0].frame)
   for (const cam of cameras) {
+    // The fitted offset pairs optical exposures. A single-view packet
+    // already has a laptop timestamp used by the flight and pose trackers.
     const {ball,t:time}=cam.frame
-    if (!ball || t-time>125 || ball[3]<.42) continue
+    if (!ball || cam.frame.ballEstimated || t-time>125 || ball[3]<.42) continue
     if (!cam.primary) {
+      // The reference depth already includes this camera's ray. Counting
+      // the same observation again would pull it back to the old range.
+      if (stereo && cam.calibration.fit && t-cameras[0].frame.t<=80) continue
+      if (cam.view.room?.lowPatch) continue
       // Exclude persistent blue background patches and abrupt target swaps.
-      const prev=closest(cam.view.log.frames,time-135)
-      if (!prev.ball || prev.t>=time || time-prev.t>260 || ball[2]>=8.95) continue
+      const history=cam.log.frames
+      let prev=closest(history,time-120)
+      if (!prev.ball || prev.ballEstimated || prev.t>=time) {
+        prev=null
+        for (let j=history.length-2;j>=0 && time-history[j].t<=245;j--) {
+          if (history[j].t<time && history[j].ball && !history[j].ballEstimated) { prev=history[j];break }
+        }
+      }
+      if (!prev || time-prev.t>260) continue
       const dx=ball[0]-prev.ball[0]*ball[2]/prev.ball[2], dy=ball[1]-prev.ball[1]
-      if (Math.hypot(dx,dy)<.08 || Math.hypot(dx,dy)>.5+.014*(time-prev.t)) continue
+      const step=Math.hypot(dx,dy)
+      // A tiny moving ball can reach the depth limit in a portrait view.
+      // Demand significant travel then, instead of losing the entire arc.
+      if (step>.5+.014*(time-prev.t)) continue
+      // At the apex the projected ball can move less than a pixel. A
+      // recently moving high arc may continue through a brief occlusion,
+      // but a static blue light cannot acquire that initial lock.
+      const high=ball[1]>1.6 && ball[3]>=.6
+      const prior=cam.movingBall
+      const near=high && prior && time-cam.movedAt<=800 &&
+        Math.abs(ball[0]/ball[2]-prior[0]/prior[2])<.075 && Math.abs(ball[1]-prior[1])<.75
+      const resumed=near && time-cam.movedAt>225 && step<.3 &&
+        Math.abs(ball[0]/ball[2]-prior[0]/prior[2])>.012
+      if (resumed || step>=(ball[2]>=8.95 ? .21 : .08)) {
+        cam.movedAt=time
+        cam.movingBall=ball
+      } else if (!(time-cam.movedAt<=(near ? 225 : 140))) continue
     }
-    const {x,z}=project(ball[0],ball[2],cam.fit)
-    points.push({x,z,y:ball[1],confidence:ball[3],w:ball[3]*cam.fit.quality*(cam.primary ? 2 : 1),time})
+    // Bridge a short occlusion only while the last two-ray check is recent.
+    let correction
+    if (cam.primary) correction=stereo
+    else if (!cam.align.fit || t-cam.calibration.hit?.time<500) {
+      correction=projectPhone(cam.calibration.fit,cam.frame,cameras[0].view.room)
+    }
+    points.push({ball,fit:cam.fit,primary:cam.primary,time,height:cam.view.room?.cameraHeight,...correction})
   }
-  if (!points.length) return null
-  const best=points.sort((a,b)=>b.w-a.w)[0]
-  let x=0,y=0,z=0,w=0
-  for (const p of points) {
-    if (distance(p,best)>1.15 || Math.abs(p.y-best.y)>.82 || Math.abs(p.time-best.time)>85) continue
-    x+=p.w*p.x
-    y+=p.w*p.y
-    z+=p.w*p.z
-    w+=p.w
-  }
-  return [round(x/w),round(y/w),round(z/w),best.confidence]
+  return points
 }
 
 export class CombinedRoom {
@@ -290,6 +364,7 @@ export class CombinedRoom {
   frameTime=-Infinity
   cameras=new Map()
   people=new People()
+  solver=new CalibrationWorker()
 
   resolve(view,id,time) {
     const cam=this.cameras.get(view)
@@ -302,6 +377,7 @@ export class CombinedRoom {
       if (views.get(v.id)!==v || c.epoch!==v.epoch || c.log!==v.log) this.cameras.delete(v)
     }
     const ready=[...views.values()].filter(v=>v.log?.frames.length && now-v.log.frames.at(-1).t<450)
+    if (ready.length<2 && this.solver.worker) this.solver.stop()
     if (!ready.length) return
     const t=Math.max(...ready.map(v=>v.log.frames.at(-1).t))
     if (t-this.frameTime<25) return
@@ -310,6 +386,7 @@ export class CombinedRoom {
       this.cameras.clear()
       this.primary=primary
       this.people.tracks=[]
+      this.flight=new SharedFlight()
       this.log=new Timeline()
     }
     this.frameTime=t
@@ -319,22 +396,32 @@ export class CombinedRoom {
       let cam=this.cameras.get(view)
       if (!cam) {
         cam={view,epoch:view.epoch,log:view.log,primary:view===primary,align:new Alignment(),
-          lastPose:-Infinity,links:[]}
+          calibration:new BallCalibration(),rays:[],readAt:-Infinity,lastPose:-Infinity,links:[]}
         this.cameras.set(view,cam)
       }
       cam.frame=view.log.frames.at(-1)
+      readRays(cam,t)
       if (cam.primary) cam.fit=origin
       else {
+        cam.calibration.update(aligned[0].rays,cam.rays,t,this.solver)
         const sync=Math.min(aligned[0].frame.t,cam.frame.t)
-        cam.fit=cam.align.update(closest(primary.log.frames,sync),closest(view.log.frames,sync))
+        cam.fit=cam.align.update(closest(primary.log.frames,sync),closest(view.log.frames,sync)) ??
+          floorPose(cam.calibration.fit)
       }
       if (cam.fit) aligned.push(cam)
     }
     const players=this.people.step(aligned,t)
-    const cameras=aligned.map(c=>({name:c.view.name,x:round(c.fit.tx),z:round(c.fit.tz),
-      yaw:round(Math.atan2(c.fit.sin,c.fit.cos))}))
-    const frame={t,players,ball:combinedBall(aligned,t),anchored:aligned[0].frame.anchored,
+    const cameras=aligned.map(c=>{
+      const {fit}=c.calibration
+      const location=floorPose(fit) ?? c.fit
+      const camera={name:c.view.name,x:round(location.tx),z:round(location.tz),
+        yaw:round(Math.atan2(location.sin,location.cos))}
+      if (fit) camera.calibration={samples:fit.count,offset:fit.offset,error:round(fit.error)}
+      return camera
+    })
+    const frame={t,players,...this.flight.sample(ballSightings(aligned,t),t,players),anchored:aligned[0].frame.anchored,
       fusion:{sources:ready.length,aligned:aligned.length,primary:primary.name,cameras,
+        learning:ready.length>1 && !cameras.some(c=>c.calibration),
         estimated:players.filter(p=>p.faded).length}}
     this.log.add(frame)
     return frame

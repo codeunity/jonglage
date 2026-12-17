@@ -1,6 +1,7 @@
 // Work in pixels at a bounded resolution. Only the public result uses fractions.
 const FRAME_EDGE = 480
 const MAX_GAP_MS = 205
+const MAX_PATCHES = 8
 // Compile once per page. Every camera gets private scratch buffers. The JS
 // detector remains available during loading and on browsers blocking Wasm.
 let compiled
@@ -41,7 +42,13 @@ export class Tracker {
 
   reset(keepTarget = false) {
     // Keep the lock across rounds, clear all motion history.
-    if (!keepTarget) this.last = null
+    if (!keepTarget) {
+      this.last = null
+      this.patches = []
+      this.patch = null
+      this.initialHue ??= this.color?.hue
+      if (this.color) this.color.hue = this.initialHue
+    }
     this.vx = 0
     this.vy = 0
     this.falling = false
@@ -51,6 +58,51 @@ export class Tracker {
     this.fallFrames = 0
     this.riseFrames = 0
     this.lastHit = -Infinity
+  }
+
+  // A tiny blue light can outscore the moving ball for minutes. Learn
+  // repeated small, fixed silhouettes independently of pixel-level noise.
+  // Exclude the component, not a crop, so a larger ball can pass over it.
+  learn(ball,pixels) {
+    const {x,y,r,time} = ball
+    const edge = Math.max(this.canvas.width,this.canvas.height)
+    const n = (Math.floor(y)*this.canvas.width+Math.floor(x))*4
+    const red=pixels[n],green=pixels[n+1],blue=pixels[n+2]
+    const angle=blue>green && green>red ? hue(red,green,blue,blue,blue-red) : 0
+    if (r <= edge*.017) {
+      const prev = this.patch
+      if (!prev || time-prev.time>240 || Math.hypot(x-prev.x,y-prev.y)>5) {
+        this.patch = {x,y,time,start:time,n:1,min:r,max:r,blue:0}
+      } else {
+        prev.time = time
+        prev.max=Math.max(prev.max,r)
+        prev.min=Math.min(prev.min,r)
+        // Emissive blue and small, desaturated reflections can both
+        // shimmer. A parked cyan ball is usually darker or more saturated.
+        if (angle>Math.max(211,this.initialHue+10) && (blue>110 || red>blue*.15)) prev.blue++
+        // A resting ball retains its silhouette. A tiny screen highlight
+        // flickers and changes size without leaving the same few pixels.
+        if (++prev.n>=7 && time-prev.start>=520 && prev.max-prev.min>=.75 && prev.blue>=prev.n*.45) {
+          this.patches.push({x:prev.x,y:prev.y,until:time+60000})
+          if (this.patches.length>MAX_PATCHES) this.patches.shift()
+          this.patch = null
+          this.last = null
+          return false
+        }
+      }
+    } else this.patch = null
+
+    // White balance can shift a phone's cyan ball towards blue. Adapt
+    // slowly and only on a moving, already locked, saturated target.
+    const prev = this.last
+    if (prev && this.initialHue>=200 && this.initialHue<=205 &&
+        ball.confidence>.64 && r>edge*.011 && Math.hypot(x-prev.x,y-prev.y)>.45*r) {
+      if (blue>48 && angle && red<.26*blue) {
+        const target=Math.min(this.initialHue+7,Math.max(this.initialHue,angle-6))
+        this.color.hue += (target-this.color.hue)*.13
+      }
+    }
+    return true
   }
 
   frame(video) {
@@ -76,6 +128,7 @@ export class Tracker {
         if (this.persistence) ages.set(this.persistence)
         this.rgba = new Uint8Array(memory.buffer,address,w*h*4)
         this.result = new Float64Array(memory.buffer,result(),6)
+        this.exclusions = new Float64Array(memory.buffer,this.wasm.exclusions(),MAX_PATCHES*2)
         this.persistence = ages
         this.mask = this.strong = this.queue = null
       } catch {
@@ -177,6 +230,7 @@ export class Tracker {
           (fill > .96 && size > 32) || Math.max(w, h) > Math.min(width, height) * .32) continue
       const x = (left + right + 1) / 2, y = (top + bottom + 1) / 2
       const r = (w + h) / 4
+      if (r<=.019*Math.max(width,height) && this.patches.some(p=>(x-p.x)**2+(y-p.y)**2<49)) continue
       // A tiny saturated fold on dark socks can resemble the core of a ball.
       if (!last && mask === this.strong && pixels[(Math.floor(y)*width+Math.floor(x))*4+2] < 70) continue
       const nearLast = last && Math.hypot(x - last.x, y - last.y) < last.r * 1.5
@@ -272,8 +326,13 @@ export class Tracker {
       const dt = last ? nowMs - last.time : 0
       try {
         this.rgba.set(pixels)
+        for (let i=0;i<this.patches.length;i++) {
+          this.exclusions[i*2]=this.patches[i].x
+          this.exclusions[i*2+1]=this.patches[i].y
+        }
         if (!this.wasm.detect(color.hue,color.tolerance,color.saturation,color.core,
-          last?.x ?? 0,last?.y ?? 0,last?.r ?? 0,!!last?.stationary,this.vx*dt,this.vy*dt,dt)) return null
+          last?.x ?? 0,last?.y ?? 0,last?.r ?? 0,!!last?.stationary,this.vx*dt,this.vy*dt,dt,
+          this.patches.length)) return null
         const [x,y,r,confidence,stationary,priority] = this.result
         return { x,y,r,confidence,time:nowMs,stationary:!!stationary,priority }
       } catch {
@@ -306,7 +365,12 @@ export class Tracker {
     const start = performance.now()
     const pixels = this.frame(video)
     if (!pixels) return null
-    if (this.last && (nowMs - this.last.time > MAX_GAP_MS || nowMs < this.last.time)) this.reset()
+    if (this.last && nowMs < this.last.time) this.reset()
+    if (this.last && nowMs - this.last.time > MAX_GAP_MS) {
+      this.last = null
+      this.reset(true)
+    }
+    while (this.patches[0]?.until<nowMs) this.patches.shift()
     const computing = performance.now()
     const ball = this.detect(pixels,nowMs)
     const end = performance.now()
@@ -314,7 +378,7 @@ export class Tracker {
     const alpha = this.frameMs == null ? 1 : .08
     this.frameMs = (this.frameMs ?? 0)*(1-alpha) + (end-start)*alpha
     this.computeMs = (this.computeMs ?? 0)*(1-alpha) + (end-computing)*alpha
-    if (!ball) return null
+    if (!ball || !this.learn(ball,pixels)) return null
     const { width, height } = this.canvas
     const hit = this.observe(ball)
     return {

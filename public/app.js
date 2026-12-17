@@ -1,5 +1,5 @@
 import { readSetting, writeSetting } from './settings.js'
-import { setupLab } from './lab.js'
+import { isReplayLink, setupLab } from './lab.js'
 import { setupFusion } from './fusion.js'
 import { Referee } from './referee.js'
 import { GameSound } from './sound.js'
@@ -418,7 +418,7 @@ setupFusion(ref)
 const recordingState=setupLab(ref)
 const connect = setupCameras(ref,() => recorder.active,notify)
 // A direct review link should not take over live phones or start a camera.
-if (location.hash === '#replay') {
+if (isReplayLink(location.hash)) {
   el('lab').addEventListener('close',() => {
     window.history.replaceState(null,'',location.pathname+location.search)
     connect()

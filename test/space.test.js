@@ -44,6 +44,39 @@ test('apparent size places people at different depths and occlusions expire',()=
   assert.equal(room.step(500,null,null).players.length,0)
 })
 
+test('one partially detected torso cannot teleport a player or refresh their sighting',()=>{
+  const room=new Room(16/9)
+  const step=(time,scale)=>room.step(time+50,{time,people:[
+    {...player(1,.7,.25,scale),poseTime:time}
+  ]}).players[0]
+  const initial=step(0,.22)
+  const glitch=step(70,.10)
+  assert.equal(glitch.k,initial.k)
+  assert.equal(glitch.seenAt,0)
+  const restored=step(150,.22)
+  assert.equal(restored.seenAt,150)
+  assert.equal(restored.k[23][2],initial.k[23][2])
+  step(210,.10)
+  const confirmed=step(270,.10)
+  assert.equal(confirmed.seenAt,270)
+  assert.ok(confirmed.k[23][2]>initial.k[23][2]*2)
+})
+
+test('a fast kick stays raised even if the planted leg goes behind somebody',()=>{
+  function kick(delay) {
+    const room=new Room(16/9)
+    const stand=player(1,.72,.26,.2)
+    const first=room.step(40,{time:0,people:[{...stand,poseTime:0}]}).players[0]
+    const raised=player(1,.72,.26,.2)
+    raised.points[27]={x:.85,y:.57}
+    const next=room.step(65+delay,{time:65,people:[{...raised,poseTime:65}]}).players[0]
+    assert.ok(next.k[27][1]>.5)
+    assert.ok(Math.abs(next.k[23][1]-first.k[23][1])<.03)
+    return next.k
+  }
+  assert.deepEqual(kick(30),kick(180),'worker latency must not change the movement')
+})
+
 test('placement advice accounts for brief high arcs as well as persistent cropped feet',()=>{
   const guide=new FramingGuide()
   const people=[player(1,.44,.35,.21,false),player(2,1.3,.46,.14)]
@@ -116,4 +149,19 @@ test('revising a reviewed decision does not add another observation',()=>{
   assert.deepEqual(totals.hand,{n:1,right:0})
   assert.deepEqual(telemetry({engine:'Rust/Wasm',frameMs:1.55},{ms:25.04,fps:6.1},23.968),
     {wasm:true,frameMs:1.6,poseMs:25,poseFps:6.1,fps:24})
+})
+
+test('a sudden smaller blue patch near the floor is isolated until the target rises or moves away',()=>{
+  const room=new Room(1)
+  const send=(t,r,y,confidence=.85,x=.4)=>room.step(t,null,{x,y,r,confidence})
+  send(0,.02,.5)
+  const patch=send(100,.01,.74,.57)
+  assert.ok(patch.ball)
+  assert.ok(room.lowPatch)
+  send(200,.01,.74)
+  assert.ok(room.lowPatch)
+  send(300,.01,.49)
+  assert.equal(room.lowPatch,null)
+  send(400,.01,.74)
+  assert.equal(room.lowPatch,null)
 })

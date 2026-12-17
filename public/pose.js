@@ -40,6 +40,9 @@ function detections(poses, ctx, world) {
     const x = (sx + hx) / 2, y = (sy + hy) / 2
     const scale = Math.hypot(sx - hx, sy - hy)
     if (!Number.isFinite(scale) || scale < 9 || x < 0 || x > width || y < 0 || y > height) continue
+    // At a crop edge the detector sometimes fits an upside-down person
+    // to half a body. Allow deep bends and high kicks on an upright camera.
+    if (sy - hy > .5 * scale) continue
     if (people.some(p => Math.hypot(p.x - x, p.y - y) < .28 * Math.min(scale, p.scale))) continue
     const shirt = shirtColor(ctx, sx * .6 + hx * .4, sy * .6 + hy * .4, scale)
     people.push({ x, y, scale, landmarks, shirt })
@@ -69,6 +72,28 @@ export function poseTiles(w,h,parallel) {
   return [{left:0,width},{left:w-width,width}]
 }
 
+// A portrait camera can spend nearly half its detector input on ceiling
+// and floor. Keep the recent heads and shoes in view and periodically scan
+// the whole frame for newcomers. The ball always uses the full image.
+export function portraitBand(w,h,tracks,time) {
+  const size=Math.round(Math.max(w*1.1,h*.625))
+  let top=Math.round((h-size)*.54),bottom=top+size
+  for (const p of tracks) {
+    if (time-p.time>500) continue
+    top=Math.min(top,Math.floor(p.top-h*.04))
+    bottom=Math.max(bottom,Math.ceil(p.bottom+h*.04))
+  }
+  top=Math.max(0,top)
+  return {top,height:Math.min(bottom,h)-top}
+}
+
+function restoreBand(landmarks,part,height) {
+  for (const pose of landmarks) for (const p of pose) {
+    if (p.y<0 || p.y>1) p.visibility=0
+    p.y=(part.top+p.y*part.height)/height
+  }
+}
+
 export function mergeTiles(tiles,w) {
   const people = []
   for (const {left,width,landmarks,worldLandmarks} of tiles) {
@@ -86,24 +111,26 @@ export function mergeTiles(tiles,w) {
   return {landmarks:people.map(p=>p.pose),worldLandmarks:people.map(p=>p.world)}
 }
 
+const poseCanvas = () => document.createElement('canvas').getContext('2d', { willReadFrequently: true })
+
 export class PoseTracker {
   constructor({ onStatus = () => {}, onResult = () => {}, parallel = false } = {}) {
     this.parallel = parallel
-    this.workers = []
+    this.lanes = []
     this.onStatus = onStatus
     this.onResult = onResult
     this.state = 'stopped'
     this.generation = 0
     this.nextId = 1
-    this.ctx = document.createElement('canvas').getContext('2d', { willReadFrequently: true })
+    this.ctx = poseCanvas()
     this.reset()
   }
 
   reset() {
     this.generation++
     this.tracks = []
-    this.nextFrame = -Infinity
-    this.ms = this.fps = this.lastPose = 0
+    this.nextFrame = this.lastCapture = this.lastWide = -Infinity
+    this.ms = this.fps = 0
   }
 
   stop() {
@@ -112,7 +139,6 @@ export class PoseTracker {
     this.loading = null
     this.model?.close()
     this.model = null
-    this.busy = false
     this.ctx.canvas.width = 0
     this.status('stopped')
   }
@@ -122,49 +148,65 @@ export class PoseTracker {
     this.onStatus(state, detail)
   }
 
+  get busy() {
+    return this.lanes.some(lane => lane.job)
+  }
+
   closeWorkers() {
-    this.workers.forEach(worker => worker.terminate())
-    this.workers = []
-    this.parts = null
-    this.busy = false
+    for (const lane of this.lanes) lane.workers.forEach(worker => worker.terminate())
+    this.lanes = []
   }
 
   start() {
     this.status('loading')
     if (typeof Worker === 'undefined' || typeof OffscreenCanvas === 'undefined') return this.fallback()
     const count = this.parallel && navigator.hardwareConcurrency >= 6 ? 2 : 1
+    this.canOverlap = count > 1 && navigator.hardwareConcurrency >= 12 && navigator.deviceMemory >= 8
+    this.addLane(count,this.ctx)
+  }
+
+  // One complete capture per lane. Tiled workers must sample the same shirt
+  // pixels as their own landmarks, even if a newer frame finishes first.
+  addLane(count,ctx) {
+    const lane = { workers:[], ctx, ready:false }
+    this.lanes.push(lane)
+    const fail = () => {
+      if (!this.lanes.includes(lane)) return
+      if (lane === this.lanes[0]) return this.fallback()
+      // An optional worker failing to allocate must not take down tracking.
+      lane.workers.forEach(worker => worker.terminate())
+      this.lanes.pop()
+    }
     let ready = 0
     try {
       for (let i=0; i<count; i++) {
         const worker = new Worker(new URL('./pose-worker.js', import.meta.url))
-        this.workers.push(worker)
-        worker.onerror = worker.onmessageerror = () => {
-          if (worker === this.workers[i]) this.fallback()
-        }
+        lane.workers.push(worker)
+        worker.onerror = worker.onmessageerror = fail
         worker.onmessage = ({ data }) => {
-          if (worker !== this.workers[i]) return
-          if (data.error) return this.fallback()
+          if (!this.lanes.includes(lane)) return
+          if (data.error) return fail()
           if (data.ready) {
-            if (++ready === count) this.status('ready')
+            lane.ready = ++ready === count
+            if (lane.ready && lane === this.lanes[0]) this.status('ready')
             return
           }
-          Object.assign(this.parts[i],data)
-          if (this.parts.some(tile => !tile.landmarks)) return
-          this.busy = false
-          if (data.generation !== this.generation) return
-          const {landmarks,worldLandmarks} = this.parts.length === 1 ?
-            data : mergeTiles(this.parts,this.ctx.canvas.width)
-          this.parts = null
-          this.result(landmarks, data.time, worldLandmarks)
+          const {parts,started} = lane.job
+          if (parts[i].height) restoreBand(data.landmarks,parts[i],ctx.canvas.height)
+          Object.assign(parts[i],data)
+          if (parts.some(tile => !tile.landmarks)) return
+          lane.job = null
+          if (data.generation !== this.generation || data.time <= this.lastCapture) return
+          const {landmarks,worldLandmarks} = parts.length === 1 ? data : mergeTiles(parts,ctx.canvas.width)
+          this.result(landmarks,data.time,worldLandmarks,ctx,started)
         }
       }
-    } catch { this.fallback() }
+    } catch { fail() }
   }
 
   // Older browsers can run the same model on the main thread at a lower rate.
   async fallback() {
     this.closeWorkers()
-    this.busy = false
     if (this.state !== 'loading') this.status('loading')
     const loading = import('./pose-model.js').then(module => module.loadModel())
     this.loading = loading
@@ -183,52 +225,76 @@ export class PoseTracker {
   update(source, time = performance.now()) {
     if (!source) return
     if (this.state === 'stopped') return this.start()
-    if (this.state !== 'ready' || this.busy || time < this.nextFrame) return
+    if (this.state !== 'ready') return
     const width = source.videoWidth ?? source.width, height = source.videoHeight ?? source.height
     if (!width || !height || source.readyState < 2) return
     const scale = Math.min(1, 640 / Math.max(width, height))
     const w = Math.round(width * scale), h = Math.round(height * scale)
-    const { canvas } = this.ctx
-    if (canvas.width !== w || canvas.height !== h) {
+    if (this.width !== w || this.height !== h) {
       this.reset()
+      this.width = w
+      this.height = h
+    }
+    if (time < this.nextFrame) return
+    const lane = this.lanes.find(l => l.ready && !l.job)
+    if (this.lanes.length && !lane) {
+      // Only a busy high-core laptop needs the extra pair. Phones and
+      // smaller machines stay at one capture in flight and never queue.
+      if (this.canOverlap && this.ms > 50 && w >= h*1.4) {
+        this.canOverlap = false
+        this.addLane(2,poseCanvas())
+      }
+      return
+    }
+    const ctx = lane?.ctx ?? this.ctx
+    const { canvas } = ctx
+    if (canvas.width !== w || canvas.height !== h) {
       canvas.width = w
       canvas.height = h
     }
-    this.nextFrame = time + (this.workers.length ? 76 : 160)
-    this.started = performance.now()
+    // Pace from capture timestamps. Carry sub-frame rounding forward so a
+    // 30 Hz source can actually deliver 15 Hz poses. Back off under load.
+    const period = !lane ? Math.max(160,this.ms*2) : this.parallel ?
+      Math.max(50,this.ms*.68) : Math.max(65,this.ms*1.17)
+    this.nextFrame = Math.max(time + period*.55, this.nextFrame + period)
+    const started = performance.now()
     let poses
     try {
-      this.ctx.drawImage(source, 0, 0, w, h)
-      if (this.workers.length) {
-        // A slow worker can only hold one frame. Never queue stale video.
-        this.busy = true
-        this.parts = poseTiles(w,h,this.workers.length > 1)
-        this.parts.forEach(({left,width},i) => {
-          const frame = this.ctx.getImageData(left,0,width,h)
-          this.workers[i].postMessage({ frame, time, generation: this.generation }, [frame.data.buffer])
+      ctx.drawImage(source, 0, 0, w, h)
+      if (lane) {
+        const parts = poseTiles(w,h,lane.workers.length > 1)
+        if (h>w*1.4 && time-this.lastWide<850 && this.tracks.some(p=>time-p.time<400)) {
+          Object.assign(parts[0],portraitBand(w,h,this.tracks,time))
+        } else this.lastWide=time
+        lane.job = {started,parts}
+        parts.forEach(({left,width,top=0,height=h},i) => {
+          const frame = ctx.getImageData(left,top,width,height)
+          lane.workers[i].postMessage({ frame, time, generation: this.generation }, [frame.data.buffer])
         })
         return
       }
-      poses = this.model.detect(this.ctx.getImageData(0,0,w,h))
+      poses = this.model.detect(ctx.getImageData(0,0,w,h))
     } catch (error) {
       // A stream can lose its current frame during a camera switch.
-      if (!this.busy && error.name === 'InvalidStateError') return
-      if (this.workers.length) return this.fallback()
+      if (!lane?.job && error.name === 'InvalidStateError') return
+      if (lane) return this.fallback()
       return this.status('error', error.message || String(error))
     }
-    this.result(poses.landmarks, time, poses.worldLandmarks)
+    this.result(poses.landmarks,time,poses.worldLandmarks,ctx,started)
   }
 
-  result(poses, time, world) {
-    const now = performance.now()
-    const duration = now-this.started
+  result(poses,time,world,ctx,started) {
+    const duration = performance.now()-started
+    // A suspended tab can resume with an old worker message. The dropped
+    // result must not influence identity, rate control or the next capture.
+    if (duration > 450) return
     this.ms = this.ms ? .85*this.ms+.15*duration : duration
-    if (this.lastPose && now > this.lastPose) {
-      const rate = 1000/(now-this.lastPose)
-      this.fps = this.fps ? .8*this.fps+.2*rate : rate
+    if (Number.isFinite(this.lastCapture)) {
+      const gap = time-this.lastCapture
+      this.fps = 1000 / (this.fps ? .8*1000/this.fps+.2*gap : gap)
     }
-    this.lastPose = now
-    const people = detections(poses, this.ctx, world)
+    this.lastCapture = time
+    const people = detections(poses,ctx,world)
     this.tracks = this.tracks.filter(t => time >= t.time && time - t.time < 1250)
     // Detection order changes even with little movement. Assign one-to-one
     // using predicted position, size and shirt color, keeping IDs through gaps.
@@ -256,6 +322,11 @@ export class PoseTracker {
         shirt = shirt.map((value, i) => Math.round(.2 * value + .8 * track.shirt[i]))
       }
       Object.assign(track, { x, y, scale, vx, vy, time, shirt })
+      if (ctx.canvas.height>ctx.canvas.width*1.4) {
+        const ys=landmarks.filter(p=>p.visibility>.35).map(p=>p.y*ctx.canvas.height)
+        track.top=Math.min(y-1.17*scale,...ys)
+        track.bottom=Math.max(y+2.18*scale,...ys)
+      }
       return { id: track.id, landmarks, shirt }
     })
     this.onResult({ time, players })
