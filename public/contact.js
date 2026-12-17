@@ -22,9 +22,36 @@ export function bodies(players, aspect, poseTime) {
     const hips = mid(points[23], points[24])
     if (!shoulders || !hips) return []
     const scale = dist(shoulders, hips)
-    if (scale < .035) return []
+    // A close pair of crossing legs occasionally produces an extra
+    // upside-down skeleton, with a knee classified as someone's face.
+    if (scale < .035 || shoulders.y-hips.y > .55*scale) return []
+    // When the model fits a sideways torso across two crossing shoes the
+    // false head can land on the ball itself. Check for both knees above
+    // the pelvis and a shin pointing up, even if the spine is horizontal.
+    if (shoulders.y > hips.y-.25*scale && [25,26].every(i => points[i]?.y < hips.y-.12*scale) &&
+        [27,28].some(i => points[i]?.y < hips.y-.8*scale)) return []
     return [{ id, shirt, points, shoulders, hips, scale, poseTime, visibleIds }]
   })
+}
+
+// A ball caught against the chest can be exactly on the spine in the
+// image. Check for both hands around it before deferring to that overlap.
+// Use the measured palms here, without the usual fingertip extension.
+function gripDistance(k, p, radius, scale) {
+  const left = k[15], right = k[16]
+  if (!left || !right || (left.x-p.x)*(right.x-p.x) >= 0 ||
+      Math.abs(left.x-right.x) < radius || Math.max(dist(p,left),dist(p,right)) > radius+.22*scale)
+    return Infinity
+  let gap = 0
+  for (const side of [0,1]) {
+    let palm = Infinity
+    for (const i of [17,19,21]) {
+      const finger = k[i+side]
+      if (finger) palm = Math.min(palm,lineDistance(p,k[15+side],finger))
+    }
+    gap = Math.max(gap,palm)
+  }
+  return gap
 }
 
 function contactFor(person, p, radius) {
@@ -32,12 +59,13 @@ function contactFor(person, p, radius) {
   // Compare apparent torso and ball sizes before trusting pixel overlap.
   // Allow wide margins for foreshortening and a partially occluded ball.
   if (s < 3.4*radius || s > 14*radius) return null
+  const match = (part,distance) => ({ part,distance,strength:1/(.4+distance) })
   let best = null
   function test(part, distance, padding) {
     // Constrain generous body-region matches when pose data is uncertain.
     const normalized = distance / (radius + padding*s)
     if (normalized > 1.48 || (best && normalized >= best.distance)) return
-    best = { part, distance:normalized, strength:1/(.4+normalized) }
+    best = match(part,normalized)
   }
   for (const side of [0,1]) {
     const wrist = k[15+side]
@@ -71,6 +99,10 @@ function contactFor(person, p, radius) {
     const crown = { x:head.x, y:head.y-.15*s }
     test(face ? 'face' : 'head', lineDistance(p, head, crown), .18)
   }
+  if (best?.part === 'body' && p.y < hips.y-.22*s) {
+    const gap = gripDistance(k,p,radius,s)
+    if (gap <= radius) best = match('hand',gap/(radius+.05*s))
+  }
   // A foreground kick can project directly across a distant person's
   // pelvis. Require comparable depth, a frontal stance and both legs down.
   if (best?.part === 'body' && k[23] && k[24] && k[25] && k[26] &&
@@ -78,7 +110,9 @@ function contactFor(person, p, radius) {
       p.y > hips.y + s*.055 && p.y < hips.y + s*.19 &&
       Math.abs(p.x - hips.x) < .075*s &&
       [k[25],k[26]].every(knee => knee.y > hips.y+.46*s && !(knee.z < -.23))) {
-    best.part = 'groin'
+    // Measure against the impact site, not the end of the spine above
+    // it. Otherwise even a centered hit loses most of the age allowance.
+    best = match('groin',Math.hypot(p.x-hips.x,p.y-hips.y-.12*s)/(radius+.06*s))
   }
   if (!best) return null
   const { id, shirt, scale, poseTime, visibleIds } = person
@@ -157,10 +191,25 @@ export function raisedContact(poses, ball, aspect) {
         // A raised knee can hide the ball from this view, with a wrist
         // projected over it. Only extend the margin for an actual high knee.
         const margin = knee && knee.y < hips.y-.1*scale ? .71 : .47
-        if (gap >= radius + scale*margin) continue
-        const distance = gap/(radius+.17*scale)+age/320
-        const c = {id,shirt,hips,scale,visibleIds,poseTime:pose.time,time:ball.time,
-          part:foot <= leg ? 'foot' : 'leg',distance,strength:1/(.4+distance)}
+          // A fast, fully extended foot can be sampled a little below
+          // the ball while a planted leg behind it overlaps exactly.
+          const toe = k[31+side], planted = k[28-side]
+          const swing = age <= 90 && knee && toe && planted && knee.y < hips.y+.35*scale &&
+              planted.y > hips.y+.93*scale && Math.abs(toe.x-hips.x) > .85*scale &&
+              Math.abs(toe.x-p.x) < radius+.2*scale && foot < radius+.56*scale &&
+              poses.some(frame => {
+                const dt = pose.time-frame.time
+                if (dt < 80 || dt > 310) return false
+                const past = frame.people.find(person => person.id === id)
+                const from = past?.points[31+side]
+                return from && dist(past.hips,hips) < .35*scale && dist(from,toe) > .54*scale &&
+                  dist(from,p) > foot+.5*scale
+              })
+          if (!swing && gap >= radius + scale*margin) continue
+          const distance = gap/(radius+.17*scale)+age/320
+          const c = {id,shirt,hips,scale,visibleIds,poseTime:pose.time,time:ball.time,
+            part:foot <= leg ? 'foot' : 'leg',distance,strength:1/(.4+distance)}
+          if (swing) c.swing = true
         if (!best || distance < best.distance) {
           if (best && best.id !== id) runnerUp = best
           best = c
@@ -174,6 +223,79 @@ export function raisedContact(poses, ball, aspect) {
 
 export function liftedLeg(poses, ball, aspect) {
   return !!raisedContact(poses,ball,aspect)
+}
+
+// A loose "in reach" match is not a touch if the player's entire visible
+// silhouette stayed well to one side of the impact. Require both legs,
+// both wrists, and observations bracketing the turn. Missing poses are
+// inconclusive, especially for a fast swinging leg.
+export function outsideReach(poses, ball, aspect, contact) {
+  const x = ball.x*aspect, side = Math.sign(x-contact.hips.x)
+  let first = Infinity, last = -Infinity
+  for (const pose of poses) {
+    if (Math.abs(pose.time-ball.time) > 160) continue
+    const body = pose.people.find(p => p.id === contact.id)
+    if (!body) return false
+    const {points:k,hips,scale} = body
+    if (![15,16,25,26,27,28,31,32].every(i => k[i]) ||
+        [27,28].some(i => k[i].y < hips.y+scale) ||
+        k.some(q => q && (x-q.x)*side < .45*scale+ball.r*aspect)) return false
+    first = Math.min(first,pose.time)
+    last = Math.max(last,pose.time)
+  }
+  return first <= ball.time-60 && last >= ball.time+60
+}
+
+// At an observed reversal a planted leg can overlap the ball more closely
+// than the active player's knee or toe. Look for an actual approach to
+// the impact, with a stable pelvis and a lower supporting foot. A pose
+// alone must never create a new event.
+export function activeKick(poses, ball, aspect) {
+  const p = { x:ball.x*aspect,y:ball.y }, r = ball.r*aspect
+  let best
+  for (const pose of poses) {
+    const age = Math.abs(pose.time-ball.time)
+    if (age > 125) continue
+    for (const {id,shirt,visibleIds,scale,hips,points:k} of pose.people) {
+      if (scale < 3.8*r || scale > 12*r || p.y < hips.y-.8*scale) continue
+      for (const side of [0,1]) {
+        const support = k[28-side], knee = k[25+side], toe = k[31+side]
+        if (!support || support.y < hips.y+.95*scale) continue
+        const extended = toe && Math.abs(toe.x-hips.x) > .78*scale &&
+          support.y-toe.y > .3*scale && toe.y < hips.y+1.25*scale
+        const lifted = knee && knee.y < hips.y+.23*scale && Math.abs(knee.x-p.x) <= r+.27*scale
+        // A low side view can lose a player a frame before the hit. The
+        // shin and knee must both extend towards the observed impact.
+        const reaching = pose.time < ball.time && toe && knee && knee.y < hips.y+.45*scale &&
+          Math.abs(knee.x-hips.x) > .55*scale && Math.abs(toe.x-p.x) < .4*scale &&
+          Math.abs(knee.y-p.y) < .25*scale && (toe.x-knee.x)*(p.x-knee.x) > 0
+        if (!extended && !lifted && !reaching) continue
+        const foot = extended && (!lifted || dist(toe,p) < dist(knee,p))
+        const limb = foot ? toe : knee, gap = dist(limb,p)
+        if (limb.y < p.y-r || gap > r+.7*scale || !reaching && Math.abs(limb.x-p.x) > r+.27*scale) continue
+        const moving = poses.some(old => {
+          const dt = pose.time-old.time
+          if (dt < 80 || dt > 345) return false
+          const before = old.people.find(person => person.id === id)
+          const from = before?.points[(foot ? 31 : 25)+side]
+          if (!from || dist(before.hips,hips) >= .35*scale || Math.abs(before.scale-scale) >= .28*scale) return false
+          const approach = dist(from,p)-gap
+          const pastToe = before.points[31+side]
+          if (reaching && !foot && pastToe && approach > .36*scale &&
+              dist(pastToe,p)-dist(toe,p) > .36*scale) return true
+          return approach > (foot ? .55 : .4)*scale && from.y-limb.y > (foot ? .16 : .38)*scale
+        })
+        if (!moving) continue
+        if (best && best.id !== id) return null
+        const distance = 1 + .3*gap/(r+.7*scale) + age/1800
+        if (!best || distance < best.distance) {
+          best = {id,shirt,visibleIds,scale,hips,part:foot ? 'foot' : 'leg',swing:true,
+            distance,strength:1/(.4+distance),poseTime:pose.time,time:ball.time}
+        }
+      }
+    }
+  }
+  return best
 }
 
 // A single raised limb can be a step or a held pose. During a short

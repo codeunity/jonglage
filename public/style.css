@@ -35,7 +35,7 @@ aside,#board,.summary,dialog{border:1px solid var(--line);border-radius:20px;bac
 .scoreline button{padding:0;width:clamp(38px,6cqw,58px);aspect-ratio:1;border-radius:50%;background:#ffffff10;border-color:#ffffff40;backdrop-filter:blur(8px)}
 .scoreline i{width:48%;height:48%}
 .unit{font-size:clamp(18px,3cqw,28px);font-weight:bold;letter-spacing:-.04em}
-.actions{margin-top:12px}
+.actions{margin-top:12px;container-type:inline-size}
 .primary{margin:auto;background:var(--accent);color:#1a0e04;border-color:#ff943f;min-height:54px;font-size:16px;padding:14px 25px;gap:12px;border-radius:12px}
 .primary:hover:enabled{background:#ff933c}
 .gameControls{display:flex;justify-content:center;align-items:center;gap:14px;container-type:inline-size}
@@ -43,7 +43,7 @@ aside,#board,.summary,dialog{border:1px solid var(--line);border-radius:20px;bac
 #sound i{width:28px;height:28px}
 #sound.muted{background:#fff2e6;border-color:white;color:#422008}
 #sound.muted:hover{background:#ffdbbe}
-#action{width:208px;min-height:54px;border-radius:12px;padding:12px 17px;background:#1a222bbb}
+#action{width:222px;min-height:54px;border-radius:12px;padding:12px;background:#1a222bbb}
 #action:hover{background:#303945}
 #enableAudio{margin:10px auto 0;padding:7px 12px;color:#ffaf70}
 #enableAudio i{width:16px;height:16px}
@@ -132,6 +132,15 @@ body.focus #score.wide{font-size:min(18cqw,38vh)}
 #calls{display:flex;justify-content:center;gap:10px;margin-top:10px}
 #calls button{padding:6px 12px;gap:6px;font-size:13px;background:#16191c80}
 #calls button:hover{background:#32383c}
+#calls #resetRound{color:#ffb780;border-color:#ffb78070}
+@container (max-width:390px){
+  #calls{gap:5px}
+  #calls button{padding:9px 10px}
+  #calls kbd{display:none}
+}
+@container (max-width:305px){
+  #calls i{display:none}
+}
 #placeholder{justify-content:center;align-content:center}
 #cameraHelp{font-size:13px;line-height:1.55}
 #camera{width:100%;padding:11px}
@@ -170,6 +179,13 @@ body.focus #score.wide{font-size:min(18cqw,38vh)}
 #record i{width:16px;height:16px}
 #record.recording{background:#5b2029;color:#fff;border-color:#e87982}
 #record.recording i{color:#ff737a}
+#voice{gap:6px}
+#voice[aria-pressed=true]{color:#ffb780;background:#ff760d1a}
+#voicePanel{max-height:92dvh;overflow:auto}
+#voiceStart{margin:20px auto 0}
+#voiceStatus{color:#ffb780}
+#voiceStatus:empty{display:none}
+@media(max-width:850px){#voice span{display:none}}
 #recordStart,#saveTracking{margin:18px auto 0}
 #effects{color:white;gap:7px}
 #effects i{color:var(--accent)}
@@ -190,6 +206,7 @@ body.focus #score.wide{font-size:min(18cqw,38vh)}
 #compareGroin:hover{background:#ff760d16}
 #compareGroin i{width:14px;height:14px}
 .soundChoices,.soundGrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.soundGrid{grid-template-columns:repeat(2,minmax(0,1fr))}
 #groinOptions{grid-template-columns:repeat(4,minmax(0,1fr))}
 .soundChoices button{flex-direction:column;gap:5px;padding:12px 4px;font-size:14px}
 .soundChoices i{--icon:url(/icons/play.svg);width:18px;height:18px;margin-bottom:3px}
@@ -232,6 +249,7 @@ body.focus #score.wide{font-size:min(18cqw,38vh)}
 }
 @media(max-width:366px){
   #effects i{display:none}
+  nav .tools button{padding-inline:5px}
   nav .brand{width:96px}
 }
 @media(min-width:611px) and (max-width:725px){

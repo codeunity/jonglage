@@ -15,6 +15,11 @@
     <img src="/logo.svg" alt="codeunity" class="brand"><span class="divider"></span><strong>Jonglage</strong>
     <div class="tools">
       <button id="record" title="Record a session"><i data-icon="circle-dot"></i><span>Record</span></button>
+      <button id="voice" aria-pressed="false" aria-label="Set up voice reset" title="Set up voice reset">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v1a7 7 0 0 0 14 0v-1M12 18v4"/>
+        </svg><span>Voice reset</span>
+      </button>
       <button id="help" title="How to play" aria-label="How to play"><i data-icon="circle-help"></i></button>
       <button id="effects" title="Choose your speaker and sounds" aria-haspopup="dialog"><i data-icon="audio-lines"></i>Sounds</button>
       <button id="expand" title="Fullscreen scoreboard" aria-label="Fullscreen scoreboard"><i data-icon="maximize"></i></button>
@@ -51,6 +56,7 @@
           <button id="delay" hidden>Resume in 5 seconds</button>
           <button id="resume" hidden>Resume round</button>
           <div id="calls" hidden>
+            <button id="resetRound" aria-keyshortcuts="R" title="Save and reset the round (R)">Reset round <kbd>R</kbd></button>
             <button id="floorCall" title="Call a drop (F)"><i data-icon="arrow-down-to-line"></i>Floor <kbd>F</kbd></button>
             <button id="handCall" title="Call a hand touch (H)"><i data-icon="hand"></i>Hand <kbd>H</kbd></button>
           </div>
@@ -106,6 +112,14 @@
         </div>
         <div id="labTip"></div>
         <div id="labStats"></div>
+        <details id="trackingQuality" hidden>
+          <summary>Tracking quality <span id="qualityPeriod"></span></summary>
+          <div class="coverageBar" aria-hidden="true"><i></i><i></i></div>
+          <div id="qualityBall"></div>
+          <div id="qualityPlayers"></div>
+          <div id="qualityCalls"></div>
+          <small>Frame coverage includes breaks in play. Review calls against the video to check accuracy.</small>
+        </details>
       </div>
       <div class="signals">
         <div class="reading"><strong id="labDecision">Waiting for a touch</strong><small id="labStamp"></small></div>
@@ -120,6 +134,15 @@
       </div>
     </div>
   </dialog>
+  <dialog id="voicePanel" aria-labelledby="voiceTitle">
+    <button class="close" aria-label="Cancel voice reset setup"><i data-icon="x"></i></button>
+    <h2 id="voiceTitle">Voice reset · Experimental</h2>
+    <p>Anyone can call out <b>“reset”</b> during a round. A double chime confirms the score was saved and the round reset, unless game sounds are muted.</p>
+    <p>Similar words can trigger a reset. Choose <b>Undo reset</b> to continue the round.</p>
+    <p>The laptop listens locally. No microphone audio is saved or sent. Click the microphone or leave this tab to stop listening.</p>
+    <button id="voiceStart" class="primary">Enable microphone</button>
+    <p id="voiceStatus" role="status"></p>
+  </dialog>
   <dialog id="guide">
     <button class="close" aria-label="Close"><i data-icon="x"></i></button>
     <h2>How to play</h2>
@@ -128,9 +151,11 @@
     <p>If a chair may be blocking a view, a warning appears below that camera. Move the chair or raise the camera until you can see everyone’s feet. The app can miss obstructions.</p>
     <p>Counting is automatic once a camera is connected. Lift the ball with a foot or toss it up. The next legal touch scores. In <b>Team</b>, pass to another player for the next point. Ambiguous touches are skipped. <b>Solo</b> counts every legal touch.</p>
     <p>A drop or hand touch saves the score and resets the round. Pause briefly, then toss again. Use Undo to reverse the call. A forehead or crown header counts normally. The ceiling, face and groin have their own sounds.</p>
+    <p>After tracking starts, the round also resets if no camera sees the ball moving for 3 seconds. The timer pauses if every camera disconnects. Choose <b>Undo reset</b> to continue a missed rally.</p>
     <p>Open <b>3D view &amp; replay</b> to review the last 30 seconds or a recorded session. With two or more cameras, <b>Combined</b> learns their angles and timing as you play. Keep cameras still and pass the ball in several directions where they can all see it. <b>Triangulated</b> means two views helped locate the ball. Faded players show estimated positions during gaps. Drag to orbit or choose a single camera to inspect its angle.</p>
     <p>Press <kbd>M</kbd> to mute or unmute without interrupting play. Open <b>Sounds</b> to choose a speaker, test the recorded German count or choose a hand call. Previews play even if the game is muted.</p>
     <p>Use <kbd>+</kbd> and <kbd>−</kbd> for corrections, <kbd>F</kbd> for floor and <kbd>H</kbd> for hand. Press <kbd>Space</kbd> to finish a round manually, then save or resume.</p>
+    <p>Choose <b>Reset round</b> or press <kbd>R</kbd> to save the current score immediately and start fresh. Turn on the microphone to let anyone call out “reset”. Listen for two chimes to confirm. Voice reset is off by default.</p>
     <p>Camera processing runs on the devices. Phones share tracking and previews with this laptop over the local network. Scores are saved in this browser. Recording is optional.</p>
   </dialog>
   <dialog id="pairing">
@@ -183,6 +208,7 @@
       <button data-sound="floor"><i data-icon="play"></i>Floor · Mann!</button>
       <button data-sound="ceiling"><i data-icon="play"></i>Ceiling · Gong</button>
       <button data-sound="face"><i data-icon="play"></i>Face · Birds</button>
+      <button data-sound="reset"><i data-icon="play"></i>Voice reset · Chime</button>
     </div>
     <div class="listen">
       <button id="playAll" class="primary"><i data-icon="play"></i><span>Play all</span></button>
@@ -192,8 +218,8 @@
   <dialog id="recordPanel">
     <button class="close" aria-label="Close"><i data-icon="x"></i></button>
     <h2>Record a session</h2>
-    <p>Get everyone’s agreement first. The clip includes the score and all camera views, including phones that join later. Each camera label shows the frame delay in milliseconds. No microphone audio is recorded.</p>
-    <p>The video downloads to this laptop when you stop or after five minutes. The 3D replay and tracking log stay in this tab until you reload or record again. Nothing is uploaded.</p>
+    <p>Get everyone’s agreement first. The clip includes the score, camera calibration status and all camera views, including phones that join later. Each camera label shows the frame delay in milliseconds. No microphone audio is recorded.</p>
+    <p>The video downloads to this laptop when you stop or after 15 minutes. The 3D replay and tracking log stay in this tab until you reload or record again. Nothing is uploaded.</p>
     <p>To review a missed touch, reopen Record after playing. You can save the camera timings, ball positions, player poses and scoring decisions separately.</p>
     <button id="saveTracking" hidden>Save tracking log</button>
     <p id="recordNote" role="status"></p>

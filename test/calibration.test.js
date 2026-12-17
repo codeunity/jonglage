@@ -1,8 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { calibrate } from '../public/calibrate.js'
+import { calibrate, calibrationReport } from '../public/calibrate.js'
 import { atTime, intersectRays } from '../public/ball-geometry.js'
-import { BallCalibration, CalibrationWorker, projectPhone, readRays, stereoDepth } from '../public/calibration.js'
+import { BallCalibration, CalibrationWorker, delayedStereo, projectPhone, readRays, stereoDepth } from '../public/calibration.js'
+import { calibrationHint } from '../public/lab.js'
 import { CombinedRoom } from '../public/fusion.js'
 import { Room, Timeline } from '../public/space.js'
 
@@ -29,6 +30,22 @@ function flight(camera,offset=0) {
   return Array.from({length:270},(_,i)=>({...exposure(i*50,camera),t:i*50-offset}))
 }
 const a=flight(reference),b=flight(phone,95)
+
+test('diagnostics distinguish insufficient overlapping passes from poor camera geometry',()=>{
+  const few=calibrationReport(a,b.slice(0,20))
+  assert.equal(few.fit,null)
+  assert.equal(few.report.state,'collecting')
+  assert.ok(few.report.pairs>10 && few.report.pairs<=20)
+  assert.match(calibrationHint({name:'Phone 1',...few.report}),/Phone 1 · \d+\/24 shared sightings/)
+  const narrow=calibrationReport(a,b.map(r=>({...r,x:0})))
+  assert.equal(narrow.report.state,'narrow')
+  assert.match(calibrationHint({name:'Phone 2',...narrow.report}),/height/)
+  const valid=calibrationReport(a,b)
+  assert.equal(valid.report.state,'confirming')
+  assert.equal(valid.report.pairs,valid.fit.count)
+  assert.equal(valid.report.offset,valid.fit.offset)
+  assert.ok(valid.report.support>.95 && valid.report.error<.02)
+})
 
 test('ball-only calibration recovers pose, lens ratio and time, then triangulates a new sighting',()=>{
   const f=calibrate(a,b)
@@ -122,6 +139,30 @@ test('triangulated range preserves the current bearing, backs off on conflict an
   assert.deepEqual(frame.ball,[.3,1.2,3,.86])
 })
 
+test('a late stereo check must match the measured reference sighting and is emitted once',()=>{
+  const history=[{t:90,ballTime:85,sight:[0,1,0],ball:[.3,1.2,3,.86]}]
+  const camera={view:{name:'Phone 2'},calibration:{}}
+  const views=[{frame:{t:210},calibration:{}},camera]
+  function cross(options={}) {
+    camera.calibration.hit={time:89,x:{x:.1},z:3.3,sine:.85,miss:.06,...options}
+    return delayedStereo(views,history,210)
+  }
+  const [hit]=cross()
+  assert.equal(hit.target,90)
+  assert.equal(hit.time,89)
+  assert.equal(hit.depth,3.3)
+  assert.equal(delayedStereo(views,history,240),undefined)
+  assert.equal(cross({time:140}),undefined)
+  assert.equal(cross({time:195}),undefined)
+  assert.equal(cross({x:{x:-.2}}),undefined)
+  assert.equal(cross({miss:.25}),undefined)
+  history[0].sight=[2,1,1]
+  assert.equal(cross(),undefined)
+  history[0].sight=[0,1,0]
+  history[0].ballEstimated=true
+  assert.equal(cross(),undefined)
+})
+
 test('combined room calibrates independent phone views without players and drops a rotated phone',()=>{
   const room=new CombinedRoom()
   const views=new Map(['laptop','A','B'].map(id=>[id,{id,name:id,epoch:0,log:new Timeline(),room:new Room(1.78)}]))
@@ -140,8 +181,10 @@ test('combined room calibrates independent phone views without players and drops
     }
     frame=room.capture(views,t)
     if (frame.triangulated) n++
+    if (t===900) assert.ok(frame.fusion.pending.every(p=>p.state==='collecting'))
     if (t===14950) assert.equal(frame.fusion.cameras.filter(c=>c.calibration).length,2)
   }
   assert.ok(n>100)
   assert.deepEqual(frame.fusion.cameras.filter(c=>c.calibration).map(c=>c.name),['B'])
+  assert.equal(frame.fusion.pending[0].name,'A')
 })

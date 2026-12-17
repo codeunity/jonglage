@@ -2,19 +2,59 @@ import { Room, Timeline, frameIndex } from './space.js'
 import { LiveMotion, replaySample, reviewFrames } from './playback.js'
 import { Stage } from './scene.js'
 import { readSetting, writeSetting } from './settings.js'
+import { minimumPairs } from './ball-geometry.js'
 
 const el = id => document.getElementById(id)
 const labels = {ball:'Ball',touch:'Touch',floor:'Floor',hand:'Hand',ceiling:'Ceiling',face:'Face',groin:'Groin'}
-const actions = {count:'Point',repeat:'Same player',unknown:'Unclear touch',ignored:'No call',floor:'Drop',hand:'Hand touch',ceiling:'Ceiling'}
+const actions = {count:'Point',repeat:'Same player',unknown:'Unclear touch',ignored:'No call',
+  floor:'Drop',hand:'Hand touch',ceiling:'Ceiling',retrieved:'Ball picked up',lost:'Ball out of view'}
 const pct = n => Math.round(n*100)+'%'
 const time = t => (t/1000).toFixed(1)+' s'
 const set = (id,text) => { if (el(id).textContent !== text) el(id).textContent = text }
+
+const calibrationHints={
+  waiting:'show the ball in both views',
+  brief:'keep passing for a few seconds',
+  narrow:'vary the height and direction',
+  geometry:'try a wider side angle',
+  mismatch:'check for obstructions',
+  confirming:'checking another pass',
+  relearning:'rechecking camera position'
+}
+
+export function calibrationHint({name,state,pairs}) {
+  const detail=state==='collecting' ? pairs+'/'+minimumPairs+' shared sightings' :
+    calibrationHints[state] ?? 'learning from the ball'
+  return name+' · '+detail
+}
+
+// Count each shared decision once even when several cameras recorded it.
+// Measure coverage on scene frames, never on repeated browser paints.
+export function trackingQuality(frames,events) {
+  const first=frames[0]?.t,end=frames.at(-1)?.t
+  let measured=0,estimated=0,fresh=0,points=0,repeats=0,unclear=0
+  for (const f of frames) {
+    if (f.ball) {
+      if (f.ballEstimated) estimated++
+      else measured++
+    }
+    for (const p of f.players) if (!p.faded) fresh++
+  }
+  for (const e of events) {
+    if (!frames.length || e.time<first || e.time>end) continue
+    if (e.kind==='count') points++
+    if (e.kind==='repeat') repeats++
+    if (e.kind==='unknown') unclear++
+  }
+  return {measured,estimated,missing:frames.length-measured-estimated,
+    players:fresh/(frames.length || 1),points,repeats,unclear}
+}
 
 // Even a mistyped recording number should stay in review mode. Opening
 // the camera connection here would disconnect a live game in another tab.
 export const isReplayLink = hash => /^#replay(?:\/|$)/.test(hash)
 
-// #replay/1 is the latest session. The last optional segment is in seconds.
+// #replay/1 is the first saved session. The last optional segment is in seconds.
 // The first entry for a session is its combined view, or its only camera.
 export function replayTarget(files,hash) {
   const match=/^#replay(?:\/([1-9]\d*)(?:\/(\d+(?:\.\d+)?))?)?\/?$/.exec(hash)
@@ -348,29 +388,31 @@ export function setupLab(ref) {
     const badge=el('labAlignment')
     badge.toggleAttribute('hidden',!info)
     if (!info) return false
-    const {sources,aligned,estimated,primary,cameras}=info
+    const {sources,aligned,estimated,primary,cameras,pending=[]}=info
     const partial=aligned<sources || sources<2
     const label=sources>1 ? aligned+' of '+sources+' cameras aligned' :
       sources ? 'One active camera' : 'Waiting for cameras'
     set('labAlignment',label)
-    badge.classList.toggle('pending',partial)
+    badge.classList.toggle('pending',partial || pending.length>0)
     const tracking='Faded players and a dashed ball ring mark estimates.'
     let tip='Blue rings show players seen by several cameras. '+tracking
-    if (follow && partial) {
+    if (follow && (partial || pending.length)) {
       const missing=cameras?.length && cameras.length===aligned ? [...ref.views.values()]
         .filter(view=>!cameras.some(c=>c.name===view.name)).map(view=>view.name) : []
-      const target=missing.length===1 && primary ? primary+' and '+missing[0] : 'all cameras'
+      const needsBall=pending.length ? pending.map(c=>c.name) : missing
+      const target=needsBall.length===1 && primary ? primary+' and '+needsBall[0] : 'all cameras'
       tip=sources<2 ? 'Waiting for another view. Check the camera previews.' :
         'Keep the cameras still and move the ball within sight of '+target+'.'
     }
     set('labTip',tip)
     const calibrated=cameras?.filter(c=>c.calibration) ?? []
-    if (calibrated.length) {
+    if (calibrated.length || pending.length) {
       const details=calibrated.map(({name,calibration:{samples,offset}})=>
         name+' ('+samples+' pairs, '+(offset>0 ? '+' : '')+offset+' ms)')
       const fallback=cameras.filter(c=>c.name!==primary && !c.calibration)
-      const extra=fallback.length ? ' Floor alignment only for '+fallback.map(c=>c.name).join(', ')+'.' : ''
-      set('labStats','Ball calibration with '+primary+' · '+details.join(' · ')+'.'+extra)
+      const state=calibrated.length ? 'Ball calibration with '+primary : 'Learning from the ball with '+primary
+      if (fallback.length) details.push('Floor only for '+fallback.map(c=>c.name).join(', '))
+      set('labStats',[(file ? 'Recomputed · ' : '')+state,...details,...pending.map(calibrationHint)].join(' · '))
       return true
     }
     if (sources>1 && frame.fusion.learning) {
@@ -390,6 +432,27 @@ export function setupLab(ref) {
     if (files.has(key)) return [0,files.get(key).session.end]
     if (replays.has(key)) return [takeStart,takeEnd]
     return [log?.frames[0]?.t ?? 0,log?.frames.at(-1)?.t ?? 0]
+  }
+
+  const quality=el('trackingQuality')
+  const [observedBar,estimatedBar]=quality.querySelectorAll('i')
+  let qualityLog,qualityAt=0
+  function showQuality(log,now) {
+    quality.hidden=!log?.frames.length
+    if (quality.hidden || (log===qualityLog && (!follow || now-qualityAt<1000))) return
+    qualityLog=log
+    qualityAt=now
+    const {frames,events}=log
+    const n=frames.length
+    const stats=trackingQuality(frames,events ?? [])
+    const seen=pct(stats.measured/n),filled=pct(stats.estimated/n)
+    observedBar.style.width=(100*stats.measured/n)+'%'
+    estimatedBar.style.width=(100*stats.estimated/n)+'%'
+    const duration=Math.round((frames.at(-1).t-frames[0].t)/1000)
+    set('qualityPeriod',(follow ? 'Last '+duration+' s' : 'Replay')+' · '+seen+' measured')
+    set('qualityBall','Ball · '+seen+' measured · '+filled+' estimated · '+pct(stats.missing/n)+' missing')
+    set('qualityPlayers',stats.players.toFixed(1)+' players on average, excluding faded figures')
+    set('qualityCalls','Calls · '+stats.points+' points · '+stats.repeats+' repeats · '+stats.unclear+' unclear')
   }
 
   function render(now) {
@@ -422,8 +485,8 @@ export function setupLab(ref) {
     // freezing people in place or showing a camera before it joined.
     const gap=snapshot && sample && (sample.t>position+100 || position-sample.t>450)
     const frame=waiting || gap ? null : sample
-    const shown=!frame ? null : !follow && painted?.t===position ? painted :
-      replaySample(frames,index,position)
+    const shown=!frame ? null : follow ? motion.present(frames,index,position) :
+      painted?.t===position ? painted : replaySample(frames,index,position)
     if (painted!==shown || stage.dirty) {
       stage.draw(frame ? frames : [],index,shown)
       painted=shown
@@ -457,6 +520,7 @@ export function setupLab(ref) {
       active ? 'Waiting for camera frames…' : 'Enable the laptop camera or add a phone to see live tracking.')
     set('depthNote',frame && !frame.anchored ? 'Floor uncertain · Drag to rotate' : 'Estimated depth · Drag to rotate')
     readings(shown,event)
+    showQuality(waiting ? null : log,now)
     if (alignment(frame,file,take)) return
     if (gap) {
       set('labTip','Select another angle to see this part of the rally.')
@@ -563,7 +627,7 @@ export function setupLab(ref) {
   }
   dialog.addEventListener('close',()=>{
     cancelAnimationFrame(raf)
-    frozen=snapshot=painted=active=currentEvent=key=motion=motionLog=null
+    frozen=snapshot=painted=active=currentEvent=key=motion=motionLog=qualityLog=null
   })
   return function recordingState(on) {
     if (collecting && !on) captureAll(performance.now())

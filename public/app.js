@@ -2,13 +2,16 @@ import { readSetting, writeSetting } from './settings.js'
 import { isReplayLink, setupLab } from './lab.js'
 import { setupFusion } from './fusion.js'
 import { Referee } from './referee.js'
+import { BallLoss } from './ball-loss.js'
 import { GameSound } from './sound.js'
+import { setupVoiceReset } from './voice-reset.js'
 import { setupSoundPanel } from './sound-panel.js'
 import { SessionRecorder, TrackingLog } from './recorder.js'
 import { setupCameras, resetCameras, status, clips, recordingStatus } from './cameras.js'
 
 const el = id => document.getElementById(id)
 const ref = new Referee(onCall)
+const loss = new BallLoss()
 const sound = new GameSound()
 const score = el('score')
 let phase = 'waiting', total = 0, started = 0, elapsed = 0
@@ -94,6 +97,10 @@ function updateText(id, value) {
   if (el(id).textContent !== value) el(id).textContent = value
 }
 
+function savedCall() {
+  return ending + ' · Saved ' + rounds.at(-1).score
+}
+
 function refresh() {
   const now = performance.now()
   const { active,tracking,poseReady } = status(now)
@@ -104,6 +111,7 @@ function refresh() {
   }
   el('enableAudio').hidden = !(connected && sound.blocked)
   if (phase === 'live') {
+    if (loss.update(ref.views,now)) return resetRound('lost')
     elapsed = now-started
     updateText('clock', time(elapsed))
   }
@@ -115,13 +123,15 @@ function refresh() {
   }
   if (now >= eventUntil) {
     eventText = ''
-    updateText('call', phase === 'armed' ? ending + ' · Saved ' + rounds.at(-1).score :
+    updateText('call', phase === 'armed' ? savedCall() :
       ref.team ? 'Only a different player can score next' : 'Every legal touch counts')
   }
   updateText('hint', phase === 'paused' ? (countdown ? 'Counting will resume automatically' : 'Counting paused') :
     phase === 'review' ? 'Correct the score before saving' :
     !active ? 'Connect a camera to count automatically or use + to keep score' :
     phase === 'armed' ? (now-endedAt < 500 ? 'Resetting…' : 'Lift or toss the ball to start again') :
+    phase === 'live' && loss.remaining != null && loss.remaining <= 2000 ?
+      'Ball motion lost · Reset in ' + Math.max(1,Math.ceil(loss.remaining/1000)) + ' s' :
     ref.team && !poseReady ? 'Waiting for players · Keep whole bodies in view' :
     phase === 'waiting' ? 'Lift or toss the ball · The next touch counts' :
     tracking ? 'Tracking the ball' : 'Ball out of view · Check for missed touches')
@@ -160,6 +170,7 @@ function adjust(delta, automatic = false) {
 
 function reset(state, earliest) {
   ref.reset(state,earliest)
+  loss.reset(earliest)
   resetCameras()
   autoHits = []
 }
@@ -178,7 +189,8 @@ function endRound(kind, time, manual = false, silent = false) {
   if (!manual) total = Math.max(0,total-autoHits.filter(t => t >= time-140).length)
   endedAt = performance.now()
   elapsed = time-started
-  ending = kind === 'hand' ? 'Hand touch' : 'Floor'
+  ending = { hand:'Hand touch',floor:'Floor',lost:'Ball out of view',retrieved:'Ball picked up',
+    voice:'Voice reset',reset:'Round reset' }[kind]
   previousPlayer = ref.lastPlayer
   saveRound(ending)
   phase = 'armed'
@@ -188,7 +200,17 @@ function endRound(kind, time, manual = false, silent = false) {
   reset('waiting',endedAt)
   eventUntil = 0
   showPhase()
-  sound.endRound(kind,endedAt,rounds.at(-1).score,manual,silent)
+  if (kind === 'floor' || kind === 'hand') sound.endRound(kind,endedAt,rounds.at(-1).score,manual,silent)
+  else sound.stopCount()
+}
+
+function resetRound(source) {
+  if (phase !== 'live') return
+  const now = performance.now()
+  ref.trace?.write('roundReset',{ source,score:total,phase })
+  // A reset is not a detected impact. Save the full score and preserve Undo.
+  endRound(['lost','retrieved','voice'].includes(source) ? source : 'reset',now,true,true)
+  if (source === 'voice') sound.effect('reset')
 }
 
 function onCall({ kind, time, effect, part, silent }) {
@@ -196,11 +218,13 @@ function onCall({ kind, time, effect, part, silent }) {
     previousPlayer = null
     phase = 'live'
     started = time
+    loss.reset(time,true)
     eventUntil = 0
     showPhase()
     return
   }
   if (phase !== 'live') return
+  if (kind === 'retrieved') return resetRound('retrieved')
   if (kind === 'hand' || kind === 'floor') return endRound(kind,time,false,silent)
   if (kind === 'ceiling') {
     showEvent('Ceiling!')
@@ -270,7 +294,8 @@ function showPhase() {
   }[phase]
   el('state').textContent = label
   el('resume').hidden = phase !== 'review' && phase !== 'armed'
-  el('resume').textContent = phase === 'armed' ? (ending === 'Floor' ? 'Undo drop' : 'Undo hand call') : 'Resume round'
+  el('resume').textContent = phase !== 'armed' ? 'Resume round' :
+    ending === 'Floor' ? 'Undo drop' : ending === 'Hand touch' ? 'Undo hand call' : 'Undo reset'
   el('delay').hidden = phase !== 'paused'
   el('calls').hidden = phase !== 'live'
   el('team').disabled = el('solo').disabled = phase === 'live' || phase === 'review'
@@ -313,6 +338,13 @@ el('subtract').onclick = () => adjust(-1)
 el('add').onclick = () => adjust(1)
 el('floorCall').onclick = () => endRound('floor',performance.now(),true)
 el('handCall').onclick = () => endRound('hand',performance.now(),true)
+el('resetRound').onclick = () => resetRound('button')
+setupVoiceReset(notify,duration => {
+  // A command begun during the previous rally must not erase a fresh toss.
+  if (phase !== 'live' || performance.now()-duration<started) return
+  const dialog=document.querySelector('dialog[open]')
+  if (!dialog || (dialog.id === 'lab' && el('labMode').textContent === 'Live')) resetRound('voice')
+})
 
 function audioButton() {
   const action = muted ? 'Unmute' : 'Mute'
@@ -337,16 +369,16 @@ for (const event of ['pointerdown','keydown','touchend']) {
 
 const recorder = new SessionRecorder({
   getViews:clips,
-  getScore:() => ({ score:total, clock:time(elapsed), label:el('state').textContent,
-    event:eventText || (phase === 'armed' ? el('call').textContent : '') }),
-  onState(active) {
+  getScore:() => ({ score:total, frame:ref.combined?.log.frames.at(-1), clock:time(elapsed), label:el('state').textContent,
+    event:phase === 'armed' ? savedCall() : eventText }),
+  onState(active, stamp) {
     recordingStatus(active)
     recordingState(active)
     const save = el('saveTracking')
     if (active) {
       save.hidden = true
       save.onclick = null
-      ref.trace = new TrackingLog({score:total,phase,team:ref.team})
+      ref.trace = new TrackingLog({score:total,phase,team:ref.team},stamp)
     } else {
       const log = ref.trace
       ref.trace = null
@@ -406,6 +438,7 @@ document.onkeydown = event => {
   else if (event.key === '-') adjust(-1)
   else if (!event.repeat && event.code === 'KeyF') el('floorCall').click()
   else if (!event.repeat && event.code === 'KeyH') el('handCall').click()
+  else if (!event.repeat && event.code === 'KeyR') resetRound('keyboard')
 }
 el('help').onclick = () => el('guide').showModal()
 el('pair').onclick = () => el('pairing').showModal()

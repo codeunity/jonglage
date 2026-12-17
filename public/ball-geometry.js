@@ -181,13 +181,21 @@ function spread(pairs,index) {
   return b>.001 && a*b-c*c>.00035*(a+b)
 }
 
-export function fitRays(pairs) {
-  if (pairs.length<24 || pairs.at(-1)[0].t-pairs[0][0].t<2100 ||
-      !spread(pairs,0) || !spread(pairs,1)) return null
+export const minimumPairs=24
+
+export function fitRays(pairs,report={}) {
+  report.pairs=pairs.length
+  report.span=pairs.length ? Math.round(pairs.at(-1)[0].t-pairs[0][0].t) : 0
+  if (pairs.length<minimumPairs) { report.state='collecting'; return null }
+  if (report.span<2100) { report.state='brief'; return null }
+  if (!spread(pairs,0) || !spread(pairs,1)) { report.state='narrow'; return null }
   const training=[],test=[]
   for (let i=0;i<pairs.length;i++) (i%4 ? training : test).push(pairs[i])
   const pose=refine(seed(training),training)
-  if (!pose || !pose.every(Number.isFinite) || Math.hypot(...pose.slice(0,3))>13) return null
+  if (!pose || !pose.every(Number.isFinite) || Math.hypot(...pose.slice(0,3))>13) {
+    report.state='geometry'
+    return null
+  }
   const fit={pose,matrix:matrix(pose)}
   const errors=[]
   for (const [a,b] of test) {
@@ -197,6 +205,12 @@ export function fitRays(pairs) {
   }
   const error=median(errors)
   const support=errors.filter(e=>e<.25).length/test.length
-  if (support<.68 || error>.15) return null
+  report.support=Math.round(support*100)/100
+  if (errors.length) report.error=Math.round(error*1000)/1000
+  if (support<.68 || error>.15) {
+    report.state=errors.length<test.length*.5 ? 'geometry' : 'mismatch'
+    return null
+  }
+  report.state='confirming'
   return {...fit,error,support,count:pairs.length}
 }

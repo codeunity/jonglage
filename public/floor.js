@@ -97,6 +97,18 @@ export class Floor {
         // Only infer a loss after a sustained absence, with two successive
         // downward steps at consistent scale and a short path to the edge.
         const a = prior.at(-2), b = prior.at(-1)
+        // A ball falling straight past the lens grows rapidly. The final
+        // usable centre can still be well above the bottom edge. Require
+        // two successive increases in size, an accelerating descent and
+        // enough speed to leave the frame within one more camera interval.
+        if (now-last.time >= 600 && a && last.time-a.time <= 260 && r > .09 &&
+            last.y > .58 && last.y-a.y > 3.5*r && b.y-a.y > r*.75 &&
+            last.y-b.y > 2*r && b.r > 1.15*a.r && last.r > 1.15*b.r &&
+            [a,b,last].every(p => p.confidence >= .6) &&
+            last.y+r+130*(last.y-b.y)/(last.time-b.time) >= 1) {
+          this.lastLoss = last.time
+          return { time:last.time, lost:true, obscured:true }
+        }
         if (now-last.time < 600 || !a || last.y < .75 || last.time-a.time > 240 ||
             b.y-a.y < r || last.y-b.y < r || last.y-a.y < 5*r ||
             [a,b,last].some(p => p.confidence < .65 || ratio(p.r,last.r) < .75)) return null

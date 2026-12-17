@@ -16,23 +16,53 @@ export function ballStep(a,b) {
   return a?.ball && b?.ball && continuous(a,b) && distance(a.ball,b.ball)<.25+.015*(b.t-a.t)
 }
 
+// Use a late optical crossing only on its original exposure. Keep the
+// observed bearing and bound the correction between adjacent samples.
+function withStereo(frames) {
+  const depths=new Map()
+  for (let i=0;i<frames.length;i++) {
+    if (!frames[i].delayedStereo) continue
+    for (const {target,depth,weight} of frames[i].delayedStereo) {
+      let j=i
+      while (j>0 && frames[j].t>target && continuous(frames[j-1],frames[j])) j--
+      const f=frames[j]
+      if (j===i || f.t!==target || !f.ball || f.ballEstimated || f.triangulated || !f.sight) continue
+      const old=depths.get(j)
+      if (old===null) continue
+      if (old && Math.abs(old.depth-depth)>.55) depths.set(j,null)
+      else if (!old || weight>old.weight) depths.set(j,{depth,weight})
+    }
+  }
+  if (!depths.size) return frames
+  const out=frames.slice()
+  for (const [j,hit] of depths) {
+    if (!hit) continue
+    const f=frames[j], [x,y,z,c]=f.ball, h=f.sight[1]
+    const limit=.002*Math.min(90,j ? f.t-frames[j-1].t : 90,frames[j+1].t-f.t)
+    const scale=1+Math.max(-limit,Math.min(limit,(hit.depth-z)*hit.weight))/z
+    const up=y<=.082 ? .082 : Math.max(.082,h+(y-h)*scale)
+    out[j]={...f,ball:[x*scale,up,z*scale,c],triangulated:true}
+  }
+  return out
+}
+
 // In a review we know where a briefly hidden ball actually reappeared.
 // Replace a short forward projection only when the observed approach and
 // departure agree with one uninterrupted flight. Never smooth over a kick.
 export function reviewFrames(frames,events) {
+  frames=withStereo(frames)
   let result=frames, before=-1, left=-1, event=0
   for (let i=0;i<frames.length;i++) {
     const b=frames[i]
     if (i && !continuous(frames[i-1],b)) before=left=-1
     if (!b.ball || b.ballEstimated) continue
-    const a=frames[left],prev=frames[before],next=frames[i+1]
+    const a=frames[left],prev=frames[before]
     // The ball can be hidden exactly at a touch. Matching velocities on
     // either side alone don't establish that it flew through untouched.
     while (a && events?.[event] && (events[event].time<=a.t || !isImpact(events[event]))) event++
-    if (prev && i-left>1 && b.t-a.t<=330 && !next?.ballEstimated &&
-        !(events?.[event]?.time<b.t) &&
-        ballStep(prev,a) && ballStep(b,next) && Math.min(a.ball[1],b.ball[1])>.22 &&
-        Math.min(a.ball[3],b.ball[3])>=.55 && sameArc(prev,a,b,next)) {
+    if (a && i-left>1 && b.t-a.t<=330 && !(events?.[event]?.time<b.t) &&
+        Math.min(a.ball[1],b.ball[1])>.22 && Math.min(a.ball[3],b.ball[3])>=.55 &&
+        sameArc(prev,a,b,nextObservation(frames,i))) {
       if (result===frames) result=frames.slice()
       for (let j=left+1;j<i;j++) {
         const {t}=frames[j], f=(t-a.t)/(b.t-a.t)
@@ -47,16 +77,42 @@ export function reviewFrames(frames,events) {
   return events ? refineFlight(result,events,i=>replaySample(result,i,result[i].t).players) : result
 }
 
+// A replay or phone handoff often alternates fixes and forecasts. A forecast
+// is neither independent evidence for the next velocity nor a camera cut.
+function nextObservation(frames,i) {
+  for (let j=i+1;j<frames.length;j++) {
+    const f=frames[j]
+    if (!continuous(frames[j-1],f) || f.t-frames[i].t>span) break
+    if (f.ball && !f.ballEstimated) return f
+  }
+}
+
 function sameArc(prev,a,b,next) {
   const gravity=.00981
   const span=b.t-a.t
+  if (prev && !ballStep(prev,a)) prev=null
+  if (next && !ballStep(b,next)) return false
+  // For a very short blink, a single supporting velocity suffices high
+  // above the floor. Longer or lower gaps need both sides of the arc.
+  const single=!prev || !next
+  if (single && ((!prev && !next) || span>185 || Math.min(a.ball[1],b.ball[1])<.52)) return false
+  if (distance(a.ball,b.ball)>.08+.009*span) return false
   for (let i=0;i<3;i++) {
     const g=i===1 ? gravity : 0
     const mean=(b.ball[i]-a.ball[i])*1000/span
-    const approach=(a.ball[i]-prev.ball[i])*1000/(a.t-prev.t)-g*(b.t-prev.t)/2
-    const departure=(next.ball[i]-b.ball[i])*1000/(next.t-b.t)+g*(next.t-a.t)/2
-    const error=i===2 ? 3.2 : 2
-    if (Math.abs(mean)>8 || Math.abs(approach-mean)>error || Math.abs(departure-mean)>error) return false
+    const error=(i===2 ? 3.5 : 2.25)*(single ? .78 : 1)
+    if (Math.abs(mean)>8) return false
+    for (const dir of [-1,1]) {
+      const q=dir<0 ? prev : next
+      if (!q) continue
+      const ref=dir<0 ? a : b
+      const dt=q.t-ref.t
+      const predicted=mean-g*(dt+dir*span)/2
+      const drift=(q.ball[i]-ref.ball[i])*1000-predicted*dt
+      // Express uncertainty as a distance. A 3 cm error in two fixes
+      // only 25 ms apart should not veto an otherwise clean trajectory.
+      if (Math.abs(drift)>error*Math.abs(dt)+(i===2 ? 75 : 32)) return false
+    }
   }
   return true
 }
@@ -142,10 +198,17 @@ function keys(frames,index,t,player) {
     // Shared ball coordinates have already been filtered on the display
     // clock. A late phone fix can predate the last forecast. It must still
     // replace that forecast at the time the combined view accepted it.
-    const stamp=ball ? (frame.fusion && !frame.sight ? frame.t : frame.ballTime) : item.seenAt
+    const stamp=ball ? (frame.fusion && (frame.ballEstimated || !frame.sight) ? frame.t : frame.ballTime) : item.seenAt
     let time=Number.isFinite(stamp) && Math.abs(stamp-frame.t)<=450 ? stamp : frame.t
     const last=b ?? a
-    if (ball && frame.fusion && frame.sight && time<=last?.time) time=frame.t
+    if (ball && frame.fusion && last && time<frame.t) {
+      // The fusion gate limits distance on the frame clock. A late phone
+      // sample can be just 2 ms newer than the forecast it supersedes.
+      // Preserve the exposure time only as far as the shared speed bound
+      // permits. Otherwise a 90 ms step gets drawn in a single paint.
+      const earliest=last.time+distance(item,last.item)/.011
+      time=time<=last.time ? frame.t : Math.min(frame.t,Math.max(earliest,time))
+    }
     if (last && (time<=last.time || (!ball && stamp==null && samePose(item.k,last.item.k)))) continue
     const key={time,item,frame}
     if (time<=t) {
@@ -204,7 +267,7 @@ export class LiveMotion {
     const latest=frames.at(-1)
     if (!latest) return {frames,t:0}
     if (this.latest!==latest) {
-      if (!continuous(this.latest,latest)) this.playhead=undefined
+      if (!continuous(this.latest,latest)) this.playhead=this.track=undefined
       this.latest=latest
       const ages=latest.players.filter(p=>!p.faded && Number.isFinite(p.seenAt))
         .map(p=>latest.t-p.seenAt).sort((a,b)=>a-b)
@@ -226,6 +289,46 @@ export class LiveMotion {
       Math.max(this.playhead,Math.min(target,this.playhead+step*1.14))
     this.lastTick=now
     return {frames:this.recent,t:this.playhead}
+  }
+
+  // A new phone packet revises the recent fit, sometimes right under the
+  // playhead. A damped position/velocity observer follows those corrections
+  // without delaying a constant-speed pass. Increase bandwidth during fast
+  // play. History belongs only to this live view, never to the referee.
+  present(frames,index,t) {
+    const shown=replaySample(frames,index,t)
+    if (!shown?.ball) {
+      this.track=null
+      return shown
+    }
+    const last=this.track,dt=(t-last?.t)/1000,p=shown.ball
+    if (!last || dt<0 || dt>.12 || shown.fusion?.primary!==last.primary ||
+        distance(last.p,p)>.55+dt*13) {
+      this.track={t,p,primary:shown.fusion?.primary}
+      return shown
+    }
+    if (!dt) return {...shown,ball:last.p}
+    const velocity=last.velocity ?? [0,1,2].map(n=>(p[n]-last.p[n])/dt)
+    const speed=Math.hypot(...velocity)
+    const pole=Math.exp(-dt*(24+Math.min(16,speed*2.6)))
+    const alpha=1-pole*pole,beta=(1-pole)**2
+    const ball=p.slice()
+    for (let n=0;n<3;n++) {
+      const forecast=last.p[n]+velocity[n]*dt
+      const error=p[n]-forecast
+      ball[n]=forecast+alpha*error
+      velocity[n]+=beta*error/dt
+    }
+    const step=distance(ball,last.p)
+    if (step>dt*11) {
+      for (let n=0;n<3;n++) {
+        ball[n]=mix(last.p[n],ball[n],dt*11/step)
+        velocity[n]=(ball[n]-last.p[n])/dt
+      }
+    }
+    ball[1]=Math.max(.082,ball[1])
+    this.track={t,p:ball,velocity,primary:last.primary}
+    return {...shown,ball}
   }
 
   // Direct single-frame callers have no history to sample.

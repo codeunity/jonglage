@@ -1,10 +1,57 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { hiddenImpact, returningImpact, reversal, rebound } from '../public/motion.js'
+import { GRAVITY, hiddenImpact, returningImpact, reversal, rebound } from '../public/motion.js'
 import { Referee } from '../public/referee.js'
 import { tossTime } from '../public/vision.js'
 
 const point = (time,x,y) => ({time,x,y,r:.02,confidence:1})
+
+test('a hidden pass between two apexes needs matched flights, a real turn and a body', () => {
+  for (const aspect of [9/16,16/9]) {
+    // Both visible endpoints are heading the wrong way for a conventional
+    // low-point detector. The unseen impact is at (0.5, 0.72) at 600 ms.
+    const arc = [-570,-488,-400,400,480,570].map(dt => ({
+      ...point(600+dt,.5+(dt<0 ? .00024 : -.00035)*dt/aspect,
+        .72-.001*Math.abs(dt)+.01*GRAVITY*dt*dt),r:.02/aspect
+    }))
+    const join = hiddenImpact(arc,aspect)
+    assert.ok(join.bridge && join.needsPlayer)
+    assert.ok(Math.abs(join.time-600) < 1 && Math.abs(join.point.y-.72) < .001)
+    assert.ok(Math.abs(join.point.x-.5) < .001)
+    const view = new Referee(()=>{}).add('front')
+    view.resize(900*aspect,900,1)
+    view.path = arc
+    assert.equal(view.recovery(),null)
+    const shift = (i,values) => arc.map((p,j)=>j===i ? {...p,...values} : p)
+    assert.equal(hiddenImpact(shift(2,{confidence:.3}),aspect),null)
+    assert.equal(hiddenImpact(shift(1,{y:.25}),aspect),null)
+    assert.equal(hiddenImpact(arc.map((p,i)=>i<3 ? p : {...p,x:p.x+.09/aspect}),aspect),null)
+    assert.equal(hiddenImpact(arc.map((p,i)=>i<3 ? p : {...p,time:p.time+400}),aspect),null)
+    assert.equal(hiddenImpact(arc.map((p,i)=>i<3 ? p : {...p,x:1-p.x}),aspect),null)
+  }
+})
+
+test('a single fast departure needs independent leg motion and a strong approach', () => {
+  const path = [point(0,.41,.42),point(100,.43,.48),point(200,.45,.6),point(230,.46,.56)]
+  assert.equal(reversal(path,1),null)
+  assert.equal(reversal(path,1,p=>p.time===200).time,200)
+  assert.equal(reversal(path.map((p,i)=>i===3 ? {...p,confidence:.3} : p),1,()=>true),null)
+  assert.equal(reversal(path.map((p,i)=>i<2 ? {...p,y:.58} : p),1,()=>true),null)
+})
+
+test('a short descent and a half-second occlusion need tightly intersecting arcs and a player', () => {
+  const path = [[0,.54,.25],[150,.55,.29],[700,.53,.31],[766,.52,.26]]
+    .map(([time,x,y])=>({time,x,y,r:.016,confidence:.85}))
+  const hit = hiddenImpact(path,1.78)
+  assert.ok(hit.bridge && hit.needsPlayer)
+  assert.ok(hit.time > 400 && hit.time < 500)
+  const view = new Referee(()=>{}).add('front')
+  view.resize(1780,1000,1)
+  view.path = path
+  assert.equal(view.recovery(),null)
+  assert.equal(hiddenImpact(path.map((p,i)=>i<2 ? p : {...p,x:p.x+.2}),1.78),null)
+  assert.equal(hiddenImpact(path.map((p,i)=>i===1 ? {...p,confidence:.35} : p),1.78),null)
+})
 
 test('a kick first visible at the bottom of a gap needs a plausible approach and departure', () => {
   const path = [point(0,.5,.06),point(100,.55,.09),point(400,.7,.35),

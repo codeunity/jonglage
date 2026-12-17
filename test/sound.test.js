@@ -77,6 +77,37 @@ test('late landings cancel counting and frequent drops do not spam the floor sam
   assert.deepEqual(heard,['floor','floor','hand-frechheit','floor'])
 })
 
+test('a scored groin hit keeps an audible count behind the reaction, even while decoding', async () => {
+  const game = new GameSound()
+  game.numbers.current = {volume:.94,cancel() {}}
+  game.effects.play = (name,volume) => game.effects.current = {name,volume}
+  const reaction = game.effect('groin')
+  assert.ok(Object.hasOwn(groinCalls,reaction.name))
+  assert.equal(reaction.volume,1)
+  assert.equal(game.numbers.current.volume,.52)
+  game.numbers.play = (name,volume) => volume
+  assert.equal(await game.count(7),.52)
+  game.effects.current = null
+  assert.equal(await game.count(8),.94)
+})
+
+test('an immediate drop ends speech without cutting off a groin or hand reaction', () => {
+  for (const name of [...Object.keys(groinCalls),...Object.keys(handCalls)]) {
+    const game = new GameSound()
+    game.effects.current = {name}
+    game.effects.play = sample => sample
+    let stopped = false
+    game.numbers.current = {cancel() {stopped = true}}
+    assert.equal(game.endRound('floor',800,2),false)
+    assert.ok(stopped)
+    assert.equal(game.effects.current.name,name)
+    game.effects.current = null
+    assert.equal(game.endRound('floor',2600,1),'floor')
+    game.effects.current = {name}
+    assert.equal(game.endRound('floor',3100,1,true),'floor')
+  }
+})
+
 test('a fast run finishes the audible word, discards old scores and cancels speech on a foul', async () => {
   const game = new GameSound()
   const calls = []

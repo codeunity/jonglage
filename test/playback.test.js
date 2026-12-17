@@ -15,6 +15,23 @@ function player(x,id=1,seenAt) {
 }
 const frame=(t,x)=>({t,players:[player(x)],ball:[x,1,3,.8]})
 
+test('delayed stereo corrects only the original measured sample, never across cuts or conflicting views',()=>{
+  const frames=[0,50,100,150].map(t=>({...frame(t,.3),sight:[0,1,0],fusion:{primary:'Laptop'}}))
+  frames[3].delayedStereo=[{time:52,target:50,depth:3.5,weight:.8}]
+  const raw=structuredClone(frames)
+  const reviewed=reviewFrames(frames)
+  assert.deepEqual(frames,raw)
+  assert.equal(reviewed[3],frames[3])
+  assert.ok(reviewed[1].triangulated)
+  assert.ok(Math.abs(reviewed[1].ball[2]-3.1)<1e-8)
+  assert.ok(Math.abs(reviewed[1].ball[0]/reviewed[1].ball[2]-.1)<1e-8)
+  frames[2].cut=true
+  assert.equal(reviewFrames(frames)[1],frames[1])
+  delete frames[2].cut
+  frames[3].delayedStereo.push({time:53,target:50,depth:2.5,weight:.9})
+  assert.equal(reviewFrames(frames)[1],frames[1])
+})
+
 test('a late measured phone fix replaces a projection even when captured earlier',()=>{
   const frames=[frame(0,0),frame(80,.12),frame(120,.18)]
   for (const f of frames) f.fusion={primary:'Laptop'}

@@ -1,9 +1,11 @@
+import { minimumPairs } from './ball-geometry.js'
+
 const width = 1280
 const height = 720
 const header = 64
 const gap = 8
 const fps = 20
-const limit = 5 * 60 * 1000
+const limit = 15 * 60 * 1000
 
 function drawView(ctx, { source, name, aspect, ball, age }, x, y, h) {
   const w = h * aspect
@@ -25,7 +27,28 @@ function drawView(ctx, { source, name, aspect, ball, age }, x, y, h) {
   ctx.fillText(label, x + 16, top + labelHeight / 2, labelWidth - 16)
 }
 
-function drawFrame(ctx, views, { score, clock, label, event }) {
+// Write the actual laptop calibration state into the recording, even
+// when no tracking log is downloaded. Keep all diagnostics off the tiles.
+const hints={waiting:'needs ball',brief:'keep moving',narrow:'vary path',
+  geometry:'check angle',mismatch:'check view',confirming:'confirming',relearning:'relearning'}
+export function calibrationCaption(frame,now) {
+  const info=frame?.fusion
+  if (!info?.sources || now-frame.t>950) return 'Waiting for camera data'
+  if (info.sources===1) return 'One camera'
+  const parts=[info.aligned+'/'+info.sources+' aligned']
+  for (const {name,calibration:c} of info.cameras) {
+    if (c) parts.push(name+' '+(c.offset>0 ? '+' : '')+c.offset+' ms')
+  }
+  for (const {name,state,pairs} of info.pending ?? []) {
+    const floor=info.cameras.some(c=>c.name===name) ? ' floor only, ' : ' '
+    parts.push(name+floor+(state==='collecting' ? pairs+'/'+minimumPairs : hints[state] ?? state))
+  }
+  if (frame.triangulated && !frame.ballEstimated) parts.push('Triangulated')
+  else if (frame.delayedStereo) parts.push('Delayed stereo')
+  return parts.join(' · ')
+}
+
+function drawFrame(ctx, views, { score, clock, label, event, frame }) {
   ctx.fillStyle = '#0c1116'
   ctx.fillRect(0, 0, width, height)
   ctx.textBaseline = 'middle'
@@ -38,7 +61,13 @@ function drawFrame(ctx, views, { score, clock, label, event }) {
   ctx.fillText('Touches', unitX, header / 2)
   ctx.fillText(clock, unitX + 132, header / 2, 100)
   ctx.fillStyle = '#c7cdd5'
-  ctx.fillText(label, unitX + 252, header / 2, 340)
+  const stateX=unitX+252
+  ctx.fillText(label, stateX, frame ? 21 : header/2, 340)
+  if (frame) {
+    ctx.font='700 14px Mona, Arial, sans-serif'
+    ctx.fillText(calibrationCaption(frame,performance.now()), stateX, 46, width-492-stateX)
+    ctx.font='700 20px Mona, Arial, sans-serif'
+  }
   ctx.textAlign = 'right'
   ctx.fillStyle = '#ff9140'
   ctx.fillText(event, width - 20, header / 2, 460)
@@ -76,10 +105,12 @@ function drawFrame(ctx, views, { score, clock, label, event }) {
   }
 }
 
-function download(chunks, mimeType, extension = mimeType.includes('mp4') ? '.mp4' : '.webm') {
+// The log can be saved minutes later. Both files identify the same take.
+const recordingStamp = () => new Date().toISOString().slice(0, 19).replaceAll(':', '-')
+
+function download(chunks, mimeType, stamp, extension = mimeType.includes('mp4') ? '.mp4' : '.webm') {
   const file = new Blob(chunks, { type: mimeType })
   const link = document.createElement('a')
-  const stamp = new Date().toISOString().slice(0, 19).replaceAll(':', '-')
   link.download = 'jonglage-' + stamp + extension
   link.href = URL.createObjectURL(file)
   link.click()
@@ -95,7 +126,8 @@ export class TrackingLog {
   buffer = ''
   views = new Map()
 
-  constructor(state) {
+  constructor(state,stamp = recordingStamp()) {
+    this.stamp = stamp
     this.write('start',{ version:1,...state })
   }
 
@@ -122,13 +154,28 @@ export class TrackingLog {
     this.write(type,{ camera:camera.id,time,value })
   }
 
+  calibration(frame) {
+    // Capture state changes immediately and refresh the fit details once
+    // per second. No poses, camera connection IDs or pixels in these rows.
+    const {t:time,fusion:{primary,sources,aligned,cameras,pending=[]}}=frame
+    const state=[primary,sources,aligned,...cameras.map(c=>c.name+(c.calibration ? '*' : '')),
+      ...pending.map(p=>p.name+'/'+p.state)].join('|')
+    if (state!==this.lastState || time-this.lastCalibration>=1000) {
+      this.lastState=state
+      this.lastCalibration=time
+      this.write('calibration',{time,primary,sources,aligned,cameras,pending})
+    }
+    if (frame.triangulated && !frame.ballEstimated) this.write('triangulation',{time,ball:frame.ball})
+    for (const hit of frame.delayedStereo ?? []) this.write('stereoMatch',{...hit,received:time})
+  }
+
   finish() {
     this.write('stop')
     this.views.clear()
   }
 
   download() {
-    download([...this.chunks,this.buffer],'application/x-ndjson','.tracking.jsonl')
+    download([...this.chunks,this.buffer],'application/x-ndjson',this.stamp,'.tracking.jsonl')
   }
 }
 
@@ -164,6 +211,7 @@ export class SessionRecorder {
       const mp4 = 'video/mp4;codecs=avc1.42E01F'
       if (MediaRecorder.isTypeSupported?.(mp4)) options.mimeType = mp4
       const recorder = new MediaRecorder(stream, options)
+      const stamp = recordingStamp()
       const session = {}
       recorder.onstart = () => {
         session.ready = true
@@ -185,7 +233,7 @@ export class SessionRecorder {
         stream.getTracks().forEach(track => track.stop())
         if (!chunks.length) return this.onError('No video was recorded. Try recording again.')
         try {
-          download(chunks, chunks[0].type || recorder.mimeType)
+          download(chunks, chunks[0].type || recorder.mimeType, stamp)
         } catch {
           return this.onError('This browser could not download the recording.')
         }
@@ -203,7 +251,7 @@ export class SessionRecorder {
       this.session = session
       session.frames = setInterval(draw, 1000 / fps)
       session.timeout = setTimeout(() => this.stop(), limit)
-      this.onState(true)
+      this.onState(true,stamp)
       draw()
     } catch {
       stream?.getTracks().forEach(track => track.stop())

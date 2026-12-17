@@ -112,6 +112,69 @@ export function overheadImpact(path, aspect, people) {
   return null
 }
 
+// Fit horizontal motion and gravity-corrected height against capture
+// times, in frame heights. Using all the samples on each side avoids
+// mistaking a single jittery frame near the apex for the approach slope.
+function fitFlight(points, origin, aspect, r) {
+  const n = points.length
+  if (n < 3 || points[n-1].time-points[0].time < 90) return null
+  const g = GRAVITY*r
+  let st = 0, stt = 0, sx = 0, sy = 0, stx = 0, sty = 0
+  for (let i=0; i<n; i++) {
+    const p = points[i]
+    // The first sample out of an occlusion can be partially clipped.
+    // Two clear, consistent positions must follow it in the same fit.
+    const reacquired = !i && p.time > origin && points[1].confidence >= .8 && points[2].confidence >= .8
+    if (!(p.confidence >= (reacquired ? .48 : .65)) || Math.abs(p.r*aspect-r) > .42*r ||
+        (i && !continuous(points[i-1],p,aspect))) return null
+    const t = p.time-origin, x = p.x*aspect, y = p.y-g*t*t/2
+    st += t
+    stt += t*t
+    sx += x
+    sy += y
+    stx += t*x
+    sty += t*y
+  }
+  const variance = stt-st*st/n
+  const vx = (stx-st*sx/n)/variance, vy = (sty-st*sy/n)/variance
+  const x = (sx-vx*st)/n, y = (sy-vy*st)/n
+  for (const p of points) {
+    const t = p.time-origin
+    if (Math.hypot(p.x*aspect-x-vx*t,p.y-y-t*(vy+g*t/2)) > r) return null
+  }
+  return {x,y,vx,vy}
+}
+
+// A pass may disappear while still climbing and reappear already falling.
+// The two fits share gravity, so their difference is linear. Project the
+// separation onto relative velocity to find the instant of closest approach.
+// Require a lateral reversal as well as a lift and a player at the join.
+function fittedImpact(path, aspect) {
+  const last = path.at(-1)
+  for (let i=path.length-3; i>=3 && last.time-path[i].time <= 210; i--) {
+    const b = path[i-1], c = path[i], gap = c.time-b.time
+    if (gap < 180 || gap > 1000 || last.time-c.time < 90) continue
+    const r = (b.r+c.r)*aspect/2, g = GRAVITY*r
+    const a = fitFlight(path.slice(0,i).filter(p => b.time-p.time <= 240),b.time,aspect,r)
+    const d = a && fitFlight(path.slice(i),b.time,aspect,r)
+    if (!d || a.vx*d.vx >= 0 || Math.min(Math.abs(a.vx),Math.abs(d.vx)) < .005*r) continue
+    const dx = a.vx-d.vx, dy = a.vy-d.vy
+    if (Math.abs(dx) < .024*r || dy < .055*r) continue
+    const t = ((d.x-a.x)*dx+(d.y-a.y)*dy)/(dx*dx+dy*dy)
+    // Across a longer gap both fits must reach well into the missing
+    // interval and agree to within one ball radius.
+    const long = gap > 500
+    if (Math.min(t,gap-t) < (long ? .3*gap : 50) || a.vy+g*t < .016*r || d.vy+g*t > -.016*r ||
+        Math.hypot(a.x-d.x+t*dx,a.y-d.y+t*dy) > (long ? r : 2*r)) continue
+    const x = (a.x+d.x+(a.vx+d.vx)*t)/(2*aspect)
+    const y = (a.y+d.y+(a.vy+d.vy+g*t)*t)/2
+    if (x <= 0 || x >= 1 || y < 2*r || y > .8) continue
+    const point = {x,y,r:r/aspect,time:b.time+t}
+    return {kind:'hit',time:point.time,point,bridge:true,turn:true,needsPlayer:true}
+  }
+  return null
+}
+
 // Reconstruct one impact behind a leg or furniture. Extend the incoming
 // and outgoing flights just far enough to test whether they can meet.
 // Reject a long gap, a size jump or two paths that miss each other.
@@ -121,7 +184,8 @@ export function hiddenImpact(path, aspect) {
   for (let i=path.length-2; i>=2 && d.time-path[i].time <= 200; i--) {
     const b = path[i-1], c = path[i], gap = c.time-b.time
     if (gap < 155 || gap > 720 || d.time-c.time < 46) continue
-    const a = nearest(path.slice(0,i-1),b.time-105,75)
+    const a = nearest(path.slice(0,i-1),b.time-105,75) ??
+      (gap > 400 && nearest(path.slice(0,i-1),b.time-195,15))
     if (!a || !continuous(a,b,aspect) || !continuous(c,d,aspect)) continue
     const r = (b.r+c.r)*aspect/2
     if (Math.abs(b.r-c.r)*aspect > .55*r) continue
@@ -150,27 +214,31 @@ export function hiddenImpact(path, aspect) {
     // descent. Accept a shallower approach only if both trajectories fit
     // tightly, a clear launch follows, and a player confirms the point.
     const needsPlayer = dy < .009*r || (gap > 330 && !returns)
-    if (gap > 620 || dy < .004*r || ey > (returns ? .002 : -.009)*r ||
-        dy-ey < (returns || needsPlayer ? .022 : .038)*r) continue
-    if (needsPlayer && (gap > 540 || ey > -.016*r || down+up+g*gap < .08*r ||
+    // At low frame rates the approach can end just after the apex and
+    // the first visible exit be close to the next apex. Only bridge a
+    // longer gap with a tightly intersecting pair and a matching limb.
+    const sparse = gap > 330 && (gap > 540 || ey > -.016*r) && needsPlayer
+    if (gap > 620 || dy < .004*r || ey > (returns ? .002 : sparse ? -.006 : -.009)*r ||
+        dy-ey < (sparse ? .018 : returns || needsPlayer ? .022 : .038)*r) continue
+    if (needsPlayer && (down+up+g*gap < .08*r ||
         Math.min(a.confidence,b.confidence,c.confidence,d.confidence) < .6)) continue
     // Solve b.y + down*t + g*t²/2 = c.y + up*(gap-t) + g*(gap-t)²/2.
     const t = (c.y-b.y + gap*(up + g*gap/2))/(down+up+g*gap)
     if (t < -25 || t > gap+25) continue
     const x1 = b.x*aspect+dx*t, x2 = c.x*aspect-ex*(gap-t)
-    if (Math.abs(x1-x2) > r*(needsPlayer ? 3 : 3+gap*.013)) continue
+    if (Math.abs(x1-x2) > r*(sparse ? 2 : needsPlayer ? 3 : 3+gap*.013)) continue
     const x = (x1+x2)/(2*aspect), y = b.y+t*(down+g*t/2)
     if (x < 0 || x > 1 || y > 1+r) continue
-    if (needsPlayer && (Math.min(t,gap-t) < 30 || y > .93 || y-d.y < 3*r)) continue
+    if (needsPlayer && (Math.min(t,gap-t) < (sparse ? 75 : 30) || y > (sparse ? .76 : .93) || y-d.y < 3*r)) continue
     const point = { x, y, r:r/aspect, time:b.time+t }
     return { kind:'hit', time:point.time, point, bridge:true, turn:returns, needsPlayer }
   }
-  return null
+  return fittedImpact(path,aspect)
 }
 
 // Independent of per-device hit reports. This also covers a missed packet,
 // a single blurred frame or a low kick with a very short approach.
-export function reversal(path, aspect) {
+export function reversal(path, aspect, confirmKick) {
   if (path.length < 4) return null
   const d = path.at(-1)
   for (let i=path.length-2; i>=2 && d.time-path[i].time <= 265; i--) {
@@ -186,7 +254,12 @@ export function reversal(path, aspect) {
     const arrival = path[first]
     if (arrival.y <= path[first-1].y || !continuous(path[first-1],arrival,aspect)) continue
     const a = nearest(path.slice(0,first),arrival.time-160,103)
-    if (!a || d.time-b.time < 50) continue
+    if (!a) continue
+    // A phone can lose the ball immediately behind another player. Only
+    // trust a single, very short departure on a strong measured descent
+    // when an independent pose track also shows a foot/knee moving in.
+    if (d.time-b.time < 50 && (d.time-b.time < 25 || b.y-a.y < 3*r || b.y-d.y < 1.45*r ||
+        Math.min(a.confidence,b.confidence,d.confidence) < .7 || !confirmKick?.(b))) continue
     if (first < i && (b.y-a.y < 2*r || b.y-d.y < 2*r)) continue
     const short = b.y-a.y < 1.28*r
     if (short && (b.y-a.y < .56*r || b.y-d.y < 2.5*r || d.time-b.time > 205)) continue
@@ -246,6 +319,11 @@ export function rebound(path, point, aspect, level) {
   const near = level !== null && Math.abs(level-point.y) < r*2.1
   const grounded = near && point.y >= level-.84*r
   const low = point.y > .69 || (level === null ? point.y > .59 : point.y > level-2*r)
+    // At the far wall the nearest planted shoe can be several metres
+    // closer than the ball. A nearly vertical, sharply shrinking return
+    // can still reveal a bounce above that shoe's projected floor.
+    const verticalDrop = point.y > .62 && span >= 155 && fall > 9*r &&
+      rise < Math.min(4*r,.4*fall) && Math.max(Math.abs(dx),Math.abs(ex)) < 1.5*r
   const drained = rise < fall*(near ? .73 : .67) && ((span >= 125 && fall > r*4.8) ||
     (near && span >= 95 && fall > r*3.5 && rise < r*3))
   const weak = !!(low && drained && !turned && (near || fall > 7*r || rise < 3.2*r))
@@ -264,5 +342,5 @@ export function rebound(path, point, aspect, level) {
       bounceStart = start.time
     }
   }
-  return { fall, rise, weak, grounded, saved, near, turned, level, r, span, bounceStart }
+    return { fall, rise, weak, grounded, saved, near, turned, level, r, span, bounceStart,verticalDrop }
 }

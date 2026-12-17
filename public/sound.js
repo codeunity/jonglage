@@ -13,7 +13,8 @@ export const groinCalls = {
   'groin-ui': 'Uiuiuiui!'
 }
 const groinSamples = Object.keys(groinCalls)
-const effects = ['floor','ceiling','face', ...Object.keys(handCalls), ...groinSamples]
+const reactionCountVolume = .52
+const effects = ['floor','ceiling','face','reset', ...Object.keys(handCalls), ...groinSamples]
 const samples = new Map()
 let context
 
@@ -59,10 +60,17 @@ class Channel {
     this.current = null
   }
 
+  soften(volume) {
+    const request = this.current
+    if (!request || !(request.volume > volume)) return
+    request.volume = volume
+    request.gain?.setTargetAtTime(volume,context.currentTime,.015)
+  }
+
   async play(name, volume, clips, cues) {
     if (!context) return false
     this.stop()
-    const request = this.current = { cancel() {} }
+    const request = this.current = { name,volume,cancel() {} }
     const buffer = await load(name)
     if (request !== this.current) return false
     if (!buffer || context.state !== 'running') {
@@ -70,7 +78,8 @@ class Channel {
       return false
     }
     const gain = context.createGain()
-    gain.gain.value = volume
+    request.gain = gain.gain
+    gain.gain.value = request.volume
     gain.connect(speaker.input)
     const sources = []
     let when = context.currentTime
@@ -87,7 +96,7 @@ class Channel {
     request.finished = new Promise(resolve => {
       request.cancel = () => {
         const now = context.currentTime
-        gain.gain.setValueAtTime(volume,now)
+        gain.gain.setValueAtTime(request.volume,now)
         gain.gain.linearRampToValueAtTime(0,now+.012)
         for (const source of sources) source.stop(now+.013)
         resolve(false)
@@ -153,7 +162,8 @@ export class GameSound {
     const playing = this.numbers.current?.finished
     if (playing) await playing
     if (id !== this.countId) return false
-    return this.numbers.play('count-recorded',.94,clips,countCues)
+    const volume = groinSamples.includes(this.effects.current?.name) ? reactionCountVolume : .94
+    return this.numbers.play('count-recorded',volume,clips,countCues)
   }
 
   lastFloorSound = -Infinity
@@ -164,6 +174,10 @@ export class GameSound {
     this.stopCount()
     if (!this.enabled || silent) return false
     if (kind === 'floor') {
+      // The reaction and floor clip share one output channel. If a drop
+      // immediately follows a hit, let the rarer call finish first.
+      const current = this.effects.current?.name
+      if (!manual && (groinSamples.includes(current) || Object.hasOwn(handCalls,current))) return false
       if (!manual && now-this.lastFloorSound < (score ? 5000 : 15000)) return false
       this.lastFloorSound = now
     }
@@ -183,6 +197,12 @@ export class GameSound {
   // Sound check addresses individual clips, independently of live selections.
   playSample(sample) {
     if (!this.enabled || !effects.includes(sample)) return false
+    // A legal contact can score and trigger a reaction in the same tick.
+    // Keep the word audible but give the short reaction the foreground.
+    if (groinSamples.includes(sample)) {
+      this.numbers.soften(reactionCountVolume)
+      return this.effects.play(sample,1,[0])
+    }
     return this.effects.play(sample,this.numbers.current ? .8 : 1,[0])
   }
 }

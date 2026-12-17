@@ -3,6 +3,7 @@ import { FramingGuide, telemetry } from './framing.js'
 import { Tracker } from './vision.js'
 import { PoseTracker } from './pose.js'
 import { Preview, previewInfo } from './preview.js'
+import { RelayClock } from './relay-clock.js'
 import { Visibility } from './visibility.js'
 
 const el = id => document.getElementById(id)
@@ -14,6 +15,7 @@ const defaultHelp = el('cameraHelp').textContent
 const video = document.createElement('video')
 video.muted = video.playsInline = video.autoplay = true
 const tracker = new Tracker()
+const clock = new RelayClock()
 let frameId, lastVideoTime, socket, retry
 let ref, recording, notify, pose
 const dialog = el('largeView')
@@ -78,7 +80,7 @@ export function clips() {
   const now = performance.now()
   return [...ref.views.values()].filter(v => now-v.imageAt < 1400).map(view => ({
     name:view.name, source:view.recorded ?? view.source, aspect:view.aspect, ball:view.ball,
-    age:Number.isFinite(view.captured) ? Math.max(0, Math.round(now-view.captured)) : null
+    age:Number.isFinite(view.captured) ? Math.round(now-view.captured) : null
   }))
 }
 
@@ -150,6 +152,7 @@ async function remotePreview(view, blob) {
   const now = performance.now()
   if (view.decoding && now-view.decoding.start < 850) return
   const job = view.decoding = {start:now}
+  const origin=clock.origin(now)
   let image
   try {
     const info = await previewInfo(blob)
@@ -166,7 +169,7 @@ async function remotePreview(view, blob) {
     }
     source.getContext('2d').drawImage(image, 0, 0)
     view.ball = info?.ball
-    view.captured = info ? info.capturedAt - performance.timeOrigin : null
+    view.captured = info ? info.capturedAt - origin : null
     paint(view, performance.now())
   } catch { /* A damaged JPEG can be discarded independently. */ }
   finally {
@@ -344,13 +347,15 @@ function packet(data) {
   if (!view) return
   if (type === 'poseStatus') { view.state = data.state; return }
   if (type !== 'frame' && type !== 'pose') return
-  const time = capturedAt-performance.timeOrigin
-  const lag = performance.now()-time
+  const now=performance.now(), origin=clock.origin(now)
+  const time = capturedAt-origin
+  const lag = now-time
   if (epoch < view.epoch || lag > (type === 'pose' ? 800 : 500) || lag < -180) return
   geometry(view,width,height,epoch)
   if (type === 'pose') view.pose(data.players,time)
   else {
-    if (data.result?.hitTime != null) data.result.hitTime -= performance.timeOrigin
+    if (time<=view.frameTime) return
+    if (data.result?.hitTime != null) data.result.hitTime -= origin
     view.sample = data.result
     view.guide.observe(view.sample,view.aspect,time)
     if (data.stats) view.stats = data.stats

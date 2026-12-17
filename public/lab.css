@@ -44,6 +44,13 @@
 #labTip,#labStats{margin:14px 19px 0;font-size:14px;line-height:1.5}
 #labTip{font-weight:bold;color:#f5f8fc}
 #labStats{margin-top:5px;font-size:13px;font-variant-numeric:tabular-nums;color:#afbdcc}
+#trackingQuality{margin:12px 19px 0;color:#cedbe7;font-size:13px;font-variant-numeric:tabular-nums;line-height:1.55}
+#trackingQuality summary{color:#eaf4fb;font-weight:650;cursor:pointer}
+#qualityPeriod,#trackingQuality small{color:#aabed0;font-size:12px;font-weight:400}
+#qualityPeriod{margin-left:6px}
+.coverageBar{display:flex;height:6px;background:#455568;border-radius:4px;overflow:hidden;margin:10px 0 6px}
+.coverageBar i:first-child{background:#70d5ff}
+.coverageBar i:last-child{background:#ff993b}
 .signals{border-left:1px solid var(--line);padding:22px;display:flex;flex-direction:column;gap:14px}
 .reading{justify-content:space-between;font-size:18px}
 #labReason,.signals small{color:#afbdcc;line-height:1.5;font-size:13px}
@@ -79,7 +86,7 @@
   .playback{gap:3px;padding:10px 6px}
   .playback button,.angles button{padding:7px}
   #depthNote{font-size:11px;bottom:16px;left:8px;max-width:55%}
-  #labTip,#labStats{margin-inline:13px}
+  #labTip,#labStats,#trackingQuality{margin-inline:13px}
   #labTime{font-size:12px;min-width:40px}
   .legend{left:10px;right:10px;top:11px;font-size:12px;gap:6px}
   #labAlignment{margin:0;font-size:11px}

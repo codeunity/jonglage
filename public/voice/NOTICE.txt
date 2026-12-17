@@ -1,0 +1,30 @@
+Offline voice reset
+===================
+
+kws.js and prebuilt/kws.wasm are the unmodified dist/wasm-CP0rq9dg.js and
+dist/prebuilt/kws.wasm from @sherpaw/kws 0.3.0 by Makito (Apache 2.0).
+https://registry.npmjs.org/@sherpaw/kws/-/kws-0.3.0.tgz
+https://github.com/moeru-ai/sherpaw/tree/main/packages/kws
+SHA-256 for the distributed JavaScript
+122c98b161abd39a6ff11dc6c5bfcb0ecbcd334ddb66e4e96065fb944bf05596
+SHA-256 for the WASM
+b75814d1f900cc99efc7de51ae561ffb2517456307488ec4387689c953b9b983
+
+The runtime uses k2-fsa's sherpa-onnx (Apache 2.0) and Microsoft's ONNX
+Runtime (MIT). See LICENSE.txt and ONNX-Runtime-LICENSE.txt.
+https://github.com/k2-fsa/sherpa-onnx
+https://github.com/microsoft/onnxruntime
+
+reset.task is the unmodified install/bin/wasm/preload.data from the
+Sherpaw package of pkufool's Apache 2.0 Chinese/English Zipformer model.
+The loader uses the four file boundaries from preload.js.metadata.
+https://huggingface.co/moeru-ai/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20
+https://modelscope.cn/models/pkufool/icefall-kws-zipformer-zh-en-3M-2025-12-20
+https://github.com/k2-fsa/sherpa-onnx/releases/tag/kws-models
+SHA-256 for the model pack
+4ca3ae0d147df1576fac87a4837f5a8959f4f87600a8306c57cc67eb8b40494d
+
+Jonglage supplies the pronunciation list, decoder settings and audio pipeline.
+The model has no office recordings or voice profiles. It spots the English
+word “reset” with several pronunciations, including German-accented variants.
+https://k2-fsa.github.io/sherpa/onnx/kws/index.html

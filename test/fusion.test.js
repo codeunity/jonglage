@@ -136,3 +136,45 @@ test('two people seen together remain separate even wearing the same colours',()
   assert.equal(frame.players.length,2)
   assert.ok(frame.players.every(p=>p.views===2))
 })
+
+test('correct remote hip bias during a handoff without certifying a distant scoring match',()=>{
+  const {ref,devices,show,calibrate}=setup(2)
+  calibrate()
+  let frame
+  for (let t=6000;t<=8600;t+=100) frame=show(t,[[[1,0,3]],[[7,.86,3]]])
+  assert.equal(frame.players.length,1)
+  const id=frame.players[0].id
+  assert.equal(ref.resolvePlayer(devices[1],7,8600),null)
+  for (let t=8700;t<=9600;t+=100) frame=show(t,[[],[[7,.86,3]]])
+  assert.equal(frame.players.length,1)
+  assert.equal(frame.players[0].id,id)
+  const {k}=frame.players[0]
+  assert.ok(Math.abs((k[23][0]+k[24][0])/2)<.15)
+  assert.equal(ref.resolvePlayer(devices[1],7,9600),null)
+})
+
+test('a short range disagreement cannot split a stable track into two players',()=>{
+  const {show,calibrate}=setup(2)
+  calibrate()
+  let frame
+  for (let t=6000;t<=7600;t+=100) frame=show(t,[[[1,0,3]],[[2,0,3]]])
+  const id=frame.players[0].id
+  for (const [i,x] of [.5,1,1.45,1.6,1.65,1.6,1.55,1.5,1,.5,0].entries()) {
+    frame=show(7700+i*100,[[[1,0,3]],[[2,x,3]]])
+    assert.deepEqual(frame.players.map(p=>p.id),[id])
+  }
+})
+
+test('one hidden teammate keeps their ID while a nearby teammate remains visible',()=>{
+  const {show}=setup(1)
+  let frame
+  for (let t=0;t<=1000;t+=100) frame=show(t,[[[1,-.31,3],[2,.31,3]]])
+  const ids=frame.players.map(p=>p.id)
+  assert.equal(ids.length,2)
+  for (let t=1100;t<=1600;t+=100) frame=show(t,[[[1,-.31,3]]])
+  assert.deepEqual(frame.players.map(p=>p.id),ids)
+  assert.equal(frame.players[1].faded,true)
+  frame=show(1700,[[[1,-.31,3],[2,.31,3]]])
+  assert.deepEqual(frame.players.map(p=>p.id),ids)
+  assert.ok(frame.players.every(p=>!p.faded))
+})

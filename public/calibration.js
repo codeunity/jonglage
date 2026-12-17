@@ -1,5 +1,5 @@
-import { calibrate } from './calibrate.js'
-import { atTime, intersectRays } from './ball-geometry.js'
+import { calibrationReport } from './calibrate.js'
+import { atTime, intersectRays, minimumPairs, paired } from './ball-geometry.js'
 
 // A single laptop worker for all pairs. There is at most one outstanding
 // job per phone. Inputs contain only numbers from the ball detector.
@@ -8,15 +8,18 @@ export class CalibrationWorker {
   next=0
 
   submit(a,b,done) {
-    if (typeof Worker==='undefined' || this.disabled) return done(calibrate(a,b))
+    if (typeof Worker==='undefined' || this.disabled) {
+      const {fit,report}=calibrationReport(a,b)
+      return done(fit,report)
+    }
     const id=++this.next
     try {
       if (!this.worker) {
         const worker=this.worker=new Worker(new URL('./calibration-worker.js',import.meta.url),{type:'module'})
-        worker.onmessage=({data:{id,fit}})=>{
+        worker.onmessage=({data:{id,fit,report}})=>{
           const receive=this.jobs.get(id)
           this.jobs.delete(id)
-          receive?.(fit)
+          receive?.(fit,report)
         }
         worker.onerror=()=>this.stop(true)
       }
@@ -61,10 +64,12 @@ const compatible=(a,b)=>Math.hypot(...a.pose.slice(0,3).map((v,i)=>v-b.pose[i]))
 export class BallCalibration {
   start=-Infinity
   lastSolve=-Infinity
+  lastProgress=-Infinity
   lastEnd=-Infinity
   checked=-Infinity
   misses=0
   version=0
+  report={state:'collecting',pairs:0}
 
   accept(next) {
     if (!next) return
@@ -92,25 +97,34 @@ export class BallCalibration {
     this.fit=this.hit=this.pending=null
     this.misses=0
     this.start=t
+    this.report={state:'relearning',pairs:0}
   }
 
   update(a,b,t,solver) {
     if (this.fit && t-this.checked>15000) this.reset(t)
     const end=Math.min(a.at(-1)?.t,b.at(-1)?.t)
-    if (!this.busy && t-this.lastSolve>=1300 && end>this.lastEnd &&
-        a.length>=24 && b.length>=24 && t-end<1000) {
-      this.lastSolve=t
-      this.lastEnd=end
-      this.busy=true
-      const version=this.version
-      solver.submit(a.filter(r=>r.t>this.start),b.filter(r=>r.t>this.start),fit=>{
-        this.busy=false
-        if (this.version===version && fit) {
+    if (!this.busy && t-this.lastSolve>=1300 && end>this.lastEnd && t-end<1000) {
+      const left=a.filter(r=>r.t>this.start),right=b.filter(r=>r.t>this.start)
+      if (Math.min(left.length,right.length)<minimumPairs) {
+        if (t-this.lastProgress>=350) {
+          this.lastProgress=t
+          this.report={state:'collecting',pairs:paired(left,right,0).length}
+        }
+      } else {
+        this.lastSolve=t
+        this.lastEnd=end
+        this.busy=true
+        const version=this.version
+        solver.submit(left,right,(fit,report)=>{
+          this.busy=false
+          if (this.version!==version) return
+          if (report) this.report=report
+          if (!fit) return
           const acquiring=!this.fit
           this.accept(fit)
           if (this.fit && acquiring) this.checked=t-350
-        }
-      })
+        })
+      }
     }
     const fit=this.fit
     if (!fit || !a.length || !b.length) return
@@ -190,4 +204,34 @@ export function stereoDepth(cameras,frame) {
   const factor=1+Math.max(-1,Math.min(1,delta/total))*Math.min(.9,total)/z
   const up=y<=.082 ? .082 : Math.max(.082,h+(y-h)*factor)
   return {ball:[x*factor,up,z*factor,confidence],triangulated:best.age<=25}
+}
+
+// A phone packet can complete the triangle after we have moved on to the
+// next laptop exposure. Give the display buffer that crossing exactly once,
+// tied to the earlier measured position. Keep the live tracker immutable.
+export function delayedStereo(cameras,history,t) {
+  let matches
+  for (const cam of cameras) {
+    const hit=cam.calibration.hit
+    if (!hit || hit===cam.reportedHit) continue
+    cam.reportedHit=hit
+    const weight=hit.sine*(1-hit.miss/.28)
+    if (weight<.3 || t-hit.time>210 || cameras[0].frame.t-hit.time<=25) continue
+    let target,delta=25
+    for (let i=history.length-1;i>=0 && history[i].t>=hit.time-24;i--) {
+      const f=history[i]
+      if (f.cut) break
+      const dt=Math.abs(f.ballTime-hit.time)
+      if (dt<delta && f.ball && !f.ballEstimated && f.sight?.[0]===0 && f.sight[2]===0) {
+        target=f
+        delta=dt
+      }
+    }
+    if (!target || target.triangulated) continue
+    const [x,,z]=target.ball
+    if (Math.abs(x/z-hit.x.x)>.065 || Math.abs(z-hit.z)>1.25) continue
+    matches ??=[]
+    matches.push({name:cam.view.name,time:hit.time,target:target.t,depth:hit.z,weight})
+  }
+  return matches
 }

@@ -53,6 +53,69 @@ function round(aspects = [16/9]) {
   return { ref, views, events, observe, path, kinds: () => events.map(e => e.kind) }
 }
 
+test('a clipped header after an apex uses the head time and merges with the delayed phone report', () => {
+  const {ref,views:[front,phone],events} = round([1,1])
+  front.path = [[0,.31,.23],[100,.36,.15],[200,.43,.08],[300,.5,.13],[400,.505,.068]]
+    .map(([time,x,y])=>({x,y,time,r:.045,confidence:.9}))
+  assert.equal(front.turn(),null)
+  front.pose([player(front)],300)
+  const turn = front.turn()
+  assert.ok(turn.glancing && turn.time === 300)
+  ref.queue(front,{kind:'apex',time:200,excess:0})
+  ref.queue(front,turn)
+  ref.queue(phone,{kind:'hit',time:450})
+  assert.equal(ref.pending.length,1)
+  ref.flush(1000)
+  assert.deepEqual(events.map(e=>[e.kind,e.time,e.part]),[['count',450,'head']])
+  assert.equal(ref.lastPlayer.get(front).poseTime,300)
+})
+
+test('a measured turn keeps the sampled bottom when the reported time falls between frames', () => {
+  const {ref,views:[front]} = round([1])
+  for (const [time,y] of [[0,.28],[100,.39],[200,.52],[250,.44]]) {
+    ref.observe(0,{x:.5,y,r:.02,confidence:.88,hit:time===250,hitTime:145},time)
+  }
+  const hit = ref.pending[0].signals.find(s=>s.kind==='hit')
+  assert.equal(hit.time,145)
+  assert.equal(hit.point.time,200)
+  assert.equal(hit.point,front.path[2])
+})
+
+test('an excluded bystander supports a return but cannot overrule a direct repeat on a second camera', () => {
+  const {ref,views:[front,phone]} = round([1,1])
+  const touch = (time,id,x) => ({time,id,measured:true,strength:1,part:'leg',ball:{x,r:.02}})
+  const previous = touch(100,4,.35), next = touch(900,4,.35)
+  const away = {time:900,id:null,excluded:4,ball:{x:.5,r:.02}}
+  ref.lastPlayer.set(front,previous)
+  assert.equal(ref.changed(new Map([[front,away]])),true)
+  ref.lastPlayer.set(phone,previous)
+  assert.equal(ref.changed(new Map([[front,away],[phone,next]])),false)
+  ref.lastPlayer.clear()
+  ref.lastPlayer.set(front,away)
+  assert.equal(ref.changed(new Map([[front,{...next,time:1600}]])),true)
+})
+
+test('a return after an isolated side-camera kick needs the same player in both local and room tracks', () => {
+  for (const mode of ['same','different room','camera moved','stale']) {
+    const {ref,views:[front,phone],kinds} = round([1,1])
+    ref.resolvePlayer = (view,id,time) => view === front ?
+      {id:mode === 'different room' && time > 1000 ? 77 : 42,confidence:.95} : null
+    // At the opening kick the phone sees the sender too. It alone sees
+    // the next player. The laptop then reacquires the original sender.
+    const strike = (view,time,id,swing=false) => {
+      view.path = [{time,x:.5,y:.53,r:.021,confidence:.9}]
+      view.contact = () => ({time,poseTime:time,id,part:'leg',distance:.45,strength:.8,swing})
+      ref.decide({time,signals:[{kind:'hit',view,time}]})
+    }
+    strike(front,100,1)
+    ref.lastPlayer.set(phone,{time:100,id:3,part:'leg',strength:.8,support:true})
+    strike(phone,850,4,true)
+    if (mode === 'camera moved') ref.invalidate(front)
+    strike(front,mode === 'stale' ? 3500 : 1600,1)
+    assert.deepEqual(kinds(),['count','count',mode === 'same' ? 'count' : 'unknown'],mode)
+  }
+})
+
 test('one point per change of player, even with late pose data and a second camera', () => {
   const { ref, views, observe, kinds } = round([16/9, 9/16])
   // Two cameras face opposite directions and assign different local IDs.
@@ -296,6 +359,135 @@ test('a stale anonymous impact cannot block subsequent identifiable passes', () 
     ref.flush(time+500)
   }
   assert.deepEqual(kinds(),['unknown','repeat','count'])
+})
+
+test('a camera handoff can cost one point without silencing a run of clear passes', () => {
+  const {ref,views:[front,side],observe,kinds} = round([1,1])
+  side.pose([player(side,7)],100)
+  observe(100,.7,.045,true,1)
+  ref.flush(600)
+  for (const [t,dx] of [[900,0],[1600,.3],[2250,.3],[3000,0]]) {
+    front.pose([player(front,1),player(front,2,.8)],t)
+    observe(t,.7,.045+dx,true)
+    ref.flush(t+500)
+  }
+  assert.deepEqual(kinds(),['count','unknown','count','repeat','count'])
+})
+
+test('a phone can identify an unresolved pass before it becomes the next baseline', () => {
+  const {ref,views:[front,side],observe,kinds} = round([1,1])
+  front.pose([player(front,1)],100)
+  observe(100,.7,.045,true)
+  ref.flush(550)
+  side.pose([player(side,3)],900)
+  observe(900,.7,.045,true,1)
+  ref.flush(1400)
+  front.pose([player(front,1),player(front,2,.8)],940)
+  observe(940,.7,.345,true)
+  ref.flush(1450)
+  assert.deepEqual(kinds(),['count','unknown','count'])
+  assert.equal(ref.unresolved,null)
+})
+
+test('a third camera echo overlapping a merged kick is not a second point', () => {
+  const {ref,views,observe,kinds} = round([1,1,1])
+  ref.team = false
+  for (const [i,t] of [[0,100],[1,170],[2,315]]) {
+    views[i].pose([player(views[i])],t)
+    observe(t,.7,.045,true,i)
+  }
+  ref.flush(900)
+  assert.deepEqual(kinds(),['count'])
+  observe(1050,.7,.045,true,2)
+  ref.flush(1600)
+  assert.deepEqual(kinds(),['count','count'])
+})
+
+test('a glancing header needs a measured head and no face sound', () => {
+  for (const seen of [false,true]) {
+    const {ref,views:[view],observe,kinds,events} = round([1])
+    if (seen) view.pose([player(view)],275)
+    for (const [t,x,y] of [[0,-.045,.098],[100,0,.151],[185,.009,.194],
+        [275,0,.218],[335,-.026,.2],[535,-.14,.224]]) observe(t,y,x)
+    ref.flush(900)
+    assert.deepEqual(kinds(),seen ? ['count'] : [])
+    if (seen) {
+      assert.equal(events[0].part,'head')
+      assert.equal(events[0].effect,null)
+    }
+  }
+})
+
+test('two shrinking low bounces agree unless another view sees a kick clear of support', () => {
+  for (const saved of [false,true]) {
+    const {ref,views,observe,kinds} = round(saved ? [1,1,1] : [1,1])
+    for (const [i,view] of views.entries()) {
+      const kick = i === 2
+      view.floor.remember({x:.5,y:.86,r:.022,time:0})
+      if (kick) {
+        const person = player(view)
+        person.landmarks[27].y = .778
+        person.landmarks[31].y = .778
+        view.pose([person],160)
+      }
+      for (const [j,dy] of [.198,.099,0,.033,kick ? .074 : .05].entries()) {
+        const x = kick ? -.045 : i === 1 ? .05*Math.abs(j-2) : 0
+        observe(j*80,(kick ? .778 : .86)-dy,x,j===2,i)
+      }
+    }
+    ref.flush(660)
+    assert.deepEqual(kinds(),saved ? ['count'] : ['floor'])
+  }
+})
+
+test('a fresh fast top exit protects a header from a resting patch on another phone', () => {
+  for (const t of [450,950]) {
+    const {ref,views:[front,side],observe,kinds} = round([1,1])
+    for (const [j,y] of [.36,.24,.135,.03].entries()) observe(80*j,y)
+    assert.equal(front.exitedHigh(t),t === 450)
+    ref.queue(side,{time:t,kind:'floor',resting:true})
+    ref.flush(t+550)
+    assert.deepEqual(kinds(),t === 450 ? [] : ['floor'])
+  }
+})
+
+test('a rapidly growing ball plunging past the lens needs a sustained loss', () => {
+  for (const approach of [true,false]) {
+    const floor = new Floor()
+    for (const [i,y] of [.07,.215,.625].entries()) {
+      floor.observe({x:.68,y,r:approach ? [.074,.097,.137][i] : .074,confidence:.85},i*100)
+    }
+    assert.equal(floor.observe(null,400),null)
+    const drop = floor.observe(null,810)
+    if (approach) assert.deepEqual(drop,{time:200,lost:true,obscured:true})
+    else assert.equal(drop,null)
+  }
+})
+
+test('a far vertical bounce can finish above a foreground shoe without ending a measured kick', () => {
+  for (const kick of [false,true]) {
+    const {ref,views:[view],observe,kinds} = round([1])
+    view.floor.remember({x:.5,y:.83,r:.022,time:0})
+    if (kick) view.pose([player(view)],200)
+    for (const [i,y] of [.42,.5,.68,.67,.61].entries()) observe(i*100,y,.045,i===2)
+    ref.flush(770)
+    assert.deepEqual(kinds(),[kick ? 'count' : 'floor'])
+  }
+})
+
+test('a foreground ball covering a distant torso needs a second angle before overriding the same ID', () => {
+  const {ref,views:[front,side]}=round([1,1])
+  function touch(time,x,r,part) {
+    return {time,id:1,ball:{x,r},radius:r,part,scale:.16,measured:true}
+  }
+  ref.lastPlayer.set(front,touch(100,.42,.032,'body'))
+  ref.lastPlayer.set(side,touch(100,.8,.024,'player'))
+  const current=new Map([[front,touch(800,.54,.017,'foot')]])
+  assert.equal(ref.depthPass(current),false)
+  current.set(side,touch(800,.27,.024,'foot'))
+  assert.equal(ref.depthPass(current),true)
+  current.get(front).radius=.03
+  assert.equal(ref.depthPass(current),false)
 })
 
 test('solo mode counts successive touches despite missing poses', () => {

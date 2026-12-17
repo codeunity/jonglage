@@ -19,6 +19,9 @@ Open [the scoreboard](http://localhost:4173/). The laptop endpoint listens on lo
 - Enable a camera and keep the players, ball and floor in view. Toss the ball or lift it with a foot to begin.
 - **Team** counts a touch when the player changes. **Solo** counts each legal touch.
 - Floor and hand calls save the score and reset the round. Use **Undo** to correct a mistaken call. A late roll-in can reset silently. Automatic floor sounds have a 5-second cooldown, extended to 15 seconds for rounds without a point.
+- After three seconds without confirmed ball motion in any camera, Jonglage saves the round silently. A countdown appears during the last two seconds. Frozen blue patches and single-frame sightings do not keep a round alive. The timer pauses if every camera stops sending frames. A manual start or an undo needs fresh ball motion before the timer can start again.
+- **Reset round** saves the full score immediately. **Undo reset** restores it until the next round starts. A ball held after an incoming pass can trigger a hand call. A pickup after a longer interruption can end play quietly.
+- For hands-free resets, choose **Voice reset → Enable microphone** on the laptop. Once it says **Listening**, anyone can say “reset” during play. No voice training is needed. A double chime confirms the reset through the selected speaker unless muted. Preview it in **Sounds**. Similar words can trigger a reset. Choose **Undo reset** before the next rally to restore the score. Click **Listening** or hide the tab to stop the microphone.
 - Scores use the recorded German voice. Open **Sounds** to test a score, choose a speaker or select a hand call. Each groin hit plays one of four reactions at random.
 
 | Key | Action |
@@ -26,6 +29,7 @@ Open [the scoreboard](http://localhost:4173/). The laptop endpoint listens on lo
 | M | Toggle game audio |
 | + / − | Correct the score |
 | F / H | Call a drop or hand touch |
+| R | Save and reset the current round |
 | Space | Pause, resume, finish or save, as shown on the scoreboard |
 
 ## Add phones
@@ -50,15 +54,21 @@ The live 3D view buffers an additional 95–210 ms beyond estimated delivery tim
 
 Leave the cameras still and play normally. A few passes in different directions and at different heights help more than repeated bounces in one place. Each phone learns its position relative to the reference camera independently. Look below the 3D view to see which phones have calibrated, how many paired sightings they used and the estimated timing adjustment in milliseconds. **Triangulated** marks a ball position supported by intersecting camera rays. A phone can still contribute via floor alignment while it learns.
 
+The recording header shows how many cameras share the room map. **Floor only** means the phone can help place players while Jonglage learns the camera geometry needed to estimate the ball's depth. In review, a late phone observation can refine the position at its original capture time. This does not move the live ball backwards or change a score.
+
 The laptop uses a background worker to compare the ball's vertical motion across cameras and check for a residual timing offset of up to 300 ms. It pairs measured image coordinates, estimates the phone's 3D position, yaw, pitch, roll and relative focal length, then checks the result against sightings excluded from the fit. The solver needs at least 24 pairs spread over 2.1 seconds and two consistent solutions with fresh observations. Frozen frames, small movements in one direction, occlusions and nearly parallel views can prevent a reliable solution. A rotation resets the camera. Persistent disagreement discards a stale solution and starts learning again.
 
 This follows the idea of using the ball as a moving calibration target in [Miyata et al.](https://openaccess.thecvf.com/content_cvpr_2017_workshops/w2/papers/Miyata_Ball_3D_Trajectory_CVPR_2017_paper.pdf). Jonglage estimates scale from the ball's apparent radius and assumes a centred lens with an approximate reference field of view. Lens distortion and absolute scale remain uncertain. The timing adjustment applies to matching ball observations only. It never rewrites the clocks used by the referee. The worker receives numeric observations and keeps no images.
 
 ### Reading a reconstruction
 
+Open **3D view & replay → Tracking quality** to check measured, estimated and missing ball positions, the average number of active players and the point, repeat and unclear calls. The live figures cover the recent buffer. Saved views use the whole replay. [Compare two builds on the same log](docs/tracking.md) for a timing-based touch check, player stability and ball motion measurements.
+
 A dashed ring marks an estimated ball. The live view can follow a short gap for up to 180 ms using recent measured motion. Replay can also fit a short arc through a gap of up to 330 ms when the approach and departure agree. A phone with uncertain depth can supply a direction when the ball is hidden from the laptop. Display estimates never award points, reset a rally or train camera alignment. When players overlap, a faded figure can stay visible for up to 3.5 seconds while the nearer player blocks the view.
 
-Recording a video also keeps a separate 3D replay per angle and a tracking log in this tab until the next recording or reload. The video downloads automatically. To save the log, reopen **Record** and choose **Save tracking log**. The optional JSON Lines file includes player poses, shirt color samples, ball observations, scoring decisions and score changes. Treat it as private. Subtract the first row's `at` from timestamps for milliseconds since recording started. Camera rows identify the view and its dimensions. Input rows carry the original capture `time` and laptop processing time `at`.
+Recording keeps a separate 3D replay per angle and a tracking log in this tab until the next recording or reload. Click **Stop** to download the video. A safety timer stops recording and downloads it after **15 minutes**. To save the log, reopen **Record** and choose **Save tracking log**. The optional JSON Lines file includes player poses, shirt color samples, ball observations, scoring decisions and score changes. Treat it as private. Subtract the first row's `at` from timestamps for milliseconds since recording started. Camera rows identify the view and its dimensions. Input rows carry the original capture `time` and laptop processing time `at`.
+
+The log and video share a start timestamp. The log includes camera alignment changes and periodic calibration details, direct triangulations, delayed stereo matches and the source of each reset. Save both files to distinguish a missed sighting from a late packet or an incorrect decision.
 
 Place the laptop far enough back to leave visible floor under the closest player's shoes and space above high arcs. Place a phone roughly a quarter turn around the group, looking across the playing area. A diagonal view can separate players who overlap in front of the laptop. Both screens give guidance for cropping, sideways views and obstructions. Start with a clear view of several standing players.
 
@@ -92,6 +102,6 @@ Copy-Item -LiteralPath tracker/target/wasm32-unknown-unknown/release/tracker.was
 
 ## Data and assets
 
-Camera analysis runs locally. Phones send tracking data and previews to the laptop. History and preferences stay in the browser. Recording is optional and saves a silent video locally. Get everyone’s permission before recording. Some browsers require microphone permission to list speakers. The app closes the microphone immediately after access is granted.
+Camera analysis runs locally. Phones send tracking data and previews to the laptop. History and preferences stay in the browser. Recording is optional and saves a silent video locally. Get everyone’s permission before recording. Some browsers need microphone permission to list speakers. Jonglage closes that stream immediately. Voice reset uses a separate microphone stream while enabled. The [local keyword detector](public/voice/NOTICE.txt) loads on demand. No audio or voice profiles are saved or uploaded.
 
 See [audio credits](public/audio/credits.txt), [voice notes](public/audio/voice-notes.txt) and [MediaPipe notices](public/mediapipe/NOTICE.txt). Redistribution rights for some audio excerpts are unverified.

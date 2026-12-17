@@ -1,5 +1,5 @@
-import { calibrate } from './calibrate.js'
+import { calibrationReport } from './calibrate.js'
 
 self.onmessage=({data:{id,a,b}})=>{
-  self.postMessage({id,fit:calibrate(a,b)})
+  self.postMessage({id,...calibrationReport(a,b)})
 }
