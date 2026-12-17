@@ -8,23 +8,23 @@ Each stand prints in one piece, flat side down. No fasteners, supports, assembly
 
 | Device in landscape | Total thickness at the lower edge | File |
 |---|---|---|
-| Galaxy Tab S9 FE 10.9″, bare | 6.5 mm | [tab-s9-fe.3mf](3mf/tab-s9-fe.3mf) |
-| Same tablet in a thin, flat case | 8.5–9.0 mm | [tab-s9-fe-9mm.3mf](3mf/tab-s9-fe-9mm.3mf) |
-| Same tablet in a thicker, flat case | 10.5–11.0 mm | [tab-s9-fe-11mm.3mf](3mf/tab-s9-fe-11mm.3mf) |
+| Galaxy Tab S9 FE 10.9″, bare or in a flat case | 6.5–11 mm | [tablet-universal.3mf](3mf/tablet-universal.3mf) |
 | Offset phone stand with placement arrows | 7–15 mm | [phone.3mf](3mf/phone.3mf) |
 
-The [Samsung Galaxy Tab S9 FE Wi-Fi specifications](https://www.samsung.com/uk/business/tablets/galaxy-tab-s/galaxy-tab-s9-fe-wifi-silver-128gb-sm-x510nzsaeub/) give 254.3 × 165.8 × 6.5 mm and 523 g. This is the standard FE. The FE+ is outside the design. Remove the S Pen and any folding cover before seating. Measure both contact areas including any raised case lips. For thicknesses outside these fits, remove the case and use the bare design or generate a measured variant. Keep scale at 100%.
+The [Samsung Galaxy Tab S9 FE Wi-Fi specifications](https://www.samsung.com/uk/business/tablets/galaxy-tab-s/galaxy-tab-s9-fe-wifi-silver-128gb-sm-x510nzsaeub/) give 254.3 × 165.8 × 6.5 mm and 523 g. This is the standard FE. The FE+ is outside the design. Remove the S Pen and any folding cover before seating. Measure both contact areas including any raised case lips. If the total thickness is above 11 mm, remove the case. The same print accepts the bare tablet. Keep scale at 100%.
 
 ## Tablet
+
+Print **one** [tablet-universal.3mf](3mf/tablet-universal.3mf) at 100%. The 139 × 110 × 119 mm stand needs no inserts. Each pair of tapered grooves accepts different thicknesses. The bare tablet settles farther in. A case brings the edge higher up the same ramp. Across the sampled fits the tilt differed by up to 1.2° from the marking.
 
 ![Tablet stand in landscape](images/seated.png)
 
 1. Select the same number on both rails. The two arrowheads point at the mouths of the grooves. The numbers give nominal tilt from vertical. The 10° groove is nearest the tall supports.
 2. Hold the tablet at that angle, resting its face lightly against both rounded backrests. Slide its bottom edge down along the tilt into the recesses **under the two matching hooks**. Stop if it catches. Never push straight down or bend the hooks.
-3. The lower edge should rest on both sloped floors. The hooks overlap the face by about 14 mm along the tilt and may cover a little of the display. They can catch an outward slip without continuously squeezing the glass. Check that the device sits level, the buttons are free and the backrests avoid the camera. Lift along the same tilt to remove it.
+3. Let the lower edge settle between each hook and its opposing ramp. A gap at the bottom of the V is expected. Both sides of the groove bear against the lower edge. The hooks may cover a little of the display. Check that the device sits level, the buttons are free and the backrests avoid the camera. Lift along the same tilt to remove it.
 4. For a downward shot put the rear cameras on the side touching the tall supports. Turn the device over so the screen touches the supports for upward shots. Keep the lens high and check the actual recording for the base or table.
 
-The taller braced supports take the main reaction above the tablet midpoint. Each rail is 22 mm wide. The narrowest nominal opening leaves 1 mm total clearance at the named thickness. Printed tolerances, a rounded case edge or a flexible cover can change the fit. First try a similarly sized dummy over a padded area. Support the actual tablet with both hands until you have checked the fit. Stop for rocking, cracks, peeling layers, snagging, or sharp pressure on glass. The stand has no side lock and can release a device if it is knocked or pulled. No physical load test or safety rating.
+The taller braced supports take the main reaction above the tablet midpoint. Each rail is 22 mm wide. The model assumes a uniformly thick, rigid tablet or case. Avoid folded flaps, uneven bumpers, raised screen protectors at the contact points and soft covers that can deform or get stuck. Printed tolerances, a rounded case edge or a flexible cover can change the fit. First try a similarly sized dummy over a padded area. Support the actual tablet with both hands until you have checked the fit. Stop for rocking, cracks, peeling layers, snagging, or sharp pressure on glass. The stand has no side lock and can release a device if it is knocked or pulled. No physical load test or safety rating.
 
 ## Phone
 
@@ -51,4 +51,4 @@ Use **Druckplatte slicen** and check **Vorschau** for continuous walls and clean
 
 ## Rebuild
 
-Run `npm ci` in this folder with Node 24. `npm test` checks the CAD and compares the committed meshes against it. `npm run build` regenerates files, reports, renderings and the local interactive guide. The thickness parameters in `build.mjs` are in mm. Keep 6.5 first for the guide. Add a measured value between 6.5 and 12 to generate another fit. Stop if any geometry check fails. The renders show the bare design.
+Run `npm ci` in this folder with Node 24. `npm test` checks the CAD and compares the committed meshes against it. `npm run build` regenerates files, reports, renderings and the local interactive guide. The nominal angles and groove dimensions are in `tablet.mjs`. The guide illustrates seating with a 1.5 mm corner radius. Stop if any geometry check fails.

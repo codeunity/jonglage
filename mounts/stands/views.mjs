@@ -1,11 +1,11 @@
-import {tablet} from './tablet.mjs';
+import {tablet,seat} from './tablet.mjs';
 import {M,C} from './common.mjs';
 import {render} from './illustrate.mjs';
 import {parts} from './phone.mjs';
 const m=tablet(),body=m.part.solid,teal='137f79';
 render('tablet',[[body,teal]],[-.73,-1,.88],900,700,.08,25);
 render('phone',[[parts[0].solid,teal]],[-.28,-.48,1.1],840,660,.08,25);
-const p=m.slots[2];
+const p=seat(m.slots[2],6.5);
 const panel=(t,x,r,w,h)=>p.orient(C.square([w-2*r,h-2*r],true).offset(r,'Round',2,48).extrude(t).rotate([0,90,0]).translate([x,82.9,0])).rotate([90,0,0]);
 const glass=panel(.24,-6.53,7,253.6,165.4),screen=panel(.15,-6.58,4,235,147);
 render('seated',[[body,teal],[panel(6.5,-6.5,7.3,254.3,165.8),'b4c6cf'],[glass,'162736'],[screen,'375077']],[-.54,-1,.32],1000,720,.06,25);
