@@ -1,0 +1,4 @@
+Jonglage uses the [MediaPipe 0.10.32 native runtime](https://pypi.org/project/mediapipe/0.10.32/) by the MediaPipe Authors under the [Apache License 2.0](../public/mediapipe/LICENSE.txt).
+The Windows x64 build extracts the unmodified `mediapipe/tasks/c/libmediapipe.dll` from Google's distribution. The build verifies the wheel's SHA-256 and caches it in `%LOCALAPPDATA%\Jonglage\runtime`. No Python installation is required.
+
+The [C API](https://github.com/google-ai-edge/mediapipe/tree/v0.10.32/mediapipe/tasks/c) runs the existing [Pose Landmarker Lite model](../public/mediapipe/NOTICE.txt). The Rust executable embeds the model. For distribution, copy `libmediapipe.dll` from this crate's build output alongside the executable, together with this notice, the model notice and the Apache license.

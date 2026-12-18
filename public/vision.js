@@ -26,6 +26,11 @@ function hueDistance(a, b) {
   return Math.min(difference, 360 - difference)
 }
 
+function plausibleStep(a,b,aspect) {
+  const radius = Math.max(a.r,b.r)*aspect
+  return Math.hypot((b.x-a.x)*aspect,b.y-a.y) <= radius*(2.5+.121*(b.time-a.time))
+}
+
 export class Tracker {
   constructor(initialHue = 191) {
     this.canvas = document.createElement('canvas')
@@ -45,7 +50,7 @@ export class Tracker {
     if (!keepTarget) {
       this.last = null
       this.patches = []
-      this.patch = null
+      this.candidates = []
       this.initialHue ??= this.color?.hue
       if (this.color) this.color.hue = this.initialHue
     }
@@ -60,38 +65,53 @@ export class Tracker {
     this.lastHit = -Infinity
   }
 
-  // A tiny blue light can outscore the moving ball for minutes. Learn
-  // repeated small, fixed silhouettes independently of pixel-level noise.
-  // Exclude the component, not a crop, so a larger ball can pass over it.
+  // Screen reflections and blue windows can hold the lock indefinitely.
+  // Remember several locations because a camera may alternate between them.
+  // Limit each exclusion to the observed size plus a margin for blur.
   learn(ball,pixels) {
     const {x,y,r,time} = ball
     const edge = Math.max(this.canvas.width,this.canvas.height)
     const n = (Math.floor(y)*this.canvas.width+Math.floor(x))*4
     const red=pixels[n],green=pixels[n+1],blue=pixels[n+2]
     const angle=blue>green && green>red ? hue(red,green,blue,blue,blue-red) : 0
-    if (r <= edge*.017) {
-      const prev = this.patch
-      if (!prev || time-prev.time>240 || Math.hypot(x-prev.x,y-prev.y)>5) {
-        this.patch = {x,y,time,start:time,n:1,min:r,max:r,blue:0}
-      } else {
-        prev.time = time
-        prev.max=Math.max(prev.max,r)
-        prev.min=Math.min(prev.min,r)
-        // Emissive blue and small, desaturated reflections can both
-        // shimmer. A parked cyan ball is usually darker or more saturated.
-        if (angle>Math.max(211,this.initialHue+10) && (blue>110 || red>blue*.15)) prev.blue++
-        // A resting ball retains its silhouette. A tiny screen highlight
-        // flickers and changes size without leaving the same few pixels.
-        if (++prev.n>=7 && time-prev.start>=520 && prev.max-prev.min>=.75 && prev.blue>=prev.n*.45) {
-          this.patches.push({x:prev.x,y:prev.y,until:time+60000})
-          if (this.patches.length>MAX_PATCHES) this.patches.shift()
-          this.patch = null
-          this.last = null
-          return false
-        }
+    if (r <= edge*.03) {
+      this.candidates = this.candidates.filter(p => time-p.time <= 600)
+      let patch = this.candidates.find(p => (x-p.x)**2+(y-p.y)**2 < 16)
+      if (!patch) {
+        patch = {x,y,start:time,n:0,min:r,max:r,backgroundVotes:0,returns:0}
+        this.candidates.push(patch)
+        if (this.candidates.length > MAX_PATCHES*2) this.candidates.shift()
       }
-    } else this.patch = null
+      if (this.last && patch.n && patch.time !== this.last.time &&
+          Math.hypot(x-this.last.x,y-this.last.y) > 2*Math.max(r,this.last.r)) {
+        patch.returns++
+        // A genuine kick can retrace the same path once.
+        if (patch.returns >= 2) this.last = null
+      }
+      patch.n++
+      patch.time = time
+      patch.max = Math.max(patch.max,r)
+      patch.min = Math.min(patch.min,r)
+      // Stationarity alone is normal for a parked ball. Require a cool
+      // reflection or repeated switches back to the same small target.
+      const screen = angle > 211 && (blue > 110 || red > blue*.15)
+      const reflection = angle > 0 && blue > 80 && red > blue*(angle > 204 ? .15 : .3)
+      if (screen || reflection) patch.backgroundVotes++
+      const shimmer = patch.max <= edge*.017 && patch.max-patch.min >= .75
+      if (patch.n >= 7 && time-patch.start >= (shimmer ? 520 : 900) &&
+          (patch.backgroundVotes >= patch.n*.5 || patch.returns >= 5)) {
+        this.patches.push({x:patch.x,y:patch.y,limit:patch.max*1.35,until:time+60000})
+        if (this.patches.length > MAX_PATCHES) this.patches.shift()
+        this.candidates.splice(this.candidates.indexOf(patch),1)
+        this.last = null
+        this.reset(true)
+        return false
+      }
+    }
 
+    // The pixel search has extra reach for motion blur. Do not feed a
+    // jump between unrelated patches into the reversal or colour history.
+    if (this.last && !plausibleStep(this.last,ball,1)) this.last = null
     // White balance can shift a phone's cyan ball towards blue. Adapt
     // slowly and only on a moving, already locked, saturated target.
     const prev = this.last
@@ -107,8 +127,8 @@ export class Tracker {
 
   frame(video) {
     if (!video || video.readyState < 2) return null
-    const width = video.videoWidth ?? video.width
-    const height = video.videoHeight ?? video.height
+    const width = video.videoWidth ?? video.displayWidth ?? video.width
+    const height = video.videoHeight ?? video.displayHeight ?? video.height
     if (!width || !height) return null
     const scale = Math.min(1, FRAME_EDGE / Math.max(width, height))
     const w = Math.max(1,Math.round(width * scale))
@@ -128,7 +148,7 @@ export class Tracker {
         if (this.persistence) ages.set(this.persistence)
         this.rgba = new Uint8Array(memory.buffer,address,w*h*4)
         this.result = new Float64Array(memory.buffer,result(),6)
-        this.exclusions = new Float64Array(memory.buffer,this.wasm.exclusions(),MAX_PATCHES*2)
+        this.exclusions = new Float64Array(memory.buffer,this.wasm.exclusion_regions(),MAX_PATCHES*3)
         this.persistence = ages
         this.mask = this.strong = this.queue = null
       } catch {
@@ -230,7 +250,7 @@ export class Tracker {
           (fill > .96 && size > 32) || Math.max(w, h) > Math.min(width, height) * .32) continue
       const x = (left + right + 1) / 2, y = (top + bottom + 1) / 2
       const r = (w + h) / 4
-      if (r<=.019*Math.max(width,height) && this.patches.some(p=>(x-p.x)**2+(y-p.y)**2<49)) continue
+      if (this.patches.some(p=>r<=p.limit && (x-p.x)**2+(y-p.y)**2<49)) continue
       // A tiny saturated fold on dark socks can resemble the core of a ball.
       if (!last && mask === this.strong && pixels[(Math.floor(y)*width+Math.floor(x))*4+2] < 70) continue
       const nearLast = last && Math.hypot(x - last.x, y - last.y) < last.r * 1.5
@@ -327,8 +347,9 @@ export class Tracker {
       try {
         this.rgba.set(pixels)
         for (let i=0;i<this.patches.length;i++) {
-          this.exclusions[i*2]=this.patches[i].x
-          this.exclusions[i*2+1]=this.patches[i].y
+          this.exclusions[i*3]=this.patches[i].x
+          this.exclusions[i*3+1]=this.patches[i].y
+          this.exclusions[i*3+2]=this.patches[i].limit
         }
         if (!this.wasm.detect(color.hue,color.tolerance,color.saturation,color.core,
           last?.x ?? 0,last?.y ?? 0,last?.r ?? 0,!!last?.stationary,this.vx*dt,this.vy*dt,dt,
@@ -402,8 +423,7 @@ export function tossTime(samples, earliest, aspect = 1) {
     const dt = b.time - a.time
     if (a.time < earliest || end.time-a.time > 900 || dt > 215) break
     if (Math.min(a.r,b.r) < .57 * Math.max(a.r,b.r)) break
-    const radius = Math.max(a.r,b.r)*aspect
-    if (Math.hypot((b.x-a.x)*aspect,b.y-a.y) > radius*(2.5+.121*dt)) break
+    if (!plausibleStep(a,b,aspect)) break
     first--
   }
   if (samples.length-first < 4) return null

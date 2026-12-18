@@ -4,6 +4,10 @@ version = "1.0.0"
 edition = "2024"
 publish = false
 
+[features]
+default = ["desktop"]
+desktop = ["dep:eframe", "dep:rodio", "dep:cpal", "dep:image", "dep:tracker", "dep:zip", "dep:jonglage-pose", "dep:flate2", "dep:ab_glyph", "dep:resvg", "dep:woff2-patched"]
+
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 axum-server = { version = "0.9", features = ["tls-rustls-ring"] }
@@ -12,11 +16,27 @@ getrandom = "0.4"
 if-addrs = "0.16"
 qrcode = { version = "0.15", default-features = false, features = ["std", "svg"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 time = "0.3"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["io"] }
+wtransport = "0.7.2"
+eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "x11"], optional = true }
+rodio = { version = "0.20.1", default-features = false, features = ["mp3"], optional = true }
+cpal = { version = "0.15", optional = true }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"], optional = true }
+resvg = { version = "0.51", default-features = false, optional = true }
+woff2-patched = { version = "0.4", optional = true }
+tracker = { path = "tracker", optional = true }
+jonglage-pose = { path = "pose", optional = true }
+ab_glyph = { version = "0.2", optional = true }
+flate2 = { version = "1", optional = true }
+zip = { version = "2.4", default-features = false, optional = true }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
 
 [profile.release]
 strip = "symbols"

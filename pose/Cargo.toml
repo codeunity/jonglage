@@ -1,0 +1,12 @@
+[package]
+name = "jonglage-pose"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+libloading = "0.8"
+
+[build-dependencies]
+sha2 = "0.11"
+zip = { version = "2.4", default-features = false, features = ["deflate"] }

@@ -179,14 +179,9 @@ body.focus #score.wide{font-size:min(18cqw,38vh)}
 #record i{width:16px;height:16px}
 #record.recording{background:#5b2029;color:#fff;border-color:#e87982}
 #record.recording i{color:#ff737a}
-#voice{gap:6px}
-#voice[aria-pressed=true]{color:#ffb780;background:#ff760d1a}
-#voicePanel{max-height:92dvh;overflow:auto}
-#voiceStart{margin:20px auto 0}
-#voiceStatus{color:#ffb780}
-#voiceStatus:empty{display:none}
-@media(max-width:850px){#voice span{display:none}}
 #recordStart,#saveTracking{margin:18px auto 0}
+.includeTracking{display:flex;align-items:flex-start;gap:10px;margin-top:18px;font-size:15px;font-weight:700;cursor:pointer}
+.includeTracking input{flex:none;width:18px;height:18px;margin:1px 0;accent-color:var(--accent)}
 #effects{color:white;gap:7px}
 #effects i{color:var(--accent)}
 #soundPanel{width:min(558px,94vw);padding:24px;max-height:92dvh;overflow:auto}
@@ -201,16 +196,16 @@ body.focus #score.wide{font-size:min(18cqw,38vh)}
 .speakerAccess{display:flex;gap:12px;align-items:center}
 .speakerAccess:not(:has(small:empty+button[hidden])){margin-top:8px}
 #speakerNote{font-size:12px;line-height:1.4;margin-right:auto}
-#moreSpeakers,#compareGroin{white-space:nowrap;gap:6px;padding:7px 9px;color:#ffaf70;font-size:13px}
+#moreSpeakers,#compareGroin,#randomGroin{white-space:nowrap;gap:6px;padding:7px 9px;color:#ffaf70;font-size:13px}
+#randomGroin{margin:6px 6px 0 auto}
 #compareGroin{background:none;border-color:transparent;margin-top:6px}
 #compareGroin:hover{background:#ff760d16}
 #compareGroin i{width:14px;height:14px}
 .soundChoices,.soundGrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
-.soundGrid{grid-template-columns:repeat(2,minmax(0,1fr))}
 #groinOptions{grid-template-columns:repeat(4,minmax(0,1fr))}
 .soundChoices button{flex-direction:column;gap:5px;padding:12px 4px;font-size:14px}
 .soundChoices i{--icon:url(/icons/play.svg);width:18px;height:18px;margin-bottom:3px}
-.soundChoices [aria-pressed=true]{border-color:var(--accent);background:#ff760d16}
+.soundChoices [aria-pressed=true],#randomGroin[aria-pressed=true]{border-color:var(--accent);background:#ff760d16}
 .soundChoices [aria-pressed=true] i{--icon:url(/icons/check.svg);color:#ff923f}
 #soundPanel button.playing{background:#472913;color:#ffb379;border-color:#ff994b}
 #soundPanel .playing i{--icon:url(/icons/audio-lines.svg)!important}

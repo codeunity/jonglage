@@ -2,13 +2,15 @@
 
 use serde::{Deserialize, Serialize};
 
+mod wire;
+
 const MAX_SAFE_INT: u64 = (1 << 53) - 1;
 
 pub fn fraction(x: f64) -> bool {
     (0.0..=1.0).contains(&x)
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Command {
     Recording { active: bool },
@@ -16,7 +18,7 @@ pub enum Command {
     Sample { id: String, x: f64, y: f64 },
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(
     tag = "type",
     rename_all = "camelCase",
@@ -48,7 +50,7 @@ pub enum Observation {
     },
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
     Loading,
@@ -57,50 +59,76 @@ pub enum Status {
     Stopped,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Stamp {
-    width: u16,
-    height: u16,
-    captured_at: f64,
-    epoch: u64,
+    pub width: u16,
+    pub height: u16,
+    pub captured_at: f64,
+    pub epoch: u64,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Stats {
-    wasm: bool,
-    frame_ms: f64,
-    pose_ms: f64,
-    fps: f64,
-    pose_fps: f64,
+    pub wasm: bool,
+    pub frame_ms: f64,
+    pub pose_ms: f64,
+    pub fps: f64,
+    pub pose_fps: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_age_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_time_available: Option<bool>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Ball {
-    x: f64,
-    y: f64,
-    r: f64,
-    confidence: f64,
-    hit: bool,
-    hit_time: Option<f64>,
+    pub x: f64,
+    pub y: f64,
+    pub r: f64,
+    pub confidence: f64,
+    pub hit: bool,
+    pub hit_time: Option<f64>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Player {
-    id: i64,
-    shirt: Option<[f64; 3]>,
-    landmarks: Vec<Point>,
+    pub id: i64,
+    pub shirt: Option<[f64; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub appearance: Option<Appearance>,
+    pub landmarks: Vec<Point>,
 }
 
-#[derive(Deserialize, Serialize)]
-struct Point {
-    x: f64,
-    y: f64,
-    visibility: f64,
+// Display hints only. Each is optional for older clients and obscured limbs.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Appearance {
     #[serde(skip_serializing_if = "Option::is_none")]
-    z: Option<f64>,
+    pub shirt: Option<[u8; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pants: Option<[u8; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shoes: Option<[u8; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub long_sleeves: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub long_pants: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<f64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Point {
+    pub x: f64,
+    pub y: f64,
+    pub visibility: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub z: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -134,16 +162,19 @@ impl Timeline {
                 stats,
             } => {
                 if let Some(ball) = result
-                    && ![ball.x, ball.y, ball.r, ball.confidence]
+                    && (![ball.x, ball.y, ball.r, ball.confidence]
                         .into_iter()
                         .all(fraction)
+                        || ball.hit_time.is_some_and(|t| !t.is_finite()))
                 {
                     return Err(());
                 }
                 if let Some(s) = stats
-                    && ![s.frame_ms, s.pose_ms, s.fps, s.pose_fps]
-                        .iter()
-                        .all(|n| (0.0..=10_000.0).contains(n))
+                    && (![s.frame_ms, s.pose_ms, s.fps, s.pose_fps]
+                        .into_iter()
+                        .chain(s.send_age_ms)
+                        .all(|n| (0.0..=10_000.0).contains(&n))
+                        || s.capture_time_available.is_some() != s.send_age_ms.is_some())
                 {
                     return Err(());
                 }
@@ -162,6 +193,10 @@ impl Timeline {
                         .is_some_and(|rgb| !rgb.iter().all(|v| (0.0..=255.0).contains(v)))
                     {
                         player.shirt = None;
+                    }
+                    if let Some(a) = &mut player.appearance {
+                        a.build = a.build.filter(|v| (0.82..=1.2).contains(v));
+                        a.height = a.height.filter(|v| (0.9..=1.1).contains(v));
                     }
                     for p in &player.landmarks {
                         if ![p.x, p.y, p.visibility].into_iter().all(fraction)
@@ -182,7 +217,10 @@ impl Timeline {
         {
             return Err(());
         }
-        if stamp.epoch < self.epoch || !(-500.0..=1500.0).contains(&(now - stamp.captured_at)) {
+        // Match the scoreboard's acceptance window. A late observation
+        // shouldn't evict useful work or advance the orientation epoch.
+        let deadline = if pose { 800.0 } else { 500.0 };
+        if stamp.epoch < self.epoch || !(-180.0..=deadline).contains(&(now - stamp.captured_at)) {
             return Ok(false);
         }
         if stamp.epoch > self.epoch {
@@ -256,6 +294,24 @@ mod tests {
         assert!(report["result"].get("nickname").is_none());
         assert_eq!(report["stats"]["frameMs"], 6.2);
         assert_eq!(report["stats"]["wasm"], true);
+    }
+
+    #[test]
+    fn relay_only_bounded_clothing_hints() {
+        let mut raw = json!({"type":"pose","width":640,"height":480,"epoch":1,"capturedAt":3900,
+            "players":[{"id":2,"landmarks":vec![json!({"x":0.3,"y":0.9,"visibility":1});33],
+                "appearance":{"shirt":[18,55,47],"pants":[190,153,109],"shoes":[0,0,0],
+                "longSleeves":false,"longPants":true,"build":1.12,"height":20,"extra":true}}]});
+        let mut pose: Observation = serde_json::from_value(raw.clone()).unwrap();
+        assert!(Timeline::default().accept(&mut pose, 4000.0).unwrap());
+        let report = serde_json::to_value(pose).unwrap();
+        assert_eq!(
+            report["players"][0]["appearance"],
+            json!({"shirt":[18,55,47],"pants":[190,153,109],"shoes":[0,0,0],
+                "longSleeves":false,"longPants":true,"build":1.12})
+        );
+        raw["players"][0]["appearance"]["pants"] = json!([256, 1, 2]);
+        assert!(serde_json::from_value::<Observation>(raw).is_err());
     }
 
     #[test]

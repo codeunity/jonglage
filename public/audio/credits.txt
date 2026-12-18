@@ -25,9 +25,6 @@ groin-oof.mp3 — Oof!
 
 Other game effects
 
-reset.mp3
-  Original synthesized two-note chime for voice reset confirmation.
-
 The following two mixes use CC0 1.0 samples. The sources are credited
 below for reference. Each mix combines trimmed, pitch-adjusted and
 level-matched clips for playback in the game.

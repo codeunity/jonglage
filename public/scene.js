@@ -1,4 +1,62 @@
 import { ballStep } from './playback.js'
+import { drawOffice, officeCoordinates } from './office.js'
+
+// Old recordings can keep one profile per local ID, or a few timed changes
+// if the tracker reused that ID. A new measured pose always takes priority.
+export function outfitAt(person,t,outfits) {
+  const saved=outfits?.[person.id]
+  return person.appearance ?? (Array.isArray(saved) ? saved.findLast(s=>s.from<=t) : saved) ?? {}
+}
+
+const factor=(n,lo,hi)=>Number.isFinite(n) ? Math.min(hi,Math.max(lo,n)) : 1
+const origin={x:0,z:0,yaw:0,scale:1}
+const groupTilt=.40
+
+// Pick one orbit for the whole replay from a bounded sample. Seeking,
+// camera handoffs and a player stepping out never rotate the room.
+// Compare the projected space occupied by each pair of standing bodies.
+export function combinedOrbit(frames) {
+  const groups=[]
+  const step=Math.max(1,Math.ceil(frames.length/128))
+  for (let i=0;i<frames.length;i+=step) {
+    const group=[]
+    for (const {k} of frames[i].players) {
+      const l=k[23] ?? k[24],r=k[24] ?? l
+      if (l) group.push([(l[0]+r[0])/2,(l[2]+r[2])/2-3.45])
+    }
+    if (group.length>=2) groups.push(group)
+  }
+  // A live view can open before the first poses arrive.
+  if (!groups.length) return .96
+  const rise=Math.sin(groupTilt),run=Math.cos(groupTilt)
+  let best=Infinity,yaw=.96
+  for (let i=-16;i<=16;i++) {
+    const angle=i*.08,sn=Math.sin(angle),cs=Math.cos(angle)
+    let cost=0
+    for (const group of groups) {
+      const seen=[]
+      for (const [x,z] of group) {
+        const along=x*sn+z*cs,scale=9/Math.max(1,9+along*run)
+        const u=(x*cs-z*sn)*scale,v=along*rise*scale
+        // Penalize clipping even on a narrow canvas.
+        cost+=4*Math.max(0,Math.abs(u)+.28*scale-3.45)
+        cost+=4*Math.max(0,Math.abs(v)+scale-2.35)
+        for (const p of seen) {
+          const w=(p.scale+scale)/2
+          const overlap=Math.max(0,1-Math.abs(p.u-u)/(.55*w))*
+            Math.max(0,1-Math.abs(p.v-v)/(1.75*w))
+          cost+=overlap**2
+        }
+        seen.push({u,v,scale})
+      }
+    }
+    if (cost<best || (cost===best && Math.abs(angle-.32)<Math.abs(yaw-.32))) {
+      best=cost
+      yaw=angle
+    }
+  }
+  return yaw
+}
 
 // The measured ankle sits above the sole. Drawing straight from it to
 // the toe tips even a stationary foot forwards. Settle the sole near the
@@ -27,10 +85,14 @@ function shoePose(ankle,toe,fx,fz) {
 // A small perspective renderer. All points stay in world space until the
 // orbit transform. Tapered shapes and unit gradients keep this usable without WebGL.
 export class Stage {
+  office=true
   constructor(canvas) {
     this.canvas = canvas
     this.ctx = canvas.getContext('2d',{alpha:false})
     this.background = document.createElement('canvas')
+    this.print=new Image()
+    this.print.onload=()=>this.dirty=true
+    this.print.src='/forest.png'
     // Reuse unit-width materials. Each limb gets a transform rather than
     // constructing a new gradient and four colour stops on every refresh.
     const material=([light,base,dark])=>{
@@ -42,9 +104,22 @@ export class Stage {
       return gradient
     }
     this.fabric=material(['#f8fafc','#d2dae2','#8594a4'])
-    this.shorts=material(['#707e8c','#465261','#202d3b'])
-    this.skin=material(['#d0dbe4','#9eafbf','#627385'])
+    this.pants=material(['#707e8c','#465261','#202d3b'])
+    this.skin=material(['#f2d5b9','#d5af92','#a17b65'])
     this.shoe=material(['#bcc8d2','#8394a5','#394958'])
+    // Bound the cache even when a long recording contains many near-matches.
+    const swatches=new Map()
+    this.cloth=(rgb,fallback)=>{
+      if (!Array.isArray(rgb) || rgb.length!==3 || !rgb.every(Number.isFinite)) return fallback
+      const base=rgb.map(v=>Math.max(14,Math.min(248,Math.round(v/4)*4)))
+      const key=base.join(',')
+      if (!swatches.has(key)) {
+        if (swatches.size>=192) swatches.delete(swatches.keys().next().value)
+        const shade=(scale,offset)=>'rgb('+base.map(v=>Math.round(v*scale+offset)).join(',')+')'
+        swatches.set(key,material([shade(1.02,16),shade(.97,3),shade(.62,0)]))
+      }
+      return swatches.get(key)
+    }
     const shell=(light,mid,dark)=>{
       const gradient=this.ctx.createRadialGradient(-.36,-.52,.04,0,0,1.1)
       gradient.addColorStop(0,light)
@@ -52,8 +127,9 @@ export class Stage {
       gradient.addColorStop(1,dark)
       return gradient
     }
-    this.face=shell('#ffffff','#c2d0e0','#788da8')
-    this.crown=shell('#97adc5','#556d88','#314357')
+    this.face=shell('#f7dcc2','#dab597','#af8265')
+    this.crown=shell('#604d41','#403630','#291f1d')
+    this.beanie=shell('#444650','#23242b','#0e1016')
     this.shade=this.ctx.createRadialGradient(0,0,0,0,0,1)
     this.shade.addColorStop(0,'#00040a')
     this.shade.addColorStop(1,'#00040a00')
@@ -65,6 +141,7 @@ export class Stage {
     }
     canvas.onpointermove = e => {
       if (!last || !canvas.hasPointerCapture(e.pointerId)) return
+      this.frameGroup=false
       this.yaw += (last[0]-e.clientX)*.009
       this.tilt = Math.min(1.53,Math.max(.04,this.tilt+(e.clientY-last[1])*.007))
       last = [e.clientX,e.clientY]
@@ -74,20 +151,32 @@ export class Stage {
   }
 
   home(top=false) {
-    this.yaw = top ? 0 : -.39
-    this.tilt = top ? 1.53 : .37
+    this.frameGroup=!top
+    // Fit the long axis of the office across the landscape canvas.
+    this.yaw = top ? (this.room ? this.room.yaw-Math.PI/2 : 0) : .32
+    this.tilt = top ? 1.53 : .295
     this.dirty = true
   }
 
-  draw(frames,index,frame=frames[index]) {
+  draw(frames,index,frame=frames[index],camera=origin,outfits) {
     const canvas = this.canvas
     // Changing the selected source or learning another camera only changes
     // the floor guides. Keep them out of the per-joint rendering loop.
     const combined=!!frame?.fusion
-    if (combined!==this.combined) {
-      this.combined=combined
+    if (combined && this.frameGroup) {
+      this.frameGroup=false
+      this.yaw=combinedOrbit(frames)
+      this.tilt=groupTilt
       this.dirty=true
     }
+    const pose=this.office && camera ? camera : null
+    if (combined!==this.combined || pose!==this.camera) {
+      this.combined=combined
+      this.camera=pose
+      this.room=pose && officeCoordinates(pose)
+      this.dirty=true
+    }
+    const room=this.room
     const w=this.dirty ? canvas.clientWidth : this.w, h=this.dirty ? canvas.clientHeight : this.h
     if (!w || !h) return
     this.w=w
@@ -106,12 +195,20 @@ export class Stage {
     // at the far end. Use a fixed room scale so a missed pose never zooms
     // the whole scene in or out.
     const top=Math.max(0,(rise-.4)/.6)
-    const focusZ=3.45+.75*top
-    const focus=Math.min(w/(7.25+3.45*top),h/(5.1+6.05*top))*9
+    const focusX=(room?.center[0] ?? 0)*top
+    const focusZ=3.45+((room?.center[2] ?? 4.2)-3.45)*top
+    const along=room ? Math.abs(Math.cos(room.yaw-this.yaw)) : 0
+    const across=room ? Math.abs(Math.sin(room.yaw-this.yaw)) : 0
+    const spanX=room ? room.width*along+room.depth*across+1 : 10.7
+    const spanZ=room ? room.width*across+room.depth*along+1.6 : 11.15
+    const focus=Math.min(w/(6.9+(spanX-6.9)*top),h/(4.7+(spanZ-4.7)*top))*9
     const project = ([x,y,z]) => {
+      x-=focusX
       const along=x*sn+(z-focusZ)*cs
       const d=9+along*run-(y-1.08)*rise
-      const scale=focus/Math.max(1,d)
+      // Flatten perspective near Top so a raised desk or a player's head
+      // stays over its footprint even at the edge of the floor plan.
+      const scale=focus/Math.max(1,room ? d+(9-d)*top**3 : d)
       return [w*.5+(x*cs-(z-focusZ)*sn)*scale,h*.5-((y-1.08)*run+along*rise)*scale,scale,d]
     }
     function line(a,b,color,width=1) {
@@ -139,12 +236,14 @@ export class Stage {
       c.fillStyle=bg
       c.fillRect(0,0,w,h)
       c.lineCap='round'
-      for(let i=-16;i<=16;i++) {
+      if (room) {
+        drawOffice(c,project,[focusX-9*sn*run,1.08+9*rise,focusZ-9*cs*run],room,this.print)
+      } else for(let i=-16;i<=16;i++) {
         const ink = i%2 ? '#c1e3ff0b' : '#c1e3ff19'
         line(project([i*.5,0,-4]),project([i*.5,0,12]),ink)
         line(project([-8,0,4+i*.5]),project([8,0,4+i*.5]),ink)
       }
-      if (!combined) {
+      if (!combined && (!room || top>.45)) {
         const camera=project([0,.01,0])
         c.setLineDash([6,7])
         for(const side of [-1,1]) line(camera,project([side*5,0,7]),'#ff95483f',1.3)
@@ -161,7 +260,7 @@ export class Stage {
     if (!frame) return
     // Draw the estimated camera positions and viewing directions on the
     // floor, behind the players. The reference camera defines the origin.
-    if (combined) {
+    if (combined && (!room || top>.45)) {
       c.font='600 11px Mona, Arial, sans-serif'
       c.textBaseline='middle'
       c.textAlign='center'
@@ -184,7 +283,7 @@ export class Stage {
         const side=here[0]<w/2 ? -1 : 1
         const shift=visible && name!==frame.fusion.primary ? side*(width/2+31) : 0
         const left=Math.max(4,Math.min(w-width-4,here[0]+shift-width/2))
-        const y=Math.min(h-25,Math.max(52,here[1]>h-34 ? here[1]-19 : here[1]+18))
+        const y=Math.min(h-64,Math.max(52,here[1]>h-78 ? here[1]-19 : here[1]+18))
         if (shift && Math.abs(left+width/2-here[0])>width/2+8) {
           line(here,[left+(side<0 ? width : 0),y],ink+'70',1)
         }
@@ -206,16 +305,27 @@ export class Stage {
       c.restore()
     }
     const parts=[], badges=[]
-    function segment(a,b,r,tip,style,fade,shape) {
+    function segment(a,b,r,tip,style,fade,shape,stripe) {
       if (!a || !b) return
       const start=project(a),end=project(b)
-      parts.push({start,end,r,tip,style,fade,shape,d:(start[3]+end[3])/2})
+      parts.push({start,end,r,tip,style,fade,shape,stripe,d:(start[3]+end[3])/2})
     }
     const between=(a,b,t)=>[a[0]+t*(b[0]-a[0]),a[1]+t*(b[1]-a[1]),a[2]+t*(b[2]-a[2])]
     for(const person of frame.players) {
       const {k,id,faded}=person
       if (!(k[11] || k[12]) || !(k[23] || k[24])) continue
-      const {fabric,skin,shorts,shoe}=this
+      const kit=outfitAt(person,frame.t,outfits)
+      const fabric=this.cloth(kit.shirt ?? person.shirt,this.fabric)
+      const pants=this.cloth(kit.pants,this.pants)
+      const shoe=this.cloth(kit.shoes,this.shoe)
+      const stripe=this.cloth(kit.stripes)
+      const {skin}=this
+      // The joints already describe the player's stature. Scale widths
+      // and missing anatomy only, especially around a measured kick.
+      const height=factor(kit.height,.9,1.1)
+      const build=factor(kit.build,.82,1.2)
+      const limb=.38+.62*build
+      const longPants=kit.longPants ?? !!kit.pants
       // Infer the heading from the anatomical left/right order. A profile
       // view sees the depth of the rib cage instead of its full width.
       const side=k[11] && k[12] ? 11 : k[23] && k[24] ? 23 : 0
@@ -229,41 +339,63 @@ export class Stage {
       const across=(p,n)=>[p[0]+n*fz,p[1],p[2]-n*fx]
       const center=(j,r)=>k[j] && k[j+1] ? between(k[j],k[j+1],.5) :
         across(k[j] ?? k[j+1],side ? (k[j] ? r : -r) : 0)
-      const s=center(11,.18),hips=center(23,.106)
-      shadow(hips[0],hips[2],.56,faded ? .21 : .48)
-      const head=k[0] ?? [s[0],s[1]+.24,s[2]]
-      segment(k[23],k[24],.096,.096,shorts,faded)
-      segment(between(s,hips,.035),between(s,hips,.88),.14+.073*front,.111+.043*front,fabric,faded,'shirt')
-      segment(between(s,head,.18),head,.059,.055,skin,faded || !k[0])
+      const s=center(11,.18*build),hips=center(23,.106*build)
+      shadow(hips[0],hips[2],.59*build,faded ? .14 : .34)
+      const head=k[0] ?? [s[0],s[1]+.24*height,s[2]]
+      segment(k[23],k[24],.098*limb,.098*limb,pants,faded)
+      const chest=(.132+.074*front)*build
+      segment(between(s,hips,.035),between(s,hips,1.015),chest,(.127+.056*front)*build,fabric,faded,'shirt',stripe)
+      // Bring the hem over the waistband and the base of the sleeves.
+      parts.at(-1).d-=.09
+      segment(between(s,head,.13),head,.06*limb,.055*limb,skin,faded || !k[0])
+      if (kit.hood) {
+        const hood=[s[0]-.085*fx,s[1]+.016,s[2]-.085*fz]
+        segment(hood,[hood[0]-.04*fx,hood[1]-.08,hood[2]-.04*fz],.126*limb,.098*limb,fabric,faded)
+      }
       const skull=project([head[0],head[1]+.021,head[2]])
-      parts.push({skull,facing,side:fx*cs-fz*sn,d:skull[3]-.08,fade:faded || !k[0]})
+      parts.push({skull,facing,side:fx*cs-fz*sn,d:skull[3]-.08,fade:faded || !k[0],height,beanie:kit.beanie})
       for(const i of [0,1]) {
         const sign=i ? 1 : -1
-        const shoulder=k[11+i] ?? across(s,.18*sign),wrist=k[15+i]
-        const elbow=k[13+i] ?? (wrist && between(shoulder,wrist,.5))
-        if (elbow) {
-          const fadeArm=faded || !k[11+i] || !k[13+i]
-          const cuff=between(shoulder,elbow,.48)
-          segment(shoulder,cuff,.076,.064,fabric,fadeArm,'sleeve')
-          segment(cuff,elbow,.052,.044,skin,fadeArm)
+        const shoulder=k[11+i] ?? across(s,.18*sign*build)
+        const elbow=k[13+i] ?? (k[15+i] ? between(shoulder,k[15+i],.5) :
+          across(between(s,hips,.54),sign*.226*build))
+        // A far arm often disappears in profile. Keep an estimated sleeve
+        // attached to the shoulder until the hand comes back into view.
+        const wrist=k[15+i] ?? [elbow[0]+.09*fx,elbow[1]-.23*height,elbow[2]+.09*fz]
+        const fadeWrist=faded || !k[13+i] || !k[15+i]
+        const fadeArm=faded || !k[11+i] || !k[13+i]
+        if (kit.longSleeves) {
+          segment(shoulder,elbow,.078*limb,.059*limb,fabric,fadeArm,null,stripe)
+          segment(elbow,wrist,.063*limb,.041*limb,fabric,fadeWrist,'sleeve')
+        } else {
+          const cuff=between(shoulder,elbow,.52)
+          segment(shoulder,cuff,.077*limb,.066*limb,fabric,fadeArm,'sleeve',stripe)
+          segment(cuff,elbow,.052*limb,.044*limb,skin,fadeArm)
+          segment(elbow,wrist,.051*limb,.033*limb,skin,fadeWrist)
         }
-        segment(elbow,wrist,.051,.033,skin,faded || !k[13+i])
-        segment(wrist,k[19+i] ?? wrist,.041,.04,skin,faded)
-        const hip=k[23+i] ?? across(hips,.106*sign)
+        segment(wrist,k[19+i] ?? between(elbow,wrist,1.26),.041*limb,.038*limb,skin,faded || !k[15+i])
+        const hip=k[23+i] ?? across(hips,.106*sign*build)
         const toe=k[31+i],ankle=k[27+i] ?? (toe && [toe[0]-.13*fx,toe[1]+.035,toe[2]-.13*fz])
         const knee=k[25+i] ?? (ankle ? between(hip,ankle,.5) : [hip[0],hip[1]*.52,hip[2]])
-        const foot=ankle ?? [knee[0],Math.max(.095,knee[1]-.43),knee[2]]
+        const foot=ankle ?? [knee[0],Math.max(.095,knee[1]-.43*height),knee[2]]
         const {joint,back,front,floorGap}=shoePose(foot,toe,fx,fz)
-        const hem=between(hip,knee,.57),calf=between(knee,joint,.35)
         const fadeThigh=faded || !k[23+i] || !k[25+i],fadeShin=faded || !k[25+i] || !k[27+i]
-        segment(hip,hem,.097,.083,shorts,fadeThigh)
-        segment(hem,knee,.069,.055,skin,fadeThigh)
-        segment(knee,calf,.055,.062,skin,fadeShin)
-        segment(calf,joint,.061,.036,skin,fadeShin)
+        if (longPants || kit.pantsLength>.5) {
+          segment(hip,knee,.102*limb,.072*limb,pants,fadeThigh)
+          const cuff=between(knee,joint,2*factor(kit.pantsLength,.55,1)-1)
+          segment(knee,cuff,.075*limb,.054*limb,pants,fadeShin,'sleeve')
+          if (kit.pantsLength<1) segment(cuff,joint,.052*limb,.039*limb,kit.socks ? shoe : skin,fadeShin)
+        } else {
+          const hem=between(hip,knee,.59),calf=between(knee,joint,.35)
+          segment(hip,hem,.102*limb,.084*limb,pants,fadeThigh,'sleeve')
+          segment(hem,knee,.069*limb,.055*limb,skin,fadeThigh)
+          segment(knee,calf,.055*limb,.062*limb,skin,fadeShin)
+          segment(calf,joint,.061*limb,.036*limb,skin,fadeShin)
+        }
         if (floorGap<.34 && ankle && !faded) {
           shadow((back[0]+front[0])*.5,(back[2]+front[2])*.5,.18,.81*(1-floorGap/.34))
         }
-        segment(back,front,.058,.045,shoe,faded || !toe || !k[27+i],'shoe')
+        segment(back,front,.058,kit.socks ? .039 : .045,shoe,faded || !toe || !k[27+i],'shoe')
       }
       const badge=project([head[0],head[1]+.36,head[2]])
       badge[1]=Math.min(badge[1],skull[1]-.12*skull[2]-15)
@@ -319,7 +451,7 @@ export class Stage {
       }
       if (part.skull) {
         const [x,y,scale]=part.skull
-        const m=.1*scale*ratio
+        const m=.1*scale*ratio*part.height
         c.setTransform(m,0,0,m*(1.22-.22*rise),x*ratio,y*ratio)
         c.globalAlpha=part.fade ? .3 : 1
         dot([0,0],1,this.face)
@@ -327,9 +459,9 @@ export class Stage {
         // features. From overhead most of the crown is in view.
         const side=part.side,band=.09+.51*part.facing+.52*rise
         c.beginPath()
-        c.arc(0,0,1,Math.PI,2*Math.PI)
+        c.arc(0,part.beanie ? -.09 : 0,part.beanie ? 1.07 : 1,Math.PI,2*Math.PI)
         c.bezierCurveTo(1,band-1.04*side,-1,band+1.04*side,-1,0)
-        c.fillStyle=this.crown
+        c.fillStyle=part.beanie ? this.beanie : this.crown
         c.fill()
         continue
       }
@@ -349,7 +481,7 @@ export class Stage {
         // Cut the jersey close to the waist, with a rounder upper chest.
         c.moveTo(0,-1)
         c.bezierCurveTo(.47*size,-1,.6*size,-end*.91,size,-end)
-        c.bezierCurveTo(size+.58,-end,size+.58,end,size,end)
+        c.bezierCurveTo(size+.18,-end,size+.18,end,size,end)
         c.bezierCurveTo(.6*size,end*.91,.47*size,1,0,1)
         c.bezierCurveTo(-.62,1,-.62,-1,0,-1)
       } else if (shape==='shoe') {
@@ -374,6 +506,17 @@ export class Stage {
         c.arc(size,0,end,-Math.PI/2,Math.PI/2)
       }
       c.fill()
+      if (part.stripe || shape==='shirt' || shape==='sleeve') {
+        c.save()
+        c.clip()
+        if (part.stripe) {
+          c.fillStyle=part.stripe
+          for (let j=0;j<5;j++) c.fillRect((.14+.135*j)*size,-1,.064*size,2)
+        }
+        c.fillStyle='#100b1224'
+        c.fillRect(size-.035,-1,.23,2)
+        c.restore()
+      }
     }
     c.setTransform(ratio,0,0,ratio,0,0)
     c.globalAlpha=1

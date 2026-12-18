@@ -27,7 +27,14 @@ const scoring=b.touches ? [
   '<p>'+Number(b.touches.windows)+' hand-labelled stretches · ±'+Number(b.touches.toleranceMs)+' ms · extra points '+
   pair(r=>r.touches.extra.length)+'. '+(b.touches.missed.length ? 'Remaining misses at '+
     b.touches.missed.map(time).join(', ')+'.' : '')+'</p>'
-].join('') : '<p>No timing labels supplied. The total number of calls cannot establish accuracy.</p>'
+].join('') : '<p>No touch labels supplied. The total number of calls cannot establish scoring accuracy.</p>'
+const landings=b.landings && a.landings ? [
+  row('Floor calls on time',r=>r.landings.matches,' / '+Number(b.landings.expected),b.landings.expected),
+  row('Missed landings',r=>r.landings.missed.length),
+  row('Extra floor calls',r=>r.landings.extra.length),
+  '<p>Reviewed intervals only · ±'+Number(b.landings.toleranceMs)+' ms. '+
+    (b.landings.missed.length ? 'Remaining misses at '+b.landings.missed.map(time).join(', ')+'.' : '')+'</p>'
+].join('') : ''
 const html=`<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Jonglage · Tracking comparison</title>
@@ -55,6 +62,7 @@ summary{cursor:pointer;font-weight:600;padding:7px 0}
 <small>${esc(b.source)} · ${Number(b.durationSec)} seconds</small>
 ${header}
 ${scoring}
+${landings}
 <h2>Ball motion</h2>
 ${row('Live velocity change · p95',r=>r.live.jumpP95,' m/s')}
 ${row('Replay velocity change · p95',r=>r.replay.jumpP95,' m/s')}

@@ -232,7 +232,7 @@ function geometry(view, width, height, epoch) {
   view.guide = new FramingGuide()
   view.guidance = ''
   view.stats = view.sample = null
-  view.fpsSince = performance.now()
+  view.streamStarted = view.fpsSince = performance.now()
   view.frames = 0
   resetVisibility(view)
   if (view.imageEpoch == null || view.imageEpoch < epoch) {
@@ -423,10 +423,13 @@ export function status(now) {
     view.alert.hidden = !view.warning && !hint
     const seen = now-view.seen < 350
     const live = active.includes(view)
+    const delayed = now-(view.poses.at(-1)?.time ?? view.streamStarted) > 3000
+    ref.trace?.health(view,now)
     if (live) view.preview?.check(now)
     view.tile.classList.toggle('seen', live && seen)
     text(view.label, !live ? 'Waiting for frames…' : now-view.imageAt > 1800 ? 'Tracking live · Restoring picture…' :
       view.state === 'error' ? 'Players unavailable' : view.state !== 'ready' ? 'Finding players…' :
+      delayed ? 'Ball only · Player data delayed' :
       count + (count === 1 ? ' player' : ' players') + (seen ? ' · Ball in view' : ''))
     if (now-view.imageAt > 1800) {
       if (view.lastCheck !== -Infinity) resetVisibility(view)

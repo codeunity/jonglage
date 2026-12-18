@@ -1,6 +1,19 @@
+#[cfg(feature = "desktop")]
+mod capture;
+#[cfg(feature = "desktop")]
+mod desktop;
+#[cfg(feature = "desktop")]
+mod game;
+mod identity;
 mod packets;
+#[cfg(feature = "desktop")]
+mod record;
 mod relay;
+#[cfg(feature = "desktop")]
+mod replay;
 mod site;
+#[cfg(feature = "desktop")]
+mod sound;
 
 use axum_server::{
     accept::NoDelayAcceptor,
@@ -11,12 +24,10 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use qrcode::{QrCode, render::svg};
-use rcgen::{CertificateParams, DnType, ExtendedKeyUsagePurpose, KeyPair};
 use std::{
     env, io,
     net::{IpAddr, Ipv4Addr, SocketAddrV4, TcpListener},
 };
-use time::{Duration, OffsetDateTime};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -33,6 +44,8 @@ fn configured_port(name: &str, default: u16) -> Result<u16> {
 
 fn phone_address() -> io::Result<Option<Ipv4Addr>> {
     let override_ip = env::var("LAN_IP").ok().filter(|s| !s.is_empty());
+    let previous = identity::Identity::last_address();
+    let mut wireless = None;
     let mut ethernet = None;
     for interface in if_addrs::get_if_addrs()? {
         let IpAddr::V4(ip) = interface.ip() else {
@@ -62,39 +75,43 @@ fn phone_address() -> io::Result<Option<Ipv4Addr>> {
         {
             continue;
         }
+        // A laptop may have both a dock and Wi-Fi on the same subnet.
+        // Prefer the bookmarked address while that adapter is still up.
+        if Some(ip) == previous {
+            return Ok(Some(ip));
+        }
         if ["wifi", "wi-fi", "wlan", "wireless"]
             .iter()
             .any(|s| name.contains(s))
         {
-            return Ok(Some(ip));
+            wireless.get_or_insert(ip);
         }
         ethernet.get_or_insert(ip);
     }
-    Ok(ethernet)
+    Ok(wireless.or(ethernet))
 }
 
-// Keep both the ephemeral HTTPS key and pairing secret in memory only.
-async fn start_phone(state: &mut site::State, port: u16) -> Result<()> {
+async fn start_phone(state: &mut site::State, port: u16, forget: bool) -> Result<()> {
     let address = phone_address()?.ok_or("Join the same LAN and restart, or set LAN_IP.")?;
     let host = SocketAddrV4::new(address, port);
     let listener = TcpListener::bind(host)?;
-    let key = KeyPair::generate()?;
-    let mut params = CertificateParams::new(vec![address.to_string()])?;
-    params
-        .distinguished_name
-        .push(DnType::CommonName, address.to_string());
-    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    let now = OffsetDateTime::now_utc();
-    params.not_before = now - Duration::minutes(5);
-    params.not_after = now + Duration::days(30);
-    let cert = params.self_signed(&key)?;
-    let config = RustlsConfig::from_der(vec![cert.der().to_vec()], key.serialize_der()).await?;
+    let identity = std::sync::Arc::new(identity::Identity::load(
+        &identity::home().join("identity.json"),
+        address,
+        forget,
+    )?);
+    let config =
+        RustlsConfig::from_der(vec![identity.cert.clone()], identity.private.clone()).await?;
+    state.identity = Some(identity);
     let server = from_tcp_rustls(listener, config)?.map(|tls| tls.acceptor(NoDelayAcceptor::new()));
     let url = format!("https://{host}/phone.html#{}", state.pairing.token);
     let qr = QrCode::new(&url)?
         .render::<svg::Color>()
         .module_dimensions(8, 8)
         .build();
+    if let Err(e) = state.relay.start_datagrams(host) {
+        eprintln!("Using WebSocket only ({e})");
+    }
     let phones = state.for_phone(host);
     state.pairing.url = Some(url);
     state.pairing.qr = Some(format!("data:image/svg+xml;base64,{}", STANDARD.encode(qr)));
@@ -111,15 +128,36 @@ async fn start_phone(state: &mut site::State, port: u16) -> Result<()> {
 async fn main() -> Result<()> {
     let port = configured_port("PORT", 4173)?;
     let phone_port = configured_port("PHONE_PORT", port.saturating_add(1))?;
-    let laptop = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+    let web = !cfg!(feature = "desktop") || env::args().any(|a| a == "--web");
+    #[cfg(feature = "desktop")]
+    if let Some(path) = env::args_os().skip_while(|a| a != "--analyze").nth(1) {
+        return game::analyze(&std::path::PathBuf::from(path));
+    }
+    let laptop = web
+        .then(|| TcpListener::bind((Ipv4Addr::LOCALHOST, port)))
+        .transpose()?;
     let mut secret = [0; 24];
     getrandom::fill(&mut secret).map_err(|e| io::Error::other(e.to_string()))?;
     let mut state = site::State::laptop(port, URL_SAFE_NO_PAD.encode(secret))?;
-    if let Err(err) = start_phone(&mut state, phone_port).await {
-        eprintln!("Phone unavailable. {err}");
+    #[cfg(feature = "desktop")]
+    let native = (!web).then(|| state.relay.native());
+    let forget = env::args().any(|a| a == "--forget-phones");
+    let error = start_phone(&mut state, phone_port, forget)
+        .await
+        .err()
+        .map(|e| format!("Phone port {phone_port} unavailable. {e}"));
+    if let Some(err) = &error {
+        eprintln!("{err}");
+        if forget {
+            return Err(err.clone().into());
+        }
+    }
+    #[cfg(feature = "desktop")]
+    if let Some(rx) = native {
+        return desktop::run(state, rx, error);
     }
     println!("Jonglage at http://localhost:{port}/");
-    axum_server::from_tcp(laptop)?
+    axum_server::from_tcp(laptop.unwrap())?
         .acceptor(NoDelayAcceptor::new())
         .serve(site::router(state).into_make_service())
         .await?;

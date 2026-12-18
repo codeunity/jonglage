@@ -281,16 +281,23 @@ export function rebound(path, point, aspect, level) {
   // The repeated bottom in a slow camera is not a pause in the descent.
   // Compare travel into its first copy with travel out of its last copy.
   let arrival = point
+  const slide = level != null && Math.abs(level-point.y)<2.1*point.r*aspect
   for (let i=before.length-1;i>=0;i--) {
     const p = before[i]
-    if (point.time-p.time >= 250 || Math.abs(p.x-point.x) >= point.r ||
-        Math.abs(p.y-point.y) >= point.r*aspect*.16 || !continuous(p,arrival,aspect)) break
+    // A slowly sampled bounce can slide sideways along the floor
+    // between two exposures at the same height.
+    if (point.time-p.time >= 250 || Math.abs(p.x-point.x) >= (slide ? 3 : 1)*point.r ||
+        Math.abs(p.y-point.y) >= point.r*aspect*(slide ? .35 : .16) || !continuous(p,arrival,aspect)) break
     arrival = p
   }
   if (point.time-arrival.time >= 90) {
     before = path.filter(s => s.time < arrival.time && arrival.time-s.time <= 355)
       .map(s => ({ ...s, time:s.time+(point.time-arrival.time) }))
   }
+  // Never use a jump to another blue object as a high return. In
+  // particular it must not cancel a landing observed by a second camera.
+  const stop = after.findIndex((p,i) => !continuous(after[i-1] ?? point,p,aspect))
+  if (stop >= 0) after.length = stop
   if (before.length < 2 || after.length < 2) return null
   const span = Math.min(point.time-before[0].time,after.at(-1).time-point.time,300)
   function travel(points, direction) {
@@ -319,11 +326,15 @@ export function rebound(path, point, aspect, level) {
   const near = level !== null && Math.abs(level-point.y) < r*2.1
   const grounded = near && point.y >= level-.84*r
   const low = point.y > .69 || (level === null ? point.y > .59 : point.y > level-2*r)
-    // At the far wall the nearest planted shoe can be several metres
-    // closer than the ball. A nearly vertical, sharply shrinking return
-    // can still reveal a bounce above that shoe's projected floor.
-    const verticalDrop = point.y > .62 && span >= 155 && fall > 9*r &&
-      rise < Math.min(4*r,.4*fall) && Math.max(Math.abs(dx),Math.abs(ex)) < 1.5*r
+  // At the far wall the nearest planted shoe can be several metres
+  // closer than the ball. Look for an almost vertical fall and a short,
+  // sharply shrinking return, allowing some sideways drift on the roll.
+  const steep = level != null && point.y > .64 && Math.abs(level-point.y) < 6*r &&
+    span >= 240 && fall > 15*r && rise < .55*fall && Math.max(Math.abs(dx),Math.abs(ex)) < 2.5*r &&
+    prior.every((p,i) => continuous(p,prior[i+1] ?? point,aspect))
+  const verticalDrop = steep || point.y > .62 && span >= 155 && rise < Math.min(4*r,.4*fall) &&
+    Math.abs(dx) < 1.5*r && (fall > 9*r && Math.abs(ex) < 1.5*r ||
+      span >= 220 && fall > 8*r && rise < 3*r && Math.abs(ex) < 3*r)
   const drained = rise < fall*(near ? .73 : .67) && ((span >= 125 && fall > r*4.8) ||
     (near && span >= 95 && fall > r*3.5 && rise < r*3))
   const weak = !!(low && drained && !turned && (near || fall > 7*r || rise < 3.2*r))
@@ -342,5 +353,5 @@ export function rebound(path, point, aspect, level) {
       bounceStart = start.time
     }
   }
-    return { fall, rise, weak, grounded, saved, near, turned, level, r, span, bounceStart,verticalDrop }
+  return { fall, rise, weak, grounded, saved, near, turned, level, r, span, bounceStart,verticalDrop }
 }

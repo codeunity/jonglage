@@ -32,6 +32,24 @@ const cyan = 0xfff0b500, denim = 0xff523321, blue = 0xffe5a759
 const module = new WebAssembly.Module(readFileSync(new URL('../public/tracker.wasm',import.meta.url)))
 const detector = () => new WebAssembly.Instance(module).exports
 
+test('direct camera buffers and displayed frames give identical detections and hit times', () => {
+  const direct = fixture(), shown = fixture()
+  direct.tracker.wasm = detector()
+  shown.tracker.wasm = detector()
+  const hits = []
+  for (const [i,y] of [70,85,100,115,130,145,160,175,190,175,160,145,130,115,100,85,70].entries()) {
+    for (const f of [direct,shown]) {
+      f.fill(denim)
+      f.disk(230,y,7,cyan)
+    }
+    const time = 103.5+i*33
+    const ball = direct.tracker.update({displayWidth:1280,displayHeight:720},time)
+    assert.deepEqual(ball,shown.tracker.update({videoWidth:1280,videoHeight:720,readyState:2},time))
+    if (ball?.hit) hits.push(ball.hitTime)
+  }
+  assert.equal(hits.length,1)
+})
+
 test('a flickering monitor is suppressed without hiding a moving ball or persisting across camera resets', () => {
   for (const wasm of [null,detector()]) {
     const {tracker,disk,fill,frame} = fixture()
@@ -64,6 +82,66 @@ test('a resting cyan ball stays visible despite noise in its apparent size', () 
       assert.equal(frame(i*80).hit,false)
     }
     assert.equal(tracker.patches.length,0)
+  }
+})
+
+test('a steady blue window releases the lock and a larger ball can cross the same patch', () => {
+  for (const wasm of [null,detector()]) {
+    const {tracker,disk,fill,frame} = fixture()
+    tracker.wasm = wasm
+    tracker.initialHue = tracker.color.hue = 201
+    // The overhead phone saw a blue reflection with nearly invariant
+    // centre and radius around 10 px at the detector's working size.
+    fill(0xff333333)
+    disk(464,48,10,0xff9a5f22)
+    assert.ok(frame(0))
+    for (let i=1;i<=15;i++) frame(i*80)
+    assert.equal(frame(1280),null)
+    assert.equal(tracker.patches.length,1)
+    tracker.reset(true)
+    assert.equal(frame(1320),null)
+    disk(200,100,6,cyan)
+    const acquired = frame(1360)
+    assert.ok(acquired && acquired.x < .5 && !acquired.hit)
+    fill(0xff333333)
+    disk(462,48,16,cyan)
+    assert.ok(frame(1700).x > .95)
+    fill(0xff333333)
+    disk(464,48,10,0xff9a5f22)
+    assert.ok(frame(63000))
+    assert.equal(tracker.patches.length,0)
+    assert.equal(tracker.engine,wasm ? 'Rust/Wasm' : 'JavaScript')
+  }
+})
+
+test('two alternating stationary highlights are learned separately even with a saturated core', () => {
+  for (const wasm of [null,detector()]) {
+    const {tracker,disk,fill,frame} = fixture()
+    tracker.wasm = wasm
+    for (let i=0;i<24;i++) {
+      fill(0xff333333)
+      disk(i%2 ? 200 : 185,i%2 ? 94 : 70,4,cyan)
+      const ball = frame(i*80)
+      assert.ok(!ball?.hit)
+      if (i>=16) assert.equal(ball,null)
+    }
+    assert.equal(tracker.patches.length,2)
+    tracker.reset()
+    assert.ok(frame(2000))
+  }
+})
+
+test('a jump to a different blue target cannot complete a prior descent', () => {
+  for (const wasm of [null,detector()]) {
+    const {tracker,disk,fill,frame} = fixture()
+    tracker.wasm = wasm
+    for (const [i,y] of [45,60,78,67,54].entries()) {
+      fill(0xff333333)
+      disk(i<3 ? 60 : 140,y,4,cyan)
+      const ball = frame(i*100)
+      assert.ok(ball && !ball.hit)
+      if (i>=3) assert.ok(ball.x>.25)
+    }
   }
 })
 

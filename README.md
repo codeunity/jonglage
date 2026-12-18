@@ -2,17 +2,48 @@
 
 Jonglage counts touches as players juggle a blue ball. The laptop hosts the scoreboard and can combine its camera with phones on the same local network.
 
-## Run locally
+## Native Windows app
 
-On Windows double-click **Jonglage.cmd**. The launcher builds the Rust host with Cargo if available, or runs an existing release binary from `target/release`. The app needs the `public` directory and runs without Node.js. Install a recent Rust toolchain for the first build.
+Finish any active recording and close the previous Jonglage server console. Double-click **Jonglage.cmd**. It builds the Rust desktop app into `target/native` and runs it from `target/release/jonglage.exe` to keep the program path used by Windows Firewall. The laptop dashboard, sound playback, referee, camera processing, recording and 3D viewer run in one native app. The laptop opens no browser or local HTTP scoreboard in this mode. Keep the `public` directory alongside the launcher for phone assets, the pose model and sound clips.
 
-From the project directory, run
+The first build needs Rust for Windows x64 MSVC and internet access. Cargo verifies and caches the native [MediaPipe runtime](pose/NOTICE.md). Laptop capture and silent H.264 recording use FFmpeg on PATH. The laptop camera starts only when you click **Enable laptop camera**. Use the arrow beside it to choose a device before starting. Phone cameras work independently.
+
+You can also run the desktop from the project directory.
 
 ```sh
 cargo run --release --locked
 ```
 
-Open [the scoreboard](http://localhost:4173/). The laptop endpoint listens on loopback. The phone endpoint listens on one LAN address. Use `PORT` and `PHONE_PORT` to change the defaults. If migrating an existing Windows firewall rule, point its program filter at `target\release\jonglage.exe` and preserve its private network and subnet limits.
+Choose **Team** for player changes or **Solo** for individual touches. Use **+ / −** to correct a point, **F / H** to call a floor or hand, **R** to save and reset, **Space** to pause and **M** to mute. **Undo reset** restores the last nonzero round until the next point. **Sounds** remembers the Windows device name, mute state and reactions independently of browser storage. Browser speaker IDs cannot select a Windows device. Pick the output once in the desktop app.
+
+Press **F11** for the fullscreen scoreboard and **Esc** to return. The round clock starts on the first point and excludes pauses. Select the results below the scoreboard, then **Open folder** for `%LOCALAPPDATA%\Jonglage`. Override the location with `JONGLAGE_HOME`. The app writes `decisions.jsonl` for calls and reasons and `timing.jsonl` for a camera summary every five seconds while cameras are connected, even with recording off. Each log rotates at 2 MiB and retains one previous segment. These logs contain no video, audio or player poses. Settings, round scores and pairing credentials live in separate files. Keep `identity.json` private.
+
+**Record** creates a ZIP of the silent camera mosaic and matching tracking log under `recordings` in that folder. Stop it manually or let it finish after 15 minutes. **3D replay** keeps 30 seconds in memory per active camera. **Open recording** reads desktop ZIPs. **Load saved sessions** also reads the existing combined sessions in the project's `recordings` directory. New live views estimate depth independently per camera. For automatic live room calibration, the full combined view and the original referee, use the browser mode below. The native referee is still experimental, particularly for passes with obscured players.
+
+Recheck raw observations locally with `cargo run --release --locked -- --analyze path/to/take.tracking.jsonl`. Extract the tracking file from the ZIP first. The command prints calls and scores without opening a camera or a network listener.
+
+## Pair phones and check the connection
+
+1. Connect the laptop and phones to the same Wi-Fi. Open **Add phone camera**, scan once in Chrome and verify the address against the laptop. The HTTPS certificate is self-signed.
+2. When the phone says **Paired**, bookmark the clean page or use Chrome's **Add to Home screen**. On future visits use the same browser profile and tap **Start camera**. Keep the page in the foreground. Reserve the laptop's address in the router if DHCP changes it often. A different address, a cleared cookie or a private tab can require pairing again.
+3. Select a camera tile to enlarge its preview and see the frame rate, timing and player status. **QUIC** means the laptop is receiving WebTransport datagrams. **WebSocket** means the reliable fallback is in use. A fixed marker can be a stationary ball or a blue object in the background. Move the ball and check the marker follows it. A missing player feed can make team scoring less reliable.
+
+The initial page and pairing use HTTPS. Tracking uses binary messages on persistent connections. New positions can supersede a lost datagram. Hits, resets and clock synchronization use a reliable secure WebSocket. A separate WebSocket carries JPEG previews, with a lower frame rate under load. A missing datagram acknowledgment automatically returns the sender to WebSocket. Phones without WebTransport use the same fallback. Camera processing still runs on the phones. No native phone installation is required.
+
+Allow TCP and UDP on `PHONE_PORT` (default 4174) for the application on your private subnet only. For port 4174, run the optional [Windows helper](tools/enable-quic.ps1) as administrator with `-TcpRuleName` set to the existing inbound TCP rule name and `-Subnet` set to your private IPv4 /24 network in CIDR notation. It adds a UDP rule only when the app, private profile, port and subnet match. To remove that rule use `Remove-NetFirewallRule -Name Jonglage-QUIC-4174` as administrator. Set `LAN_IP` if the app chooses the wrong adapter. The QR invitation changes on launch. A paired camera uses a host-only secure cookie for up to one year. **Forget this laptop** clears the local cookie. Launch with `--forget-phones` to invalidate all previous pairings.
+
+### Reading camera timing
+
+After updating the laptop, reload the bookmarked phone page once. Supported phones can send a frame before it reaches the display. The sender uses the earlier copy only when its timestamp can be verified and keeps the normal video callback as a fallback.
+
+- **Frame age** is the smoothed time from capture to the Rust referee. At 30 fps, 60 ms is about two frame intervals. Some devices only report from the video callback, which misses earlier camera buffering. The laptop starts timing when FFmpeg delivers an image. The **95th percentile** shows the slower end of recent frame ages over five seconds.
+- **On phone** samples the time before sending, including the ball detector. **Estimated transit** uses the same packet and ends at the laptop relay. Clock synchronization limits its accuracy. A negative estimate appears as a dash. **Rust queue** covers relay arrival or local detector completion through handoff to the referee. The different sampling intervals mean the numbers need not add up exactly.
+- **Control RTT** measures a complete WebSocket Ping/Pong round trip, even if tracking uses QUIC. Player scans and JPEG previews run separately from the ball updates.
+- Rust processes observations independently of window redraws. The referee allows 340 ms from a possible contact to combine views and check the trajectory. In Team mode this can extend to 455 ms for a delayed player scan. This window overlaps frame delivery.
+
+## Optional browser scoreboard
+
+For the original scoring engine run `cargo run --release --locked -- --web`, then open [the scoreboard](http://localhost:4173/). Close the native app first. The browser scoreboard listens on loopback only. Its last 500 decision summaries are saved under `jonglage.decisions.v1` in site storage. Both modes use the same phone connections. The following sections describe the browser controls.
 
 ## Play
 
@@ -21,8 +52,7 @@ Open [the scoreboard](http://localhost:4173/). The laptop endpoint listens on lo
 - Floor and hand calls save the score and reset the round. Use **Undo** to correct a mistaken call. A late roll-in can reset silently. Automatic floor sounds have a 5-second cooldown, extended to 15 seconds for rounds without a point.
 - After three seconds without confirmed ball motion in any camera, Jonglage saves the round silently. A countdown appears during the last two seconds. Frozen blue patches and single-frame sightings do not keep a round alive. The timer pauses if every camera stops sending frames. A manual start or an undo needs fresh ball motion before the timer can start again.
 - **Reset round** saves the full score immediately. **Undo reset** restores it until the next round starts. A ball held after an incoming pass can trigger a hand call. A pickup after a longer interruption can end play quietly.
-- For hands-free resets, choose **Voice reset → Enable microphone** on the laptop. Once it says **Listening**, anyone can say “reset” during play. No voice training is needed. A double chime confirms the reset through the selected speaker unless muted. Preview it in **Sounds**. Similar words can trigger a reset. Choose **Undo reset** before the next rally to restore the score. Click **Listening** or hide the tab to stop the microphone.
-- Scores use the recorded German voice. Open **Sounds** to test a score, choose a speaker or select a hand call. Each groin hit plays one of four reactions at random.
+- Scores use the recorded German voice. Open **Sounds** to test a score, choose a speaker and select a hand call and a groin reaction. **Random** chooses a new reaction for each groin hit. **Compare** previews all four without changing the selection. The browser remembers mute, speaker and reactions for this site. If the speaker disconnects, the browser uses the system default until it reconnects.
 
 | Key | Action |
 | --- | --- |
@@ -34,7 +64,7 @@ Open [the scoreboard](http://localhost:4173/). The laptop endpoint listens on lo
 
 ## Add phones
 
-Join the same Wi-Fi and scan **Add phone camera** on the laptop. Each phone uses HTTPS on port 4174. The server generates a self-signed certificate and a new pairing token on startup. If the browser warns about the certificate, check the address against the laptop's pairing dialog. Scan again after restarting the server.
+Select **Add phone camera** and follow the pairing instructions above. A phone paired to the native app can reuse its bookmark with the browser scoreboard.
 
 If the phone cannot connect, check that the network allows devices to communicate and that the laptop allows incoming TCP traffic on port 4174 from the office network. Set `LAN_IP` before starting if the app chooses the wrong network adapter.
 
@@ -44,11 +74,13 @@ After starting each phone, tap **Dim & lock controls** to darken the page and bl
 
 Open **3D view & replay**. With at least two cameras, **Combined** opens by default. Keep the cameras still and play where their views overlap. Jonglage uses matching ball movements and visible players to learn camera positions automatically. The alignment badge shows how many views share a coordinate system. If it stalls, move the ball across the area where both cameras can see it. Scoring can still use each camera's independent observations while alignment is pending.
 
-Drag to orbit or choose **Top** to see where each aligned camera sits and which way it faces. The laptop normally defines the room origin. Each player gets a shared number, and a blue ring indicates sightings from multiple cameras. Faded figures show estimated positions during short gaps. A long occlusion, two similar players crossing, or moving the reference camera can change a number. Only reliable associations at a measured contact can affect team scoring. Estimated poses never create points.
+Drag to orbit. Choose **Top** to see where each aligned camera sits and which way it faces. **Room** switches between the office and a plain grid. The office uses the measured floor plan in [office-dashboards-3d](https://github.com/codeunity/office-dashboards-3d/blob/e17ee6dfa0e71432053bb9f3d076cc0b8b328499/src/office-plan.js) and the [furniture positions](https://github.com/codeunity/office-dashboards-3d/blob/e17ee6dfa0e71432053bb9f3d076cc0b8b328499/src/office-furniture.js). The camera offset and decorative details come from the recordings. The layout assumes the laptop is on the usual desk facing the clock wall. It stays fixed if the laptop moves. Phone views use the grid until aligned with the laptop.
+
+The viewer samples small patches on the torso, arms, legs and feet to estimate clothing colors and sleeve and trouser lengths. Shoulder and hip spans and standing leg proportions help size the figures. Faces stay blank. Lighting, cropping and overlapping players can mislead these estimates. Each player gets a shared number, and a blue ring indicates sightings from multiple cameras. Faded figures show estimated positions during short gaps. A long occlusion, two similar players crossing, or moving the reference camera can change a number. Only reliable associations at a measured contact can affect team scoring. Estimated poses never create points.
 
 The scoreboard keeps running while you pause and step between decisions. Each camera and the combined room keep 30 seconds of positions in memory. Switching angles preserves the selected moment. Live motion follows each player independently. Replays use the capture times of individual poses and ball sightings to animate between observations, including when a camera repeats a frame.
 
-The live 3D view buffers an additional 95–210 ms beyond estimated delivery time so the ball and slower pose results can be drawn at the same instant. Video and scoring run independently. Neutral figures use numbers to identify players. Use **Top** when a kick looks right from the front but the ball appears to turn in midair.
+The live 3D view buffers an additional 95–210 ms beyond estimated delivery time so the ball and slower pose results can be drawn at the same instant. Video and scoring run independently. Use **Top** when a kick looks right from the front but the ball appears to turn in midair.
 
 ### Automatic ball calibration
 
@@ -66,11 +98,11 @@ Open **3D view & replay → Tracking quality** to check measured, estimated and 
 
 A dashed ring marks an estimated ball. The live view can follow a short gap for up to 180 ms using recent measured motion. Replay can also fit a short arc through a gap of up to 330 ms when the approach and departure agree. A phone with uncertain depth can supply a direction when the ball is hidden from the laptop. Display estimates never award points, reset a rally or train camera alignment. When players overlap, a faded figure can stay visible for up to 3.5 seconds while the nearer player blocks the view.
 
-Recording keeps a separate 3D replay per angle and a tracking log in this tab until the next recording or reload. Click **Stop** to download the video. A safety timer stops recording and downloads it after **15 minutes**. To save the log, reopen **Record** and choose **Save tracking log**. The optional JSON Lines file includes player poses, shirt color samples, ball observations, scoring decisions and score changes. Treat it as private. Subtract the first row's `at` from timestamps for milliseconds since recording started. Camera rows identify the view and its dimensions. Input rows carry the original capture `time` and laptop processing time `at`.
+Click **Stop** to download one ZIP containing the silent video and its matching tracking log. Recording also stops and downloads automatically after **15 minutes**. Wait for the download before closing the tab. Uncheck **Save video and tracking log together in a ZIP** for video only. The tab keeps a 3D replay per angle and a backup of the last included log until you record again or reload.
 
-The log and video share a start timestamp. The log includes camera alignment changes and periodic calibration details, direct triangulations, delayed stereo matches and the source of each reset. Save both files to distinguish a missed sighting from a late packet or an incorrect decision.
+Keep the ZIP private. The JSON Lines log includes ball observations, player poses, clothing colors, estimated proportions, camera timings and alignment, scoring decisions and final round scores. [How to replay the log](docs/tracking.md).
 
-Place the laptop far enough back to leave visible floor under the closest player's shoes and space above high arcs. Place a phone roughly a quarter turn around the group, looking across the playing area. A diagonal view can separate players who overlap in front of the laptop. Both screens give guidance for cropping, sideways views and obstructions. Start with a clear view of several standing players.
+Place the laptop far enough back to leave visible floor under the closest player's shoes and space above high arcs. Place a phone roughly a quarter turn around the group, looking across the playing area. A diagonal view can separate players who overlap in front of the laptop. Both screens give guidance for cropping, sideways views and obstructions. Start with a clear view of several standing players. **Player data delayed** means video frames are arriving but fresh player scans have stopped. The phone reduces work after repeated slow scans and retries a stalled worker once. If **Players unavailable** persists, restart that phone's camera.
 
 The 3D view uses estimated joint depth relative to the hips, apparent torso size, shoe positions and ball radius. It assumes a 51 cm torso and a ball radius of 8.2 cm for display. The laptop estimates rotation, scale and translation on the floor plane for each additional camera. It aligns observations by capture time, rejects inconsistent matches and rechecks the fit during play. Changing a phone's orientation restarts alignment for that view. Pale limbs include inferred or recently lost positions. The ball trail breaks at gaps. The reconstruction cannot establish exact distances or prove a contact.
 
@@ -84,6 +116,8 @@ An optional `recordings/latest.json` holds a locally reconstructed session. [Ope
 
 Use the recording buttons to switch sessions, then select an individual camera to inspect an angle. A link such as [#replay/1/59.167](http://localhost:4173/#replay/1/59.167) selects the first recording and seeks to 59.167 seconds. Session numbers follow the current file order, starting at 1. The combined view opens when available.
 
+Recorded players can include an `appearance` object. To keep an older replay compact, each view can instead store `outfits` keyed by its player numbers. Each value holds one profile or a time-ordered list of profiles with `from` in milliseconds. Phone angles can supply a fixed `roomPose` with `x` and `z` in laptop metres, `yaw` in radians and the floor alignment `scale`. These display hints are optional.
+
 ## Processing and development
 
 The Rust host handles local files, TLS, pairing and phone relays. Each browser runs the Rust WebAssembly ball detector on its own CPU, with a JavaScript fallback. The largest edge is 480 pixels. MediaPipe pose and obstruction models use the CPU. Wide laptop frames on devices with at least six logical processors use two overlapping pose scans in parallel. When scans take over 50 ms, laptops reporting at least 12 logical processors and 8 GB of memory can process a second frame concurrently. Busy workers skip frames and discard late results.
@@ -92,7 +126,7 @@ Phones use one pose scan per capture. In portrait mode the scan follows the visi
 
 The laptop browser scores touches and renders the 3D view with Canvas 2D only while open. Hardware acceleration depends on the browser. The app does not force a particular GPU. Live timing shows camera frame rate, smoothed ball processing time including pixel capture, pose throughput and latency, and age of the latest tracking frame.
 
-Run `cargo test --locked` for the host and `node --test` for optional browser logic tests on Node 22 or later. A prebuilt detector is included. To rebuild it on Windows, run
+Run `cargo test --locked` for the host and `npm test` for browser logic tests on Node 22 or later. A prebuilt detector is included. To rebuild it on Windows, run
 
 ```powershell
 rustup target add wasm32-unknown-unknown
@@ -102,6 +136,6 @@ Copy-Item -LiteralPath tracker/target/wasm32-unknown-unknown/release/tracker.was
 
 ## Data and assets
 
-Camera analysis runs locally. Phones send tracking data and previews to the laptop. History and preferences stay in the browser. Recording is optional and saves a silent video locally. Get everyone’s permission before recording. Some browsers need microphone permission to list speakers. Jonglage closes that stream immediately. Voice reset uses a separate microphone stream while enabled. The [local keyword detector](public/voice/NOTICE.txt) loads on demand. No audio or voice profiles are saved or uploaded.
+Camera analysis runs locally. Phones send tracking data and previews to the laptop. Browser history and preferences stay in that browser. Desktop settings and decision summaries stay on the laptop. Recording is optional and saves a silent video locally. Get everyone’s permission before recording. Jonglage does not request microphone access.
 
 See [audio credits](public/audio/credits.txt), [voice notes](public/audio/voice-notes.txt) and [MediaPipe notices](public/mediapipe/NOTICE.txt). Redistribution rights for some audio excerpts are unverified.

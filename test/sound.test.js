@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readdirSync, statSync } from 'node:fs'
 import { GameSound, handCalls, groinCalls, spokenClips } from '../public/sound.js'
+import { setupSoundPanel } from '../public/sound-panel.js'
 import { countCues } from '../public/audio/counts.js'
 
 test('German scores keep whole tens, hundreds and the correct form of eins', () => {
@@ -56,6 +57,47 @@ test('each groin hit draws from four equal ranges and previews never reroll', t 
     assert.equal(game.effect('groin'),id)
   }
   assert.equal(draws.length,0)
+})
+
+test('hand and groin choices survive reload, including a switch back to random', t => {
+  const values = new Map([['jonglage.sounds.v2','{"hand":"hand-short"}']])
+  const localStorage = {getItem:k => values.get(k),setItem:(k,v) => values.set(k,v)}
+  function button() {
+    return {
+      dataset:{},classList:{add() {}},children:[],
+      append(child) { this.children.push(child) },
+      setAttribute(key,value) { this[key] = value },
+      querySelector:selector => selector === 'span' ? {} : null,
+      querySelectorAll:() => []
+    }
+  }
+  const elements = {}
+  const document = {createElement:button,getElementById:id => elements[id] ??= button()}
+  for (const [name,value] of Object.entries({localStorage,document,window:{}})) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis,name)
+    Object.defineProperty(globalThis,name,{value,configurable:true})
+    t.after(() => {
+      if (previous) Object.defineProperty(globalThis,name,previous)
+      else delete globalThis[name]
+    })
+  }
+  const game = new GameSound()
+  const stop = setupSoundPanel(game,assert.fail)
+  assert.equal(game.hand,'hand-short')
+  assert.equal(game.groin,'random')
+  elements.handOptions.children[0].onclick()
+  elements.groinOptions.children[2].onclick()
+  stop()
+  assert.equal(elements.randomGroin['aria-pressed'],'false')
+  assert.equal(elements.groinOptions.children[2]['aria-pressed'],'true')
+  const next = new GameSound()
+  setupSoundPanel(next,assert.fail)
+  next.effects.play = key => key
+  assert.equal(next.effect('hand'),'hand')
+  assert.equal(next.effect('groin'),'groin-oof')
+  elements.randomGroin.onclick()
+  assert.equal(elements.randomGroin['aria-pressed'],'true')
+  assert.deepEqual(JSON.parse(values.get('jonglage.sounds.v2')),{hand:'hand',groin:'random'})
 })
 
 test('late landings cancel counting and frequent drops do not spam the floor sample', () => {

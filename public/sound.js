@@ -14,7 +14,7 @@ export const groinCalls = {
 }
 const groinSamples = Object.keys(groinCalls)
 const reactionCountVolume = .52
-const effects = ['floor','ceiling','face','reset', ...Object.keys(handCalls), ...groinSamples]
+const effects = ['floor','ceiling','face', ...Object.keys(handCalls), ...groinSamples]
 const samples = new Map()
 let context
 
@@ -117,6 +117,7 @@ class Channel {
 export class GameSound {
   enabled = true
   hand = 'hand-frechheit'
+  groin = 'random'
   countId = 0
   numbers = new Channel()
   effects = new Channel()
@@ -135,6 +136,10 @@ export class GameSound {
 
   setHand(id) {
     if (Object.hasOwn(handCalls,id)) this.hand = id
+  }
+
+  setGroin(id) {
+    if (id === 'random' || Object.hasOwn(groinCalls,id)) this.groin = id
   }
 
   setEnabled(on) {
@@ -188,6 +193,7 @@ export class GameSound {
     if (kind === 'floor' || kind === 'hand') this.stopCount()
     if (kind === 'hand') return this.playSample(this.hand)
     if (kind === 'groin') {
+      if (this.groin !== 'random') return this.playSample(this.groin)
       const index = Math.floor(Math.random() * groinSamples.length)
       return this.playSample(groinSamples[index])
     }

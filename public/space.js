@@ -116,7 +116,7 @@ export class Room {
     }
     const head = average(k[7],k[8]) ?? k[0]
     k[0] = head?.map(rounded) ?? null
-    this.players.set(p.id,{t,raw,depth,k,height,id:p.id,shirt:p.shirt,seenAt})
+    this.players.set(p.id,{t,raw,depth,k,height,id:p.id,shirt:p.shirt,appearance:p.appearance,seenAt})
   }
 
   step(t,pose,ball) {
@@ -128,7 +128,7 @@ export class Room {
     const players = []
     for (const [id,p] of this.players) {
       if (t-p.t > 380) this.players.delete(id)
-      else players.push({id,k:p.k,faded:t-p.t>200,shirt:p.shirt,seenAt:p.seenAt})
+      else players.push({id,k:p.k,faded:t-p.t>200,shirt:p.shirt,appearance:p.appearance,seenAt:p.seenAt})
     }
     let position = null
     if (ball && ball.r > 0) {

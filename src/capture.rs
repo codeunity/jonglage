@@ -1,0 +1,450 @@
+//! DirectShow capture for the laptop. FFmpeg only acquires and converts
+//! pixels. Ball detection and pose inference run in separate Rust threads.
+use crate::packets::{Ball, Observation, Player, Point, Stamp, Stats, Status};
+use jonglage_pose::Pose;
+use std::{
+    collections::VecDeque,
+    io::Read,
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tracker::NativeDetector;
+
+pub const WIDTH: usize = 480;
+pub const HEIGHT: usize = 270;
+const FRAME_BYTES: usize = WIDTH * HEIGHT * 4;
+const MAX_PENDING: usize = 12;
+
+fn ffmpeg() -> Command {
+    let mut cmd = Command::new("ffmpeg");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Don't open a console window over the scoreboard.
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.args(["-hide_banner", "-nostdin"]).stdin(Stdio::null());
+    cmd
+}
+
+fn device_names(listing: &str) -> Vec<String> {
+    listing
+        .lines()
+        .filter_map(|line| {
+            let start = line.find('"')?;
+            let name = line[start + 1..].strip_suffix("\" (video)")?;
+            (!name.is_empty()).then(|| name.to_owned())
+        })
+        .collect()
+}
+
+pub fn devices() -> Result<Vec<String>, String> {
+    // Listing the DirectShow graph doesn't open a capture stream. The dummy
+    // input deliberately exits with an error after printing the list.
+    let output = ffmpeg()
+        .args(["-list_devices", "true", "-f", "dshow", "-i", "dummy"])
+        .output()
+        .map_err(|e| format!("Cannot list cameras. Install FFmpeg on PATH. {e}"))?;
+    let listing = String::from_utf8_lossy(&output.stderr);
+    if listing.contains("Unknown input format") {
+        return Err("Laptop capture requires a Windows FFmpeg build with DirectShow.".to_string());
+    }
+    Ok(device_names(&listing))
+}
+
+type Pixels = Arc<Vec<u8>>;
+
+struct Frame {
+    stamp: Stamp,
+    pixels: Pixels,
+}
+
+#[derive(Default)]
+struct State {
+    wake: Option<Arc<tokio::sync::Notify>>,
+    events: VecDeque<(Observation, f64)>,
+    preview: Option<Frame>,
+    error: Option<String>,
+    pose_ms: f64,
+    pose_fps: f64,
+}
+
+impl State {
+    fn push(&mut self, data: Observation) {
+        if self.events.len() >= MAX_PENDING {
+            self.events.pop_front();
+        }
+        self.events.push_back((data, now_ms()));
+        if let Some(wake) = &self.wake {
+            wake.notify_one();
+        }
+    }
+
+    fn next(&mut self, epoch: u64, now: f64) -> Option<(Observation, f64)> {
+        while let Some(event) = self.events.pop_front() {
+            let (stamp, deadline) = match &event.0 {
+                Observation::Frame { stamp, .. } => (stamp, 500.),
+                Observation::Pose { stamp, .. } => (stamp, 800.),
+                _ => return Some(event),
+            };
+            if stamp.epoch == epoch && now - stamp.captured_at <= deadline {
+                return Some(event);
+            }
+        }
+        None
+    }
+}
+
+type Shared = Arc<Mutex<State>>;
+
+fn now_ms() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+        * 1000.
+}
+
+pub struct Capture {
+    child: Child,
+    state: Shared,
+    epoch: Arc<AtomicU64>,
+}
+
+impl Capture {
+    pub fn start(name: &str, epoch: Arc<AtomicU64>) -> Result<Self, String> {
+        if name.trim().is_empty() {
+            return Err("Choose a laptop camera first.".to_owned());
+        }
+        let mut cmd = ffmpeg();
+        cmd.args([
+            "-loglevel",
+            "error",
+            "-f",
+            "dshow",
+            "-rtbufsize",
+            "8M",
+            "-framerate",
+            "30",
+            "-i",
+        ])
+        .arg(format!("video={name}"));
+        Self::spawn(cmd, epoch)
+    }
+
+    fn spawn(mut cmd: Command, epoch: Arc<AtomicU64>) -> Result<Self, String> {
+        // Keep the sensor aspect ratio. Avoid software frame duplication,
+        // which corrupts the timing of reversals on a slow camera.
+        let filter = format!(
+            "scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2"
+        );
+        let mut child = cmd
+            .args([
+                "-an",
+                "-vf",
+                &filter,
+                "-fps_mode",
+                "passthrough",
+                "-threads",
+                "1",
+                "-pix_fmt",
+                "rgba",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Cannot start camera capture. Install FFmpeg on PATH. {e}"))?;
+        let stdout = child.stdout.take().unwrap();
+        let state = Shared::default();
+        state.lock().unwrap().push(Observation::PoseStatus {
+            state: Status::Loading,
+            detail: String::new(),
+        });
+        // Zero capacity is intentional. Inference takes the next fresh
+        // frame when ready and can never hold up the ball detector.
+        let (tx, rx) = mpsc::sync_channel(0);
+        let pose_state = state.clone();
+        let pose_epoch = epoch.clone();
+        thread::spawn(move || {
+            if let Err(detail) = pose_loop(rx, &pose_state, &pose_epoch) {
+                pose_state.lock().unwrap().push(Observation::PoseStatus {
+                    state: Status::Error,
+                    detail,
+                });
+            }
+        });
+        let reader = state.clone();
+        let current = epoch.clone();
+        thread::spawn(move || {
+            read_frames(stdout, tx, &reader, &current);
+            reader.lock().unwrap().error = Some(
+                "Laptop camera stopped. Check Windows camera access and close other apps using it."
+                    .to_owned(),
+            );
+        });
+        Ok(Self {
+            child,
+            state,
+            epoch,
+        })
+    }
+
+    pub fn wake_on_input(&self, wake: Arc<tokio::sync::Notify>) {
+        self.state.lock().unwrap().wake = Some(wake.clone());
+        wake.notify_one();
+    }
+
+    pub fn try_recv(&self) -> Option<(Observation, f64)> {
+        self.state
+            .lock()
+            .unwrap()
+            .next(self.epoch.load(Ordering::Acquire), now_ms())
+    }
+
+    pub fn preview(&self) -> Option<Arc<Vec<u8>>> {
+        let frame = self.state.lock().unwrap().preview.take()?;
+        (frame.stamp.epoch == self.epoch.load(Ordering::Acquire)).then_some(frame.pixels)
+    }
+
+    pub fn error(&self) -> Option<String> {
+        self.state.lock().unwrap().error.clone()
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        // Closing the child releases a blocked read. Its sender then closes
+        // and wakes the inference worker without blocking the UI on inference.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+#[derive(Default)]
+struct Rate {
+    last: Option<Instant>,
+    fps: f64,
+}
+
+impl Rate {
+    fn sample(&mut self, now: Instant) -> f64 {
+        if let Some(previous) = self.last.replace(now) {
+            let recent = 1. / now.duration_since(previous).as_secs_f64().max(0.01);
+            self.fps = if self.fps == 0. {
+                recent
+            } else {
+                self.fps * 0.9 + recent * 0.1
+            };
+        }
+        self.fps
+    }
+}
+
+fn read_frames(
+    mut input: impl Read,
+    tx: mpsc::SyncSender<Frame>,
+    state: &Shared,
+    epoch: &AtomicU64,
+) {
+    // Laptop exposure reads the office ball at 191°, same as cameras.js.
+    let mut detector = NativeDetector::new(WIDTH, HEIGHT, 191.);
+    let mut previous = epoch.load(Ordering::Acquire);
+    let mut rate = Rate::default();
+    let mut last_pose = None;
+    loop {
+        let mut pixels = vec![0; FRAME_BYTES];
+        if input.read_exact(&mut pixels).is_err() {
+            return;
+        }
+        let start = Instant::now();
+        let stamp = Stamp {
+            width: WIDTH as u16,
+            height: HEIGHT as u16,
+            captured_at: now_ms(),
+            epoch: epoch.load(Ordering::Acquire),
+        };
+        if stamp.epoch != previous {
+            detector.reset_motion();
+            previous = stamp.epoch;
+            last_pose = None;
+        }
+        let result = detector.update(&pixels, stamp.captured_at).map(|p| Ball {
+            x: p.x,
+            y: p.y,
+            r: p.r,
+            confidence: p.confidence,
+            hit: p.hit_time.is_some(),
+            hit_time: p.hit_time,
+        });
+        let pixels = Arc::new(pixels);
+        if last_pose.is_none_or(|last| start.duration_since(last) >= Duration::from_millis(80))
+            && tx
+                .try_send(Frame {
+                    stamp: stamp.clone(),
+                    pixels: pixels.clone(),
+                })
+                .is_ok()
+        {
+            last_pose = Some(start);
+        }
+        let mut state = state.lock().unwrap();
+        let stats = Some(Stats {
+            wasm: false,
+            frame_ms: start.elapsed().as_secs_f64() * 1000.,
+            pose_ms: state.pose_ms,
+            fps: rate.sample(start),
+            pose_fps: state.pose_fps,
+            send_age_ms: None,
+            capture_time_available: None,
+        });
+        state.preview = Some(Frame {
+            stamp: stamp.clone(),
+            pixels,
+        });
+        state.push(Observation::Frame {
+            stamp,
+            result,
+            stats,
+        });
+    }
+}
+
+fn pose_loop(rx: mpsc::Receiver<Frame>, state: &Shared, epoch: &AtomicU64) -> Result<(), String> {
+    let mut pose = Pose::new()?;
+    state.lock().unwrap().push(Observation::PoseStatus {
+        state: Status::Ready,
+        detail: String::new(),
+    });
+    let mut rate = Rate::default();
+    while let Ok(Frame { stamp, pixels }) = rx.recv() {
+        let started = Instant::now();
+        let people = pose.detect(&pixels, WIDTH, HEIGHT)?;
+        if stamp.epoch != epoch.load(Ordering::Acquire) {
+            continue;
+        }
+        let players = people
+            .into_iter()
+            .map(|p| Player {
+                id: p.id,
+                shirt: None,
+                appearance: None,
+                landmarks: p
+                    .landmarks
+                    .into_iter()
+                    .map(|[x, y, visibility, z]| Point {
+                        x,
+                        y,
+                        visibility,
+                        z: Some(z),
+                    })
+                    .collect(),
+            })
+            .collect();
+        let mut state = state.lock().unwrap();
+        state.pose_ms = started.elapsed().as_secs_f64() * 1000.;
+        state.pose_fps = rate.sample(started);
+        state.push(Observation::Pose { stamp, players });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn only_directshow_video_devices_are_listed() {
+        let listing = r#"[dshow @ ???] "Webcam" (video)
+[dshow @ ???]   Alternative name "@device_pnp_123"
+[dshow @ ???] "Microphone" (audio)
+[dshow @ ???] "Kamera 2" (video)
+Error opening input file dummy."#;
+        assert_eq!(device_names(listing), ["Webcam", "Kamera 2"]);
+    }
+
+    #[test]
+    fn stalled_pose_and_preview_cannot_accumulate_frames() {
+        let state = Shared::default();
+        let epoch = AtomicU64::new(7);
+        let (tx, rx) = mpsc::sync_channel(0);
+        let mut frames = vec![0; FRAME_BYTES * (MAX_PENDING + 4) + 32];
+        frames[FRAME_BYTES * (MAX_PENDING + 3)] = 77;
+        read_frames(Cursor::new(frames), tx, &state, &epoch);
+        assert!(rx.try_recv().is_err());
+        let mut state = state.lock().unwrap();
+        assert_eq!(state.events.len(), MAX_PENDING);
+        let frame = state.preview.take().unwrap();
+        assert_eq!(frame.pixels[0], 77);
+        let now = frame.stamp.captured_at;
+        assert!(matches!(
+            state.next(7, now),
+            Some((Observation::Frame { result: None, .. }, _))
+        ));
+        assert!(state.next(8, now).is_none());
+        state.push(Observation::Frame {
+            stamp: frame.stamp,
+            result: None,
+            stats: None,
+        });
+        assert!(state.next(7, now + 501.).is_none());
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[test]
+    fn synthetic_video_feeds_capture_preview_and_native_pose() {
+        // Run the real conversion and inference pipeline with a generated
+        // black video. No physical input or output device is opened.
+        if ffmpeg().arg("-version").output().is_err() {
+            return; // phone-only installations can omit FFmpeg
+        }
+        let mut cmd = ffmpeg();
+        cmd.args(["-re", "-f", "lavfi", "-i", "color=c=black:s=640x480:r=30"]);
+        let epoch = Arc::new(AtomicU64::new(3));
+        let cap = Capture::spawn(cmd, epoch.clone()).unwrap();
+        let mut frame = false;
+        let mut pose = false;
+        let mut preview = false;
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(8) {
+            assert_eq!(cap.error(), None);
+            while let Some((event, _)) = cap.try_recv() {
+                match event {
+                    Observation::Frame { stamp, result, .. } => {
+                        assert_eq!((stamp.width, stamp.height), (480, 270));
+                        assert!(result.is_none());
+                        frame = true;
+                    }
+                    Observation::Pose { stamp, players } => {
+                        assert_eq!(stamp.epoch, 3);
+                        assert!(players.is_empty());
+                        pose = true;
+                    }
+                    Observation::PoseStatus {
+                        state: Status::Error,
+                        detail,
+                    } => panic!("{detail}"),
+                    _ => {}
+                }
+            }
+            if let Some(pixels) = cap.preview() {
+                assert_eq!(pixels.len(), FRAME_BYTES);
+                assert_eq!(&pixels[..4], &[0, 0, 0, 255]);
+                preview = true;
+            }
+            if frame && pose && preview {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("Incomplete camera feed (frame={frame}, pose={pose}, preview={preview})");
+    }
+}

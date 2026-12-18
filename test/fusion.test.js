@@ -62,6 +62,57 @@ test('one player on both phones fills a laptop blind spot exactly once',()=>{
   assert.equal(frame.players.find(p=>p.id===fourth.id).views,3)
 })
 
+test('a fifth player can join a stable group in view or in a laptop blind spot',()=>{
+  const four=[[1,-1.2,2],[2,1.2,2],[3,-1.2,4],[4,1.2,4]]
+  const newcomer=[5,0,3]
+  for (const phoneOnly of [false,true]) {
+    const {ref,devices,show,calibrate}=setup(2)
+    calibrate()
+    let frame
+    for (let t=6000;t<=8000;t+=100) frame=show(t,[four,[]])
+    const ids=four.map(([id])=>ref.resolvePlayer(devices[0],id,8000)?.id)
+    assert.equal(new Set(ids).size,4)
+    assert.equal(frame.players.length,4)
+    const groups=phoneOnly ? [four,[newcomer]] : [[...four,newcomer],[]]
+    // A possible split on one phone needs sustained evidence. A camera
+    // seeing all five together can establish the new player more quickly.
+    const end=phoneOnly ? 14000 : 9000
+    for (let t=8100;t<=end;t+=100) {
+      frame=show(t,groups)
+      if (phoneOnly && t===9000) {
+        assert.equal(frame.players.length,4)
+        assert.equal(ref.resolvePlayer(devices[1],5,t),null)
+      }
+    }
+    const fifth=ref.resolvePlayer(devices[phoneOnly ? 1 : 0],5,end)?.id
+    assert.ok(fifth && !ids.includes(fifth))
+    assert.deepEqual(frame.players.map(p=>p.id).sort(),[...ids,fifth].sort())
+    assert.equal(frame.fusion.estimated,0)
+  }
+})
+
+test('a calibrated phone keeps the same player moving when the laptop loses sight',()=>{
+  const {ref,devices,show,calibrate}=setup(2)
+  calibrate()
+  for (let t=6000;t<=8000;t+=100) show(t,[[[1,0,2]],[[7,0,2]]])
+  const id=ref.resolvePlayer(devices[0],1,8000)?.id
+  assert.ok(id)
+  // Walk two metres while only the side camera can see the player.
+  for (let t=8100;t<=11500;t+=100) {
+    const z=2+Math.min(2,(t-8000)/1500)
+    const frame=show(t,[[],[[7,0,z]]])
+    assert.deepEqual(frame.players.map(p=>p.id),[id])
+    const player=frame.players[0]
+    assert.ok(!player.faded)
+    assert.ok(Math.abs((player.k[23][2]+player.k[24][2])/2-z)<.25)
+    assert.equal(ref.resolvePlayer(devices[0],1,t),null)
+  }
+  assert.equal(ref.resolvePlayer(devices[1],7,11500)?.id,id)
+  const back=show(11600,[[[9,0,4]],[[7,0,4]]])
+  assert.deepEqual(back.players.map(p=>p.id),[id])
+  assert.equal(back.players[0].views,2)
+})
+
 test('stale poses fade then expire and cannot establish a measured touch',()=>{
   const {ref,room,devices,show,calibrate}=setup(2)
   calibrate()
@@ -135,6 +186,57 @@ test('two people seen together remain separate even wearing the same colours',()
   }
   assert.equal(frame.players.length,2)
   assert.ok(frame.players.every(p=>p.views===2))
+})
+
+test('teammates stay distinct when each is visible only from a different angle',()=>{
+  const {ref,devices,show,calibrate}=setup(2)
+  calibrate()
+  // The cameras number the same two players in opposite orders.
+  for (let t=6000;t<=7200;t+=100) {
+    show(t,[[[1,-.8,3],[2,.8,3]],[[2,-.8,3],[1,.8,3]]])
+  }
+  const link=(i,n,t)=>ref.resolvePlayer(devices[i],n,t)?.id
+  const left=link(0,1,7200), right=link(0,2,7200)
+  assert.ok(left && right && left!==right)
+  assert.equal(link(1,2,7200),left)
+  assert.equal(link(1,1,7200),right)
+  // Approach after the last common sighting, then stay close for longer
+  // than the tracker retains individual camera samples or faded poses.
+  for (let t=7300;t<=30000;t+=100) {
+    const x=Math.max(.3,.8-(t-7200)/2000)
+    const frame=show(t,[[[1,-x,3]],[[1,x,3]]])
+    assert.equal(frame.players.length,2,`merged at ${t} ms`)
+    assert.ok(frame.players.every(p=>!p.faded))
+    assert.ok(frame.players.find(p=>p.id===left)?.k[24][0]<0)
+    assert.ok(frame.players.find(p=>p.id===right)?.k[23][0]>0)
+    // Either withhold an ambiguous link or keep the correct identity.
+    const a=link(0,1,t), b=link(1,1,t)
+    if (a!=null) assert.equal(a,left)
+    if (b!=null) assert.equal(b,right)
+    assert.equal(ref.resolvePlayer(devices[0],2,t),null)
+    assert.equal(ref.resolvePlayer(devices[1],2,t),null)
+  }
+  assert.equal(link(0,1,30000),left)
+  assert.equal(link(1,1,30000),right)
+})
+
+test('independent sightings of one player merge when phone depth recovers',()=>{
+  const {ref,devices,show,calibrate}=setup(2)
+  calibrate()
+  let frame
+  for (let t=6000;t<=7200;t+=100) frame=show(t,[[[1,0,3]],[]])
+  const id=frame.players[0].id
+  // A phone looking along X acquires the player too far down its viewing
+  // ray. Neither camera has ever reported two people in the same frame.
+  for (let t=7300;t<=10500;t+=100) show(t,[[[1,0,3]],[[7,1.8,3]]])
+  for (let t=10600;t<=13000;t+=100) {
+    const error=Math.max(0,1.8-(t-10500)/600)
+    frame=show(t,[[[1,0,3]],[[7,error,3]]])
+  }
+  assert.deepEqual(frame.players.map(p=>p.id),[id])
+  assert.equal(frame.players[0].views,2)
+  assert.equal(ref.resolvePlayer(devices[0],1,13000)?.id,id)
+  assert.equal(ref.resolvePlayer(devices[1],7,13000)?.id,id)
 })
 
 test('correct remote hip bias during a handoff without certifying a distant scoring match',()=>{

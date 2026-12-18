@@ -5,6 +5,32 @@ const pct=(n,total)=>total ? round(100*n/total) : null
 const percentile=(a,p)=>a.length ? round(a.sort((a,b)=>a-b)[Math.ceil(p*a.length)-1]) : null
 const norm=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1],a[2]-b[2])
 
+// Reproduce the scoreboard's correction for late landing calls. Use only
+// replay decisions, never the recorded scores. A missing endpoint denotes
+// a rally already in progress or still live when the recording stopped.
+export function roundScores(calls,start) {
+  const seconds=t=>round((t-start.at)/1000)
+  const rounds=[]
+  let current=start.phase==='live' ? {start:null,score:start.score ?? 0} : null
+  let recent=[]
+  for (const {kind,time} of calls) {
+    if (kind==='toss') current={start:seconds(time),score:0}
+    if (!current) continue
+    if (kind==='count') {
+      recent=recent.filter(t=>time-t<1600)
+      recent.push(time)
+      current.score++
+    }
+    if (!['floor','hand','lost','retrieved','reset'].includes(kind)) continue
+    if (kind==='floor' || kind==='hand') current.score-=recent.filter(t=>t>=time-140).length
+    rounds.push({...current,end:seconds(time),reason:kind})
+    current=null
+    recent=[]
+  }
+  if (current) rounds.push({...current,end:null,reason:null})
+  return rounds
+}
+
 export function touchMetrics(times,{windows,toleranceMs=220}) {
   if (!windows?.length || !(toleranceMs>0)) throw new Error('Provide labelled windows and a positive tolerance')
   const missed=[],extra=[],errors=[]

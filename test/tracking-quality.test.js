@@ -3,10 +3,20 @@ import assert from 'node:assert/strict'
 import { trackingQuality } from '../public/lab.js'
 import { LiveMotion, reviewFrames, replaySample } from '../public/playback.js'
 import { frameIndex } from '../public/space.js'
-import { touchMetrics, motionMetrics, holdout } from '../tools/metrics.mjs'
+import { touchMetrics, motionMetrics, holdout, roundScores } from '../tools/metrics.mjs'
 
 const flight=t=>[t*.001,1.8-4.905e-6*(t-260)**2,2+t*.002,.95]
 const frame=t=>({t,ball:flight(t),players:[],fusion:{primary:'Laptop'},sight:[0,1,0]})
+
+test('round scores remove late bounces, preserve resets and flag partial rallies',()=>{
+  const calls=[['count',1100],['count',1360],['floor',1500],['toss',2000],['count',2100],
+    ['reset',2200],['toss',3000],['count',3200]].map(([kind,time])=>({kind,time}))
+  assert.deepEqual(roundScores(calls,{phase:'live',score:4,at:1000}),[
+    {start:null,end:.5,reason:'floor',score:5},
+    {start:1,end:1.2,reason:'reset',score:1},
+    {start:2,end:null,reason:null,score:1}
+  ])
+})
 
 test('one-to-one point scoring prefers the closest time and reports both misses and extras',()=>{
   const windows=[{start:1,end:3,points:[1.2,1.7,2.1]},{start:4,end:5,points:[]}]

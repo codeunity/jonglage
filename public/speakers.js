@@ -54,7 +54,28 @@ export const speaker = new SpeakerOutput()
 
 const key = 'speaker'
 const el = id => document.getElementById(id)
-const micExplanation = 'Your browser needs microphone permission to list speakers. The mic closes immediately. Nothing is recorded.'
+
+function savedSpeaker() {
+  try {
+    const raw = readSetting(key) || ''
+    // Older versions saved the browser's opaque device ID alone.
+    const value = raw.startsWith('{') ? JSON.parse(raw) : {id:raw}
+    if (typeof value.id === 'string' && value.id && value.id !== 'default') {
+      return {id:value.id,label:typeof value.label === 'string' ? value.label : ''}
+    }
+  } catch {}
+  return {id:'',label:''}
+}
+
+function findSpeaker(outputs,{id,label}) {
+  const exact = outputs.find(d => d.deviceId === id)
+  if (exact || !id || !label || id === 'communications') return exact
+  // A browser can rotate a device ID. Don't guess between identical names
+  // or replace a physical output with a moving system alias.
+  const matches = outputs.filter(d => d.label === label && d.deviceId &&
+    d.deviceId !== 'default' && d.deviceId !== 'communications')
+  if (matches.length === 1) return matches[0]
+}
 
 export function setupSpeakers(notify, stopPreview) {
   const media = navigator.mediaDevices
@@ -70,9 +91,15 @@ export function setupSpeakers(notify, stopPreview) {
     return () => {}
   }
 
-  let preferred = ''
-  try { preferred = readSetting(key) || '' } catch {}
+  let preferred = savedSpeaker()
   let busy = false, refreshPending = false
+
+  function remember(id,label) {
+    if (preferred.id === id && preferred.label === label) return
+    preferred = {id,label}
+    try { writeSetting(key,JSON.stringify(preferred)) }
+    catch { notify('Browser storage unavailable. Speaker applies to this tab only.') }
+  }
 
   function updateList(outputs) {
     const current = outputs.find(d => d.deviceId === 'default')
@@ -81,12 +108,21 @@ export function setupSpeakers(notify, stopPreview) {
       if (!device.deviceId || device.deviceId === 'default') continue
       options.push(new Option(device.label || 'Speaker ' + options.length,device.deviceId))
     }
+    const hasAlternatives = options.length > 1
+    if (preferred.id && !options.some(o => o.value === preferred.id)) {
+      const saved = new Option(preferred.label || 'Saved speaker',preferred.id)
+      saved.disabled = preferred.id !== speaker.id
+      options.push(saved)
+    }
     select.replaceChildren(...options)
-    select.value = speaker.id
+    select.value = preferred.id
     select.title = select.selectedOptions[0]?.text || ''
-    more.hidden = !media.selectAudioOutput && (options.length > 1 || !media.getUserMedia)
-    more.textContent = media.selectAudioOutput ? 'Choose speaker…' : 'Show speakers'
-    note.textContent = !more.hidden && !media.selectAudioOutput ? micExplanation : ''
+    more.hidden = !media.selectAudioOutput
+    note.textContent = more.hidden && !hasAlternatives && !preferred.id
+      ? 'Use your system sound settings to change the speaker in this browser.' : ''
+    if (preferred.id !== speaker.id) {
+      note.textContent = 'Saved speaker unavailable. Using the system default until it reconnects. ' + note.textContent
+    }
   }
 
   // Serialise device changes. A USB or Bluetooth event can arrive while a
@@ -98,44 +134,40 @@ export function setupSpeakers(notify, stopPreview) {
     }
     busy = true
     select.disabled = test.disabled = more.disabled = true
-    let requested = action === 'switch' ? select.value : preferred
+    let requested = action === 'switch' ? select.value : preferred.id
     let outputs, picked
     try {
-      if (action !== 'scan') stopPreview()
+      if (action === 'switch' || action === 'more') stopPreview()
       if (action === 'more') {
-        if (media.selectAudioOutput) {
-          // Supplying the current id can silently reselect it, bypassing the picker.
-          picked = await media.selectAudioOutput()
-          requested = picked.deviceId === 'default' ? '' : picked.deviceId
-          action = 'switch'
-        } else {
-          // Explicit button only. Never open an input on load or on rescan.
-          const stream = await media.getUserMedia({ audio:true, video:false })
-          for (const track of stream.getTracks()) track.stop()
-        }
+        // Supplying the current id can silently reselect it, bypassing the picker.
+        picked = await media.selectAudioOutput()
+        requested = picked.deviceId === 'default' ? '' : picked.deviceId
+        action = 'switch'
       }
       outputs = (await media.enumerateDevices()).filter(d => d.kind === 'audiooutput')
       if (picked && !outputs.some(d => d.deviceId === picked.deviceId)) outputs.push(picked)
-      const available = !requested || outputs.some(d => d.deviceId === requested)
-      const wasConnected = Boolean(speaker.id)
-      await speaker.route(available ? requested : '')
-      if (action === 'switch' && available) {
-        preferred = requested
-        try { writeSetting(key,preferred) } catch {}
+      const device = action === 'switch'
+        ? outputs.find(d => d.deviceId === requested)
+        : findSpeaker(outputs,preferred)
+      const target = device?.deviceId || requested
+      // Some browsers omit an authorized sink from enumerateDevices.
+      // Try its saved ID on startup, even before labels become visible.
+      try {
+        if (action === 'devicechange' && target && !device && speaker.id === target) {
+          await speaker.route('')
+        }
+        await speaker.route(target)
+        remember(target,target && (device?.label || (target === preferred.id ? preferred.label : '')))
+      } catch (error) {
+        if (action === 'switch' || !preferred.id) throw error
+        if (speaker.id) await speaker.route('')
+        if (action === 'devicechange') notify('Speaker disconnected. Using the system default.')
       }
       updateList(outputs)
-      if (!available) {
-        note.textContent = 'Speaker unavailable. Using the system default. ' + note.textContent
-        if (wasConnected) notify('Speaker disconnected. Using the system default.')
-      } else if (action === 'more' && select.options.length === 1) {
-        note.textContent = 'Only the system default is available. Connect another speaker to see it here.'
-      }
     } catch (error) {
       if (outputs) updateList(outputs)
-      select.value = speaker.id
-      if (error.name === 'NotAllowedError' && action === 'more' && !media.selectAudioOutput) {
-        note.textContent = 'Speaker access blocked. Allow microphone access for this site to list speakers.'
-      } else if (error.name !== 'AbortError') {
+      select.value = preferred.id
+      if (error.name !== 'AbortError') {
         note.textContent = 'Could not change the speaker. Check the connection and browser permissions.'
       }
     } finally {
@@ -143,14 +175,24 @@ export function setupSpeakers(notify, stopPreview) {
       select.disabled = test.disabled = more.disabled = false
       if (refreshPending) {
         refreshPending = false
-        refresh()
+        refresh('devicechange')
       }
     }
   }
 
   select.onchange = () => refresh('switch')
   more.onclick = () => refresh('more')
-  media.addEventListener('devicechange',() => refresh())
-  if (preferred) refresh()
+  media.addEventListener('devicechange',() => refresh('devicechange'))
+  if (preferred.id) {
+    refresh()
+    // Audio element routing can require a first user gesture after reload.
+    function retry() {
+      document.removeEventListener('pointerdown',retry)
+      document.removeEventListener('keydown',retry)
+      if (preferred.id !== speaker.id) refresh()
+    }
+    document.addEventListener('pointerdown',retry)
+    document.addEventListener('keydown',retry)
+  }
   return () => refresh()
 }

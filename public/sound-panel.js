@@ -10,6 +10,7 @@ export function setupSoundPanel(game,notify) {
   const panel = el('soundPanel')
   const preview = new GameSound()
   const all = el('playAll')
+  const random = el('randomGroin')
   const status = el('playing')
   const samples = []
   const refreshSpeakers = setupSpeakers(notify,stop)
@@ -21,18 +22,23 @@ export function setupSoundPanel(game,notify) {
   try {
     const saved = JSON.parse(readSetting(preferences))
     game.setHand(saved?.hand)
-    if (saved && 'voice' in saved) saveHand()
+    game.setGroin(saved?.groin)
   } catch { /* The choices still work without browser storage. */ }
 
-  function saveHand() {
-    try { writeSetting(preferences,JSON.stringify({hand:game.hand})) } catch {}
+  function choose(group,effect) {
+    if (group === 'hand') game.setHand(effect)
+    if (group === 'groin') game.setGroin(effect)
+    selected()
+    try { writeSetting(preferences,JSON.stringify({hand:game.hand,groin:game.groin})) }
+    catch { notify('Browser storage unavailable. Sounds apply to this tab only.') }
   }
 
   function selected() {
     for (const {button,group,effect} of samples) {
-      if (group === 'hand') button.setAttribute('aria-pressed',String(effect === game.hand))
+      if (group) button.setAttribute('aria-pressed',String(effect === game[group]))
     }
-    status.textContent = 'Hand call · ' + handCalls[game.hand]
+    random.setAttribute('aria-pressed',String(game.groin === 'random'))
+    status.textContent = handCalls[game.hand] + ' · ' + (groinCalls[game.groin] ?? 'Random')
   }
 
   function stop() {
@@ -81,11 +87,7 @@ export function setupSoundPanel(game,notify) {
       const sample = {button,group,effect}
       samples.push(sample)
       button.onclick = () => {
-        if (group === 'hand') {
-          game.setHand(effect)
-          saveHand()
-          selected()
-        }
+        choose(group,effect)
         play([sample])
       }
     }
@@ -103,6 +105,10 @@ export function setupSoundPanel(game,notify) {
     play([{button:el('playScore'),numbers:[el('sampleScore').valueAsNumber]}])
   }
   test.button.onclick = () => play([test])
+  random.onclick = () => {
+    stop()
+    choose('groin','random')
+  }
   el('compareGroin').onclick = () => play(samples.filter(s => s.group === 'groin'))
   all.onclick = () => current ? stop() : play(samples)
   el('effects').onclick = () => {

@@ -43,3 +43,23 @@ test('an open but stalled preview recovers without replacing the tracking connec
   preview.check(performance.now()+6000)
   assert.equal(preview.socket,null)
 })
+
+test('paired preview reuses the cookie origin without putting credentials in the URL',t=>{
+  const original=globalThis.WebSocket
+  t.after(()=>{globalThis.WebSocket=original})
+  globalThis.WebSocket=class {
+    static OPEN=1
+    readyState=1
+    constructor(url){this.url=url.href}
+    close(){this.readyState=3}
+  }
+  const id='0123456789abcdef0123456789abcdef'
+  const endpoint='wss://127.0.0.1:4174/ws?id='+id
+  const preview=new Preview()
+  for (const suffix of ['', '&token=current-invite']) {
+    const tracking=new WebSocket(new URL(endpoint+suffix))
+    preview.open(tracking,id)
+    assert.equal(preview.socket.url,endpoint+suffix+'&preview=1')
+    preview.close()
+  }
+})

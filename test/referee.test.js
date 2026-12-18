@@ -53,6 +53,107 @@ function round(aspects = [16/9]) {
   return { ref, views, events, observe, path, kinds: () => events.map(e => e.kind) }
 }
 
+test('two views of a shrinking bounce confirm a single floor call despite the visible rise',()=>{
+  const {observe,ref,kinds}=round([1,1])
+  const ys=[.22,.42,.65,.88,.72,.59,.52]
+  ys.forEach((y,i)=>{
+    for (const camera of [0,1]) observe(i*80,y,0,i===3,camera)
+  })
+  ref.flush(1000)
+  assert.deepEqual(kinds(),['floor'])
+  assert.match(ref.detection.evidence,/multiple views/)
+})
+
+test('two partial views of the next elevated kick open a single round at the first contact',()=>{
+  const {observe,ref,views,events,kinds}=round([1,1])
+  ref.reset('waiting',400)
+  for (const [i,v] of views.entries()) {
+    v.landing={time:0,y:.9,fall:.32}
+    v.floor.remember({x:.5,y:.90,r:.022,time:0})
+    for (const [j,y] of [.51,.54,.57,.52,.44].entries()) observe(800+j*60+i*20,y,0,j===4,i)
+    if (!i) assert.deepEqual(kinds(),[])
+  }
+  ref.flush(1500)
+  assert.deepEqual(kinds(),['toss','count'])
+  assert.equal(events[0].time,920)
+})
+
+test('a continuous high pass requires travel on both sides, without a switch of target',()=>{
+  const {views:[view]}=round([1])
+  view.path=[.36,.3,.28,.3,.36].map((y,i)=>({x:.3+.08*i,y,time:i*80,r:.02,confidence:.9}))
+  assert.equal(view.highPass(160),true)
+  view.path[3].x=.33
+  assert.equal(view.highPass(160),false)
+  view.path[3].x=.99
+  assert.equal(view.highPass(160),false)
+  assert.equal(view.stillFlying(-40),false)
+})
+
+test('switching between two targets is not a solo impact, even with repeated frames', () => {
+  for (const [returns,measured] of [[true,false],[false,false],[true,true]]) {
+    const {ref,views:[view],kinds} = round([9/16])
+    view.path = [.51,.63,.63,.5,returns ? .65 : .38].map((x,i) => ({
+      x,y:x>.6 ? .07 : .10,time:50*i,r:.021,confidence:.95
+    }))
+    view.contact = () => measured ?
+      {id:1,part:'leg',distance:.45,strength:.9,time:150,poseTime:150} :
+      {id:-1,part:'player',overview:true,distance:1.35,strength:.42,time:150}
+    ref.decide({time:150,signals:[{view,time:150,kind:'hit'}]})
+    assert.deepEqual(kinds(),returns && !measured ? [] : ['count'])
+    if (returns && !measured) assert.equal(ref.detection.evidence,'Alternating tracker targets')
+  }
+})
+
+test('a changing overview box cannot outweigh a close repeat on the same local track',()=>{
+  const {ref,views:[front,phone]}=round([1,1])
+  const local={id:1,part:'leg',measured:true,strength:.8,time:100,ball:{x:.5,r:.02}}
+  const overview={...local,overview:true,part:'player',strength:1,measured:false}
+  ref.lastPlayer=new Map([[front,local],[phone,overview]])
+  const current=new Map([[front,{...local,time:800}],[phone,{...overview,id:2,time:800}]])
+  assert.equal(ref.changed(current),false)
+  current.get(front).id=3
+  assert.equal(ref.changed(current),true)
+})
+
+test('a change in depth needs a second visible player and cannot erase a measured repeat',()=>{
+  const {ref,views:[front,phone]}=round([1,1])
+  const player={time:300,part:'player',id:1,scale:.2,hips:{x:.8},strength:.5,ball:{x:.5,r:.02}}
+  ref.lastPlayer=new Map([[front,player],[phone,player]])
+  const local={...player,time:1100}
+  const away={...local,id:2,hips:{x:.4},ball:{x:.5,r:.038}}
+  const next=new Map([[front,local],[phone,away]])
+  assert.equal(ref.changed(next),false)
+  away.visibleIds=[1,2]
+  assert.equal(ref.changed(next),true)
+  player.measured=local.measured=true
+  assert.equal(ref.changed(next),false)
+})
+
+test('a nearly vertical incoming ball can turn sideways without rising',()=>{
+  const {views:[v]}=round([1])
+  v.path=[[.49,.42],[.495,.46],[.50,.50],[.50,.54],[.52,.54]]
+    .map(([x,y],i)=>({x,y,time:i*75,r:.02,confidence:.9}))
+  assert.deepEqual(v.turn(),{kind:'turn',time:225})
+  v.lastTurn=-Infinity
+  v.path.at(-1).x=.51
+  assert.equal(v.turn(),null)
+})
+
+test('a complete travelling hop can correct a late floor call unless a kick or a cut intervenes',()=>{
+  for (const reason of ['hop','kick','cut','turn']) {
+    const {ref,views:[v],events}=round([1])
+    v.path=[.4,.48,.56,.63,.70,.65,.61,.59,.58,.59,.61,.65,.70,.67,.65,.64,.65]
+      .map((y,i)=>({x:.25+.012*i,y,time:i*75,r:.02,confidence:.9}))
+    if (reason==='cut') v.path[7].r=.007
+    if (reason==='turn') v.path[8].x+=.09
+    if (reason==='kick') v.contact=t=>t===300 ? {distance:.8,part:'foot'} : null
+    ref.queue(v,{kind:'floor',time:900,resting:true})
+    ref.flush(1500)
+    assert.equal(events.at(-1)?.kind,'floor')
+    assert.equal(events.at(-1)?.time,reason==='hop' ? 300 : 900,reason)
+  }
+})
+
 test('a clipped header after an apex uses the head time and merges with the delayed phone report', () => {
   const {ref,views:[front,phone],events} = round([1,1])
   front.path = [[0,.31,.23],[100,.36,.15],[200,.43,.08],[300,.5,.13],[400,.505,.068]]
@@ -131,6 +232,28 @@ test('one point per change of player, even with late pose data and a second came
     ref.flush(time + 400)
   }
   assert.deepEqual(kinds(), ['count', 'repeat', 'count', 'count'])
+})
+
+test('a return into a blind spot needs a witness that saw both local players together', () => {
+  const {ref,views:[front,side]} = round([1,1])
+  const pass = {id:1,measured:true,time:100}
+  const sender = {id:4,time:140,ball:{r:.02},visibleIds:[4,5]}
+  const recipient = {id:5,time:740,ball:{r:.03}}
+  ref.passFrom = new Map([[front,pass],[side,sender]])
+  ref.lastPlayer = new Map([[side,recipient]])
+  ref.lastDecision = 740
+  const current = new Map([[front,{id:1,measured:true,raised:true,time:1380}]])
+  assert.equal(ref.returnPass(current,null,1380),true)
+  pass.owner = {id:8}
+  assert.equal(ref.returnPass(current,{id:8},1380),true)
+  assert.equal(ref.returnPass(current,{id:9},1380),false)
+  assert.equal(ref.returnPass(current,null,880),false)
+  assert.equal(ref.returnPass(current,null,2500),false)
+  sender.visibleIds = [4]
+  assert.equal(ref.returnPass(current,null,1380),false)
+  sender.visibleIds = [4,5]
+  recipient.support = true
+  assert.equal(ref.returnPass(current,null,1380),false)
 })
 
 test('a shared track distinguishes passes and repeats when different cameras see each kick', () => {
@@ -401,6 +524,21 @@ test('a third camera echo overlapping a merged kick is not a second point', () =
   observe(1050,.7,.045,true,2)
   ref.flush(1600)
   assert.deepEqual(kinds(),['count','count'])
+})
+
+test('check overlap with the latest impact even when all camera reports arrive before flush', () => {
+  for (const last of [0,1,2]) {
+    const {ref,views,observe,kinds} = round([1,1,1])
+    ref.team = false
+    for (const [i,t] of [[0,100],[1,275],[last,430]]) {
+      views[i].pose([player(views[i])],t)
+      observe(t,.7,.045,true,i)
+    }
+    ref.flush(1000)
+    // Camera 0 can resolve both contacts, camera 1 sees only 155 ms
+    // between them, and camera 2 has no independent second observation.
+    assert.deepEqual(kinds(),last === 0 ? ['count','count'] : ['count'])
+  }
 })
 
 test('a glancing header needs a measured head and no face sound', () => {

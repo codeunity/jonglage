@@ -8,8 +8,9 @@ async function rows(log) {
   return text.trim().split('\n').map(line => JSON.parse(line))
 }
 
-test('recording continues past five minutes, stops at fifteen and can end early',t=>{
-  const states=[], downloads=[]
+function fixture(t,getTracking) {
+  const states=[], downloads=[], completions=[], logs=[]
+  let clip=0
   const ctx={fillText(){},fillRect(){},measureText:()=>({width:45})}
   class Canvas {
     captureStream() { return {getTracks:()=>[]} }
@@ -19,21 +20,31 @@ test('recording continues past five minutes, stops at fifteen and can end early'
     start() { this.state='recording'; this.onstart() }
     stop() {
       this.state='inactive'
-      this.ondataavailable({data:new Blob(['clip'],{type:'video/webm'})})
-      this.onstop()
+      this.ondataavailable({data:new Blob(['clip'+(++clip)],{type:'video/webm'})})
+      completions.push(this.onstop())
     }
   }
   for (const [name,value] of Object.entries({
     MediaRecorder:Encoder,HTMLCanvasElement:Canvas,
-    document:{createElement:tag=>tag==='canvas' ? new Canvas() : {click(){downloads.push(this.download)}}}
+    document:{createElement:tag=>tag==='canvas' ? new Canvas() : {click(){downloads.push(this)}}}
   })) {
     const old=Object.getOwnPropertyDescriptor(globalThis,name)
     Object.defineProperty(globalThis,name,{value,configurable:true})
     t.after(()=>old ? Object.defineProperty(globalThis,name,old) : delete globalThis[name])
   }
+  t.mock.method(URL,'createObjectURL',blob=>blob)
+  t.mock.method(URL,'revokeObjectURL',()=>{})
   t.mock.timers.enable({apis:['setTimeout','setInterval']})
-  const recorder=new SessionRecorder({getViews:()=>[],getScore:()=>({score:0}),
-    onState:active=>states.push(active), onError:assert.fail})
+  const recorder=new SessionRecorder({getViews:()=>[],getScore:()=>({score:0}),getTracking,
+    onState(active,log) {
+      states.push(active)
+      if (active) logs.push(log)
+    },onError:assert.fail})
+  return {recorder,states,downloads,completions,logs}
+}
+
+test('recording continues past five minutes, stops at fifteen and can end early',t=>{
+  const {recorder,states,downloads}=fixture(t,()=>null)
   recorder.start()
   t.mock.timers.tick(899999)
   assert.equal(recorder.active,true)
@@ -45,6 +56,50 @@ test('recording continues past five minutes, stops at fifteen and can end early'
   t.mock.timers.tick(900000)
   assert.deepEqual(states,[true,false,true,false])
   assert.equal(downloads.length,2)
+  assert.ok(downloads.every(d=>d.download.endsWith('.webm')))
+})
+
+test('each stop downloads one archive even if the next take starts before packaging finishes',async t=>{
+  let take=0
+  const {recorder,states,downloads,completions,logs}=fixture(t,()=>({take:++take}))
+  recorder.start()
+  logs[0].write('score',{score:11})
+  recorder.stop()
+  recorder.start()
+  logs[1].write('score',{score:22})
+  t.mock.timers.tick(900000)
+  assert.equal(recorder.saving,2)
+  await Promise.all(completions)
+  assert.equal(recorder.saving,0)
+  assert.deepEqual(states,[true,false,true,false])
+  assert.equal(downloads.length,2)
+  for (const {download,href} of downloads) {
+    assert.match(download,/\.zip$/)
+    assert.equal(href.type,'application/zip')
+    const text=await href.text()
+    const [,id]=text.match(/clip([12])/)
+    assert.ok(text.includes('"take":'+id))
+    assert.ok(text.includes('"score":'+id+id))
+    for (const type of ['start','score','stop']) assert.equal(text.split('"type":"'+type+'"').length,2)
+  }
+})
+
+test('camera health distinguishes a stalled tracker from fresh empty poses and omits device identifiers',async()=>{
+  const log=new TrackingLog({})
+  const view={name:'Phone 2',width:720,height:1280,epoch:1,poses:[],frameTime:80,state:'ready',
+    stats:{fps:29,poseFps:1,poseMs:680,deviceId:'private'}}
+  log.input(view,'ball',80,null)
+  log.health(view,100)
+  log.health(view,300)
+  view.poses.push({time:1000,people:[]})
+  log.health(view,1100)
+  view.state='loading'
+  log.health(view,1120)
+  const health=(await rows(log)).filter(r=>r.type==='cameraStatus')
+  assert.deepEqual(health.map(h=>h.poseAgeMs),[null,100,120])
+  assert.equal(health[0].frameAgeMs,20)
+  assert.equal(health[0].poseMs,680)
+  assert.ok(!JSON.stringify(health).includes('private'))
 })
 
 test('video and local log retain actual camera fit states and exposure times',async()=>{

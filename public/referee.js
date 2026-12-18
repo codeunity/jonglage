@@ -58,6 +58,7 @@ class View {
     this.path = []
     this.incoming = -Infinity
     this.lastImpact = null
+    this.openingHit = null
     this.lastBridge = this.lastTurn = this.handCheck = this.lastTop = -Infinity
   }
 
@@ -201,6 +202,27 @@ class View {
     return steps
   }
 
+  // A tracker switching A → B → A → B makes three large steps and two
+  // convincing reversals. Collapse repeated frames at the same target
+  // and look for both returns, so a single genuine reversal stays valid.
+  alternatingTargets(time) {
+    const distance = (a,b) => Math.hypot((a.x-b.x)*this.aspect,a.y-b.y)
+    let a,b,c
+    for (const d of this.path) {
+      if (Math.abs(d.time-time) > MERGE_MS) continue
+      if (c && distance(c,d) < this.aspect*Math.max(c.r,d.r)) continue
+      if (a && d.time-a.time <= 260 && b.time <= time && c.time >= time) {
+        const step = Math.min(distance(a,b),distance(b,c),distance(c,d))
+        if (step > 3*this.aspect*Math.max(a.r,b.r,c.r,d.r) &&
+            Math.max(distance(a,c),distance(b,d)) < step/2) return true
+      }
+      a = b
+      b = c
+      c = d
+    }
+    return false
+  }
+
   // A single blurred or clipped radius is unreliable. Check the apparent
   // depth on the short flight either side of a measured contact.
   flightRadius(ball) {
@@ -336,11 +358,44 @@ class View {
     return p && rebound(this.path,p,this.aspect,this.floor.height(p))
   }
 
+  // A floor call can arrive on the second bounce. Look back for a
+  // complete, shrinking hop at the same height, even if it travelled
+  // sideways. Only correct the time of an already confirmed drop.
+  priorBounce(time) {
+    const bottom = (p,i,path) => p.y > path[i-1]?.y && p.y >= path[i+1]?.y
+    const b = nearest(this.path.filter(bottom),time,70)
+    if (!b || b.y < .6) return null
+    const r = b.r*this.aspect
+    const a = this.path.findLast((p,i,path) => {
+      const dt = b.time-p.time
+      return dt >= 380 && dt <= 900 && Math.abs(p.y-b.y) < 1.6*r &&
+        Math.abs(p.r-b.r) < .3*b.r && bottom(p,i,path)
+    })
+    if (!a) return null
+    const first = this.rebound(a.time,a)
+    if (!first || first.turned || first.fall < 6*r || first.rise > .7*first.fall) return null
+    const arc = this.path.filter(p=>p.time>=a.time && p.time<=b.time)
+    const fraction = p => (p.time-a.time)/(b.time-a.time)
+    const peak = arc.reduce((p,q)=>p.y<q.y ? p : q)
+    if (arc.length < 7 || Math.min(a.y,b.y)-peak.y < 3.5*r || Math.abs(fraction(peak)-.5) > .2) return null
+    // Both horizontal travel and the height above the chord must fit a
+    // single free-flight arc. Reject cuts, deflections and a second apex.
+    const height = (a.y+b.y)/2-peak.y
+    for (const [i,p] of arc.entries()) {
+      const f = fraction(p)
+      if (i && !continuous(arc[i-1],p,this.aspect) ||
+          Math.abs(a.x+f*(b.x-a.x)-p.x) > 1.5*b.r ||
+          Math.abs(a.y+f*(b.y-a.y)-4*f*(1-f)*height-p.y) > 1.5*r) return null
+    }
+    return a.time
+  }
+
   stillFlying(time) {
     const later = this.path.filter(p => p.time > time+25 && p.time < time+340)
     if (later.length < 2) return false
     const last = later.at(-1), r = last.r*this.aspect
-    return later[0].y-last.y > 2.45*r && later.at(-1).time-later[0].time > 45
+    return later[0].y-last.y > 2.45*r && last.time-later[0].time > 45 &&
+      later.every((p,i) => !i || continuous(later[i-1],p,this.aspect))
   }
 
   // At the top of a high pass the ball can leave a low camera entirely.
@@ -362,28 +417,55 @@ class View {
   airborneAt(time) {
     const latest = this.path.findLast(p => p.time <= time+400)
     if (!latest || latest.time < time-110) return false
-    let first, previous, moving = 0, movedAt = -Infinity
+    let first, previous, middle, travelled = 0, movedAt = -Infinity
     for (const p of this.path) {
       if (p.time < time-320 || p.time > time+400) continue
       const r = p.r*this.aspect
       if (!previous || !continuous(previous,p,this.aspect)) {
         first = p
-        moving = 0
-      } else if (Math.hypot((p.x-previous.x)*this.aspect,p.y-previous.y) > r) {
-        moving++
-        movedAt = p.time
+        middle = null
+        travelled = 0
+      } else {
+        const step = Math.hypot((p.x-previous.x)*this.aspect,p.y-previous.y)
+        travelled += step
+        if (step > r) {
+          middle ??= p
+          movedAt = p.time
+        }
       }
       previous = p
-      if (moving < 2 || first.time > time+100 || p.time < time-110 || p.confidence < .55) continue
+      if (!middle || movedAt<=middle.time || first.time > time+100 || p.time < time-110 || p.confidence < .55) continue
+      // Require actual travel through the interval. Switching between
+      // nearby reflections at an image edge is not a continuing flight.
+      const displacement = Math.hypot((p.x-first.x)*this.aspect,p.y-first.y)
+      if (p.time-first.time < 65 || displacement < 3*r || displacement < .55*travelled ||
+          Math.hypot((p.x-middle.x)*this.aspect,p.y-middle.y) < r) continue
       // Before a gap only trust a clearly high trajectory. Near support
       // require continued motion after the reported landing.
       if (movedAt < time+105 && (p.y > .4 || p !== latest &&
           !this.path.some(q => q.time > p.time && q.time <= time+400 && q.break))) continue
-      if (Math.hypot((p.x-first.x)*this.aspect,p.y-first.y) < 3*r) continue
       const level = this.floor.height(p)
       if (p.y < (level == null ? .56 : level-3*r)) return true
     }
     return false
+  }
+
+  // An overview box can move between two background targets during
+  // a high pass. Check for an unbroken flight across the alleged hit
+  // in another view, with measured travel on both sides of that time.
+  highPass(time) {
+    const arc = this.path.filter(p=>Math.abs(p.time-time)<=180)
+    if (arc.length<5 || arc[0].time>time-100 || arc.at(-1).time<time+100) return false
+    const mid = nearest(arc,time,50)
+    if (!mid || mid.y>.4 || mid.confidence<.65) return false
+    const a=arc[0], b=arc.at(-1)
+    const dx = (mid.x-a.x)/mid.r, ex = (b.x-mid.x)/mid.r
+    if (dx*ex<=0 || Math.min(Math.abs(dx),Math.abs(ex))<2) return false
+    // Gravity bends an uninterrupted arc above the line joining its ends.
+    const chord = p => a.y+(b.y-a.y)*(p.time-a.time)/(b.time-a.time)
+    return mid.y < chord(mid)-.45*mid.r*this.aspect &&
+      arc.every((p,i) => !i || (continuous(arc[i-1],p,this.aspect) &&
+        (p.x-arc[i-1].x)*Math.sign(dx) >= -.35*mid.r && p.y <= chord(p)+.5*mid.r*this.aspect))
   }
 
   // Distinguish an abrupt change of direction from the smooth top of a
@@ -445,7 +527,11 @@ class View {
     const minimum = 1.35*r
     // A soft header can reverse horizontal motion with only one frame of
     // upward travel. A nearby player still has to confirm this deflection.
-    const lateral = dx*ex < 0 && Math.abs(ex-dx) > minimum*1.45
+    // A soft pass can turn a nearly vertical descent sideways with
+    // almost no lift. The delayed decision still requires a nearby body.
+    const sideways = dy > minimum && Math.abs(dx) < .5*r && Math.abs(ey) < .35*r &&
+      Math.abs(ex) > .9*r && continuous(a,b,this.aspect) && continuous(b,c,this.aspect)
+    const lateral = sideways || dx*ex < 0 && Math.abs(ex-dx) > minimum*1.45
     if (before < minimum || after < minimum*(lateral ? .5 : .78)) return null
     const sharpTop = dy < -minimum && ey > minimum*.75 &&
       Math.min(-dy/(b.time-a.time),ey/(c.time-b.time)) > r*.021
@@ -579,6 +665,7 @@ export class Referee {
         Math.hypot((result.x-prev.x)*view.aspect,result.y-prev.y) >
           Math.max(prev.r,result.r)*view.aspect*(5+.18*(time-prev.time))) {
       view.path = []
+      view.openingHit = null
       view.seen = -Infinity
       view.floor.reset()
     }
@@ -619,12 +706,13 @@ export class Referee {
       const toss = high?.launch ?? tossTime(view.floor.samples,this.earliest,view.aspect)
       // A low foot lift can turn into a kick between successive frames.
       // Keep that first contact even if the opening toss was partly hidden.
-      const start = toss ?? (hit && this.openingArc(view,hit))
+      const paired = toss == null && hit && this.pairedOpening(view,hit)
+      const start = toss ?? (hit && (paired ? Math.min(hit.time,paired.openingHit.time) : this.openingArc(view,hit)))
       if (start == null || (high?.kind !== 'ceiling' && view.residualBounce(start,time))) return
       // A stale preview or a stationary lookalike elsewhere cannot veto
       // an observed kick on the tracked launch arc.
       for (const other of this.views.values()) {
-        if (hit && (view.contact(hit.time,true,hit.point)?.distance < 1.1 ||
+        if (paired || hit && (view.contact(hit.time,true,hit.point)?.distance < 1.1 ||
           view.rebound(hit.time,hit.point)?.saved)) break
         if (other === view) continue
         const fixed = other.floor.placement(time)
@@ -637,8 +725,10 @@ export class Referee {
       // The first descent may be hidden completely. A later rolling or
       // resting ball in this same view still belongs to this launch.
       view.floor.airborne = true
-      this.earliest = Math.max(start,hit?.time ?? time-(high?.kind === 'ceiling' ? 500 : 195))
-      this.detection = detection('toss',start,1,'Launch arc')
+      this.earliest = paired ? start : Math.max(start,hit?.time ?? time-(high?.kind === 'ceiling' ? 500 : 195))
+      if (paired) this.queue(paired,paired.openingHit)
+      this.detection = paired ? detection('toss',start,2,'Opening kick in two views') :
+        detection('toss',start,1,'Launch arc')
       this.trace?.write('decision',this.detection)
       this.onEvent({ kind:'toss', time:start })
     }
@@ -672,6 +762,27 @@ export class Referee {
         flight:[{view:incoming,ball:end},{view:outgoing,ball:start}]})
       return
     }
+  }
+
+  // After a drop it is possible to kick the next pass before either
+  // camera has a complete launch arc. Require two independently observed
+  // reversals with an energetic departure clear of the supporting feet.
+  pairedOpening(view,hit) {
+    if (!view.landing || hit.bridge || hit.time < this.earliest || hit.time-view.landing.time < 350) return null
+    const p = hit.point ?? nearest(view.path,hit.time,70)
+    if (!p) return null
+    const r = p.r*view.aspect, level = view.floor.height(p)
+    if (level != null && level-p.y < 2.5*r) return null
+    const arc = view.path.filter(q => Math.abs(q.time-p.time) <= 235)
+    const fall = p.y-Math.min(...arc.filter(q=>q.time<p.time).map(q=>q.y))
+    const rise = p.y-Math.min(...arc.filter(q=>q.time>p.time).map(q=>q.y))
+    if (fall < .7*r || rise < Math.max(4*r,.8*fall) ||
+        !arc.every((q,i) => !i || continuous(arc[i-1],q,view.aspect))) return null
+    view.openingHit = hit
+    for (const other of this.views.values()) {
+      if (other !== view && other.openingHit && Math.abs(other.openingHit.time-hit.time)<120) return other
+    }
+    return null
   }
 
   openingArc(view,hit) {
@@ -769,7 +880,8 @@ export class Referee {
           (!contact || contact.ambiguous || contact.part === 'player' ||
             ['leg','foot'].includes(contact.part) && contact.distance > .65)) {
         const ball = own.point ?? nearest(view.path,own.time,85)
-        const kick = ball && activeKick(view.poses,ball,view.aspect)
+        const kick = ball && activeKick(view.poses,ball,view.aspect,
+          hits.length >= 2 && contact?.part === 'player')
         if (kick && (kick.id !== contact?.id || contact.part === 'player' || contact.ambiguous)) contact = kick
       }
       if (contact && contact.distance <= 1.38) {
@@ -810,7 +922,15 @@ export class Referee {
         return r && r.rise > r.r*1.8 && !r.grounded &&
           (!r.weak || (!r.near && c?.distance <= 1 && ['foot','leg'].includes(c.part)))
       }))
+    // Two cameras following the same bounce both see upward travel.
+    // The rebound that corroborates a landing cannot also veto it.
+    const drained = new Set()
+    for (const [i,r] of bounces.entries()) {
+      if (r && r.fall > 3.5*r.r && r.rise < .78*r.fall &&
+          (r.weak || r.near && (!r.saved || r.grounded))) drained.add(hits[i].view)
+    }
     const continued = floor && [...this.views.values()].some(v =>
+      !drained.has(v) &&
       (v !== floor.view || floor.lost) && (v.stillFlying(floor.time) || v.airborneAt(floor.time) ||
         (floor.resting && v.exitedHigh(floor.time)) ||
         (floor.resting && save && hits.some(s => s.view === v) &&
@@ -827,8 +947,7 @@ export class Referee {
     // A soft ball can glance sideways as it lands. Two independent low,
     // shrinking rebounds at the players' feet outweigh that sideways turn.
     const doubleDrop = !kicked && low && rebounds.some(r => r.weak) &&
-      rebounds.filter(r => r.near && !r.saved && r.fall > 3.5*r.r && r.rise < .72*r.fall).length >= 2 &&
-      !rebounds.some(r => r.saved && !r.near)
+      drained.size >= 2 && !rebounds.some(r => r.saved && !r.near)
     const grounded = doubleDrop || !continued && ((floor && (floor.resting || !save)) || weakDrop)
     // A crossing in a second view, a reconstructed point behind a player
     // and a stale pose can each suggest a hand. None proves a foul.
@@ -888,7 +1007,21 @@ export class Referee {
     if (handTouch || grounded) {
       const pickedUp = caught && !directHand && [...this.views.values()].every(v => time-v.incoming > 2400)
       this.phase = 'waiting'
-      const end = handTouch ? time : floor?.time ?? (shrinking ? bounces[0].bounceStart : time)
+      let end = handTouch ? time : floor?.time ?? (shrinking ? bounces[0].bounceStart : time)
+      let earlier = false
+      if (!handTouch && !shrinking) {
+        const cameras = [...this.views.values()]
+        for (const view of cameras) {
+          const prior = view.priorBounce(end)
+          if (prior == null || prior < this.earliest || cameras.some(v => {
+            const c = v.contact(prior,true)
+            return c && !c.ambiguous && (c.swing || c.distance <= 1.1)
+          })) continue
+          end = prior
+          earlier = true
+          break
+        }
+      }
       for (const v of this.views.values()) {
         const p = nearest(v.path,end,120)
         const fall = p && p.y-Math.min(...v.path.filter(q => q.time <= p.time && q.time > end-550).map(q => q.y))
@@ -897,9 +1030,11 @@ export class Referee {
       report.kind = pickedUp ? 'retrieved' : handTouch ? 'hand' : 'floor'
       report.time = end
       report.evidence = handTouch ? (caught ? 'Ball held at the hand' : 'Raised hand at deflection') :
+        earlier ? 'First landing before a shrinking hop' :
         floor?.resting ? 'Ball settled after descent' : floor?.obscured ? 'Low descent out of sight' :
         floor?.lost ? 'Descent to support, then lost' :
         shrinking ? 'Shrinking bounces in place' :
+        doubleDrop ? 'Shrinking rebounds in multiple views' :
         rebounds.some(r => r.grounded) ? 'Rebound at floor height' : 'Weak low rebound'
       // If the ball only comes back rolling seconds after it disappeared,
       // close the previous round quietly. Do not announce a new impact.
@@ -913,11 +1048,14 @@ export class Referee {
     // A phone can report just beyond the first view's merge window but
     // still be a duplicate of the second view of that very same kick.
     // Keep fast consecutive touches when a single view saw both impacts.
-    if (time-this.lastDecision < MERGE_MS ||
-        (time-this.lastDecision < MERGE_MS*1.5 && hits.length &&
-          hits.every(s => s.view.lastImpact?.decision !== this.lastDecision) &&
-          [...this.views.values()].some(v => v.lastImpact?.decision === this.lastDecision &&
-            time-v.lastImpact.time < MERGE_MS))) return
+    if (time-this.lastDecision < MERGE_MS) return
+    if (hits.length && [...this.views.values()].some(v =>
+        v.lastImpact?.decision === this.lastDecision && time-v.lastImpact.time < MERGE_MS) &&
+        !hits.some(s => s.view.lastImpact?.decision === this.lastDecision &&
+          s.time-s.view.lastImpact.time >= MERGE_MS)) {
+      report.evidence = 'Overlaps an earlier camera report'
+      return
+    }
     if (hits.length === 1 && !lifted) {
       if (!save && (continued || rebounds.some(r => r.weak && !r.turned && low))) return
       if (rebounds.length && rebounds[0].fall < .5*rebounds[0].r && !rebounds[0].turned &&
@@ -941,6 +1079,16 @@ export class Referee {
     // Two changes between frozen patches can look like a reversal even
     // next to a stationary shoe. Keep real raised legs on sparse cameras.
     const weakContact = !best?.measured || best.support || best.overview || bounces[0]?.grounded
+    if (hits.length === 1 && !hits[0].bridge && !lifted && !ranked.some(c=>c.measured) &&
+        hits[0].view.alternatingTargets(time)) {
+      report.evidence = 'Alternating tracker targets'
+      return
+    }
+    if (hits.length === 1 && best?.overview && !lifted && !ranked.some(c=>c.measured) &&
+        [...this.views.values()].some(v => v !== hits[0].view && v.highPass(time))) {
+      report.evidence = 'Uninterrupted high pass in another view'
+      return
+    }
     if (this.team && hits.length === 1 && !hits[0].bridge &&
         (!best || (!lifted && weakContact && hits[0].view.path.length >= 4)) &&
         hits[0].view.flightSteps(time) < 3) {
@@ -1007,16 +1155,7 @@ export class Referee {
     const depthPass = this.team && this.depthPass(clear)
     const owner = this.team && !depthPass && this.resolvePlayer && this.sharedPlayer(clear,time)
     let change = !this.team || depthPass ? true : owner?.change ?? this.changed(clear)
-    // A -> B -> A. If the middle kick was seen only on a different
-    // camera, the original player's return can still be established by
-    // their local track and their independently resolved room identity.
-    if (change === null && owner && this.passFrom) {
-      for (const [view,c] of clear) {
-        const from = this.passFrom.get(view)
-        if (from?.owner?.id === owner.id && c.measured && from.id === c.id &&
-            time-from.time < 3000 && time-this.lastDecision > 400) change = true
-      }
-    }
+    if (change === null && this.returnPass(clear,owner,time)) change = true
     const kind = change === null ? 'unknown' : change ? 'count' : 'repeat'
     // A flat or occluded kick can be reported twice, first by the motion
     // recovery path and then by a delayed camera. Leave the second chance
@@ -1033,7 +1172,7 @@ export class Referee {
       for (const hit of hits) hit.view.lastImpact = {time:hit.time,decision:time}
     }
     if (change) {
-      this.passFrom = [...clear.values()].some(c => c.measured && c.swing) ? this.lastPlayer : null
+      this.passFrom = this.lastPlayer
       this.lastPlayer = clear
     }
     else if (change === null && [...clear.values()].some(c => c.id != null && !c.support && c.part !== 'hand') &&
@@ -1136,6 +1275,29 @@ export class Referee {
     return owner
   }
 
+  // A -> B -> A. One camera can miss the middle kick entirely. Its
+  // measured return to A needs either a shared room identity or a second
+  // angle that tracked A and B together and witnessed the pass to B.
+  returnPass(clear,owner,time) {
+    if (!this.passFrom || time-this.lastDecision <= 400) return false
+    for (const [view,c] of clear) {
+      const from = this.passFrom.get(view)
+      if (!from || !c.measured || from.id !== c.id) continue
+      if (owner && from.owner?.id === owner.id && time-from.time < 3000 &&
+          [...this.lastPlayer.values()].some(p => p.measured && p.swing)) return true
+      if ((owner && from.owner?.id !== owner.id) || !from.measured || !c.raised || time-from.time >= 2000 ||
+          this.lastPlayer.has(view)) continue
+      for (const [angle,to] of this.lastPlayer) {
+        const a = this.passFrom.get(angle)
+        if (a?.ball && to.ball && !a.support && !to.support && Number.isInteger(a.id) && a.id >= 0 &&
+            Number.isInteger(to.id) && to.id >= 0 &&
+            a.id !== to.id && a.visibleIds?.includes(to.id) &&
+            Math.abs(a.time-from.time) < MERGE_MS && Math.abs(to.time-this.lastDecision) < MERGE_MS) return true
+      }
+    }
+    return false
+  }
+
   changed(clear) {
     if (!this.lastPlayer.size) return clear.size ? true : null
     const known = map => new Map([...map].filter(([,c]) => c.id != null))
@@ -1148,6 +1310,14 @@ export class Referee {
     for (const [view,c] of current) {
       const prior = previous.get(view)
       if (!prior || c.time-prior.time > 2300 || c.support || prior.support) continue
+      // When the players line up, the ball can cross between two
+      // simultaneously visible people with almost no sideways movement.
+      // A large change of scale corroborates the local switch in depth.
+      if (c.id !== prior.id && c.id >= 0 && prior.id >= 0 && c.ball && prior.ball &&
+          c.time-prior.time > 400 && c.time-prior.time < 1500 &&
+          (c.visibleIds?.includes(prior.id) || prior.visibleIds?.includes(c.id)) &&
+          Math.min(c.ball.r,prior.ball.r) < .56*Math.max(c.ball.r,prior.ball.r) &&
+          c.hips && prior.hips && Math.abs(c.hips.x-prior.hips.x) > Math.max(c.scale,prior.scale)) distinct = true
       if (c.id === prior.id) {
         if (c.measured && prior.measured) stable = true
       } else if (c.id >= 0 && prior.id >= 0 && (c.measured || prior.measured) &&
@@ -1155,6 +1325,24 @@ export class Referee {
           (c.visibleIds?.includes(prior.id) || prior.visibleIds?.includes(c.id))) distinct = true
     }
     if (distinct && !stable) return true
+    // A broad person box can switch IDs when a bystander walks through
+    // it. Prefer a consistent local pose track at both endpoints if the
+    // only votes for a pass are from such boxes.
+    let repeat = false, pass = false, overviewChange = false
+    for (const [view,c] of current) {
+      const a = previous.get(view)
+      if (!a || c.time-a.time>1500) continue
+      if (a.overview || c.overview) {
+        if (a.id !== c.id) overviewChange = true
+        continue
+      }
+      if (c.id<0 || a.id<0) continue
+      if (a.id !== c.id) pass = true
+      else if (a.ball && c.ball && (a.raised && c.raised || !a.support && !c.support) &&
+          Math.abs(a.ball.x-c.ball.x) < (a.raised && c.raised ? 10 : 6)*Math.max(a.ball.r,c.ball.r) &&
+          Math.min(a.ball.r,c.ball.r) > .7*Math.max(a.ball.r,c.ball.r)) repeat = true
+    }
+    if (repeat && !pass && overviewChange) return false
     const change = previous.size && current.size ? differentPlayer(previous,current) : null
     if (change || (change === false && [...current].some(([view,c]) => {
       const before = previous.get(view)

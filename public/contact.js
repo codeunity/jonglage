@@ -13,7 +13,7 @@ export function bodies(players, aspect, poseTime) {
   // Keep the original frame's IDs even when the referee fills in missing
   // players from adjacent poses. Two tracks seen together are distinct.
   const visibleIds = players.map(p => p.id)
-  return players.flatMap(({ id, landmarks, shirt }) => {
+  return players.flatMap(({ id, landmarks, shirt, appearance }) => {
     // z, when available, is in metres relative to the person's hips. Keep
     // it for joint comparisons only. It is not distance from the camera.
     const points = landmarks.map(p => p && p.visibility >= .48 ?
@@ -30,7 +30,7 @@ export function bodies(players, aspect, poseTime) {
     // the pelvis and a shin pointing up, even if the spine is horizontal.
     if (shoulders.y > hips.y-.25*scale && [25,26].every(i => points[i]?.y < hips.y-.12*scale) &&
         [27,28].some(i => points[i]?.y < hips.y-.8*scale)) return []
-    return [{ id, shirt, points, shoulders, hips, scale, poseTime, visibleIds }]
+    return [{ id, shirt, appearance, points, shoulders, hips, scale, poseTime, visibleIds }]
   })
 }
 
@@ -250,9 +250,9 @@ export function outsideReach(poses, ball, aspect, contact) {
 // than the active player's knee or toe. Look for an actual approach to
 // the impact, with a stable pelvis and a lower supporting foot. A pose
 // alone must never create a new event.
-export function activeKick(poses, ball, aspect) {
+export function activeKick(poses, ball, aspect, corroborated = false) {
   const p = { x:ball.x*aspect,y:ball.y }, r = ball.r*aspect
-  let best
+  let best, inferred
   for (const pose of poses) {
     const age = Math.abs(pose.time-ball.time)
     if (age > 125) continue
@@ -261,6 +261,26 @@ export function activeKick(poses, ball, aspect) {
       for (const side of [0,1]) {
         const support = k[28-side], knee = k[25+side], toe = k[31+side]
         if (!support || support.y < hips.y+.95*scale) continue
+        // A high kick can hide the shoe against another player. Only infer
+        // the kicker at a corroborated impact when the thigh rises towards
+        // the ball and the other foot stays planted. This is a player
+        // association, never a measured foot or an additional impact.
+        if (corroborated && knee && knee.y < hips.y+.16*scale &&
+            Math.abs(knee.x-hips.x) > .7*scale && (p.x-knee.x)*(knee.x-hips.x) > 0 &&
+            Math.abs(p.y-knee.y) < .45*scale && dist(knee,p) < 1.15*scale &&
+            poses.some(old => {
+              const dt = pose.time-old.time
+              if (dt < 80 || dt > 345) return false
+              const before = old.people.find(v => v.id === id)
+              const from = before?.points[25+side], planted = before?.points[28-side]
+              return from && planted && dist(before.hips,hips) < .35*scale &&
+                dist(planted,support) < .28*scale && from.y-knee.y > .38*scale &&
+                dist(from,p)-dist(knee,p) > .45*scale
+            })) {
+          if (inferred && inferred.id !== id) inferred = null
+          else if (inferred !== null) inferred = {id,shirt,visibleIds,scale,hips,part:'player',
+            distance:1.32,strength:.52,poseTime:pose.time,time:ball.time}
+        }
         const extended = toe && Math.abs(toe.x-hips.x) > .78*scale &&
           support.y-toe.y > .3*scale && toe.y < hips.y+1.25*scale
         const lifted = knee && knee.y < hips.y+.23*scale && Math.abs(knee.x-p.x) <= r+.27*scale
@@ -295,7 +315,7 @@ export function activeKick(poses, ball, aspect) {
       }
     }
   }
-  return best
+  return best ?? inferred
 }
 
 // A single raised limb can be a step or a held pose. During a short

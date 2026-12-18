@@ -1,0 +1,20 @@
+{
+  "description": "Four-camera composite. Team scores in supplied order. The short rally near 20 s has another possible match near 28 s. Landing times are approximate visual review marks, not independent test data. The obscured ending near 73 s is excluded from timed evaluation.",
+  "scores": [6, 2, 5, 4, 2, 9, 5, 5, 8, 3, 40, 11],
+  "landings": {
+    "toleranceMs": 350,
+    "windows": [
+      {"start": 6.7, "end": 16.4, "points": [15.0]},
+      {"start": 19, "end": 23, "points": [21.15]},
+      {"start": 27, "end": 43, "points": [30.45, 41.15]},
+      {"start": 46.3, "end": 53, "points": [48.1, 51.5]},
+      {"start": 57.6, "end": 64, "points": [62.1]},
+      {"start": 79.6, "end": 89, "points": [86.9]},
+      {"start": 100.6, "end": 108.1, "points": [103.15, 107.75]},
+      {"start": 115.7, "end": 126, "points": [125.1], "note": "The low patch near 117.66 is not a landing."},
+      {"start": 134.4, "end": 140, "points": [138.8]},
+      {"start": 143.5, "end": 195, "points": [192.45]},
+      {"start": 203.7, "end": 217.3, "points": [216.05]}
+    ]
+  }
+}

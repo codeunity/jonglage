@@ -11,6 +11,16 @@ function descent() {
   return {floor,send}
 }
 
+test('an unrelated stationary target after a gap cannot inherit a descent or end a rally',()=>{
+  const floor=new Floor()
+  floor.airborne=true
+  floor.landings=[{x:.5,y:.90,r:.046,time:0}]
+  const sample=(time,y,r)=>floor.observe({x:.5,y,r,confidence:.9},time,9/16)
+  for (let t=0;t<=200;t+=50) sample(t,.515,.018)
+  for (let i=0;i<18;i++) assert.equal(sample(435+i*50,Math.min(.86+i*.015,.90),.046),null)
+  assert.equal(floor.samples[0].time,435)
+})
+
 test('a roll after a long occlusion ends the round at its measured landing', () => {
   const {send} = descent()
   assert.equal(send(1500,.34,.88,.024),null)

@@ -75,17 +75,18 @@ function cost(track,o) {
     return .58+distance(track,o)
   }
   const prior=track.samples.get(o.cam)
-  const same=prior?.p.id===o.p.id && o.t-prior.t<1100
+  const same=prior?.p.id===o.p.id && o.t-prior.t<1650
   const local=same && distance(prior,o)<1.55
   // When one camera's range briefly drifts, keep following a continuous
-  // local track rather than creating a second figure for it. Never relax
-  // the gate for a new ID, a large local jump or a scoring link.
+  // local track. Give a returning reference pose a chance to correct an
+  // offset phone. The referee still requires raw spatial agreement.
   const following=local && prior.streak>=3 && o.t-prior.t<460 && distance(prior,o)<.65
   for (const [cam,p] of track.samples) {
-    if (cam!==o.cam && Math.abs(o.t-p.t)<200 && distance(o,p)>(following ? 1.95 : 1.35)) return Infinity
+    if (cam!==o.cam && Math.abs(o.t-p.t)<200 && distance(o,p)>(following || o.cam.primary ? 2.35 : 1.45)) return Infinity
   }
-  const d=distance(track,o)
-  const margin=o.cam.primary ? 1 : 1.15
+  const direct=o.cam.primary && o.t-track.center?.t<30000 && distance(track,o)<2.6
+  const d=direct ? Math.min(distance(track,o),distance(track.center,o)+.15) : distance(track,o)
+  const margin=o.cam.primary ? 1.3 : 1.15
   if (d>Math.min(2.4,margin+dt*.0026+(local ? .95 : 0))) return Infinity
   const shirt=appearance(track.shirt,o.p.shirt)
   return d+shirt*.65+(dt>1000 ? .12 : 0)-(following ? 1.08 : local ? .68 : 0)
@@ -132,6 +133,46 @@ function lifted(k) {
   return false
 }
 
+// Shared by the live room and offline review of labelled camera poses.
+// Rank fresh views first. The same ordered list supplies missing joints.
+export function preferredView(a,recent,t) {
+  // A delayed laptop pose used to hide a kick already seen by a
+  // phone. Use a short preference for the current angle only when
+  // capture times and visible joints are otherwise comparable.
+  const rank=o=>{
+    let complete=0
+    for (const i of [13,14,15,16,25,26,27,28,31,32]) if (o.p.k[i]) complete++
+    const kick=o.t>=a.seenAt && lifted(o.p.k)
+    return .36*o.fit.quality+complete*.027+(o.cam.primary ? .12 : 0)+(kick ? .36 : 0)+
+      (o.cam===a.source ? .18 : 0)-(t-o.t)/320
+  }
+  return recent.sort((l,r)=>rank(r)-rank(l))[0]
+}
+
+export function updatePose(a,recent) {
+  const best=recent[0]
+  const k=joints(best,a)
+  for (const o of recent.slice(1)) {
+    const paired=!o.ambiguous && o.streak>=3 && !best.ambiguous && best.streak>=3
+    if (Math.abs(o.t-best.t)>115 || distance(best,o)>(paired ? 1.15 : .8)) continue
+    const other=joints(o,a)
+    orient(other,k)
+    completePose(k,other)
+  }
+  if (!a.pose || best.t>a.seenAt) {
+    a.pose ??= new Athlete()
+    a.k=a.pose.update(k,best.t)
+    a.source=best.cam
+    a.seenAt=best.t
+  } else if (best.t===a.seenAt && recent.length>1) {
+    // A slightly delayed camera may supply missing landmarks. Retain
+    // the original stamp and never mutate a frame already recorded.
+    orient(k,a.k)
+    a.k=a.k.slice()
+    completePose(a.k,k)
+  }
+}
+
 function move(track,pos,t,rate) {
   const dt=Math.max(35,t-track.updated)
   const amount=Math.min(rate,(.12+dt*.003)/Math.max(.01,distance(track,pos)))
@@ -141,6 +182,67 @@ function move(track,pos,t,rate) {
   track.vx=track.vx*.6+.4*dx/dt
   track.vz=track.vz*.6+.4*dz/dt
   track.updated=t
+}
+
+// Choose clothing separately from the best pose. A phone seeing a kick
+// shouldn't change the player's colours with every camera handoff. Let
+// another clear angle supply missing details, e.g. feet below the laptop.
+function dress(track,o) {
+  const {appearance,shirt}=o.p
+  if ((!appearance && !shirt) || (track.appearance && (o.ambiguous || o.streak<3))) return
+  const next=appearance?.shirt || !shirt ? appearance : {...appearance,shirt}
+  const previous=track.appearance
+  if (!previous || o.cam.primary || o.cam===track.clothingSource || o.t-track.clothingTime>900) {
+    track.appearance={...previous,...next}
+    track.clothingSource=o.cam
+    track.clothingTime=o.t
+  } else if (Object.keys(next).some(key=>previous[key]==null)) {
+    track.appearance={...next,...previous}
+  }
+}
+
+// A repeated simultaneous count is evidence of how many people the group
+// contains. Never accumulate held poses or add up different cameras. This
+// is a prior for uncertain arrivals, not a limit on the number of players.
+function recordGroup(cam,observations) {
+  const t=cam.lastPose
+  const n=observations.filter(o=>o.t===t).length
+  const times=cam.countTimes ??= []
+  for (let i=1;i<=n;i++) {
+    const exposures=times[i] ??= []
+    exposures.push(t)
+    if (exposures.length>4) exposures.shift()
+    if (exposures.length===4 && t-exposures[0]<=2000) {
+      cam.groupSeen ??= []
+      cam.groupSeen[i]=t
+    }
+  }
+}
+
+function groupSize(cameras,t) {
+  let n=0
+  for (const {groupSeen} of cameras) {
+    if (!groupSeen) continue
+    for (let i=n+1;i<groupSeen.length;i++) if (t-groupSeen[i]<45000) n=i
+  }
+  return n
+}
+
+// A new sighting alongside the existing group may be a split from another
+// view. Wait for separation, two independent angles, or continued evidence
+// from that angle. Someone entering alongside everyone else passes quickly.
+function confirmed(a,best,recent,tracks,size,t) {
+  const present=tracks.filter(b=>b.id && t-b.t<2600)
+  if (size>=2 && present.length>=size) {
+    const split=present.some(b=>distance(a,b)<3 && !(t-a.distinct?.get(b)<2000))
+    if (split) a.uncertain=t
+    const independent=recent.length>=2 && recent.every(o=>o.streak>=3 && !o.ambiguous) &&
+      present.every(b=>distance(a,b)>2)
+    if (!independent && t-a.uncertain<900) return best.t-best.since>=5000
+  }
+  const close=present.some(b=>distance(a,b)<1.55 && !recent.some(o=>b.samples.get(o.cam)?.t===o.t))
+  const required=close ? (best.cam.primary ? 6 : 10) : (best.cam.primary ? 3 : 5)
+  return (recent.length>=2 && !close) || best.streak>=required
 }
 
 // A track has at most one observation from any given camera at a time.
@@ -172,10 +274,12 @@ class People {
     }
     if (!observations.length) return
     cam.lastPose=Math.max(...observations.map(o=>o.t))
+    recordGroup(cam,observations)
     const pairs=[]
     for (const o of observations) {
       for (const track of this.tracks) {
-        const score=cost(track,o)
+        // Prefer an established, plausible match over a tentative duplicate.
+        const score=cost(track,o)+(track.id ? 0 : .38)
         if (score<1.6) pairs.push({track,o,score})
       }
     }
@@ -214,7 +318,23 @@ class People {
       const consistent=last?.p.id===o.p.id && o.t-last.t<430 && distance(last,o)<.88
       o.streak=consistent ? last.streak+1 : 1
       o.since=consistent ? last.since : o.t
+      if (!cam.primary && consistent) {
+        const anchor=track.samples.get(primary)
+        o.agrees=anchor && Math.abs(o.t-anchor.t)<180 ? distance(anchor,o)<.38 : last.agrees
+      }
       track.samples.set(cam,o)
+      // A short average of stable primary observations dampens depth jumps at handoffs.
+      if (cam.primary && o.streak>=3) {
+        const c=track.center
+        if (!c || o.t-c.t>30000) track.center={x:o.x,z:o.z,t:o.t}
+        else {
+          const w=.08
+          c.x+=(o.x-c.x)*w
+          c.z+=(o.z-c.z)*w
+          c.t=o.t
+        }
+      }
+      dress(track,o)
       if (cam.primary || !track.shirt) track.shirt=o.p.shirt ?? track.shirt
       track.t=Math.max(track.t,o.t)
       track.hits++
@@ -230,7 +350,9 @@ class People {
       }
       // Avoid overconfident ID changes at a crossing, after reacquisition
       // or while an auxiliary camera's alignment is still uncertain.
-      if (track.id && o.streak>=3 && !o.ambiguous && distance(track,o)<.68 && distance(track,o.raw)<.68 && o.fit.quality>=.68) {
+      const measured=track.measured ?? track
+      if (track.id && o.streak>=3 && !o.ambiguous && distance(measured,o)<.68 &&
+          distance(measured,o.raw)<.68 && o.fit.quality>=.68) {
         cam.links.push({id:track.id,local:o.p.id,time:o.t,confidence:Math.min(.97,.64+.34*o.fit.quality)})
       }
     }
@@ -245,7 +367,7 @@ class People {
       const a=this.tracks[i]
       for (let j=i+1;j<this.tracks.length;j++) {
         const b=this.tracks[j], d=distance(a,b)
-        if (d>.8 || Math.max(t-a.t,t-b.t)>1500) continue
+        if (Math.max(t-a.t,t-b.t)>1500) continue
         let distinct=false
         for (const [cam,o] of a.samples) {
           const other=b.samples.get(cam)
@@ -254,9 +376,23 @@ class People {
           // Keep the two identities if this camera was following both
           // continuously before one stepped in front of the other.
           const overlap=Math.min(o.t,other.t)-Math.max(o.since,other.since)
+          // Preserve independent identities beyond the lifetime of the
+          // last samples. Weak keys expire with the other track.
+          if (o.t===other.t && Math.min(o.streak,other.streak)>=4 && distance(o,other)>.48) {
+            a.distinct ??= new WeakMap()
+            b.distinct ??= new WeakMap()
+            a.distinct.set(b,o.t)
+            b.distinct.set(a,o.t)
+          }
           if (o.t===other.t || (a.source===cam && b.source===cam && overlap>=400)) distinct=true
         }
-        if (distinct || (d>.52 && appearance(a.shirt,b.shirt)>.46)) continue
+        const together=a.distinct?.get(b)
+        // Even a long split across angles is safe if both original local
+        // tracks have been observed continuously since the joint sighting.
+        const continuous=p=>[...p.samples.values()].some(o=>o.since<=together && t-o.t<430)
+        if (d>.8 || distinct || t-together<20000 ||
+            (together!=null && continuous(a) && continuous(b)) ||
+            (d>.52 && appearance(a.shirt,b.shirt)>.46)) continue
         const keepA=Boolean(a.id)===Boolean(b.id) ? a.hits>=b.hits : Boolean(a.id)
         const [keep,discard]=keepA ? [a,b] : [b,a]
         for (const [cam,o] of discard.samples) {
@@ -299,24 +435,15 @@ class People {
     this.tracks=this.tracks.filter(a=>t-a.t<(a.hits>=12 ? 12000 : 1600))
     for (const cam of cameras) this.assign(cam,t,cameras[0])
     this.reconcile(t)
+    const size=groupSize(cameras,t)
     if (cameras[0]?.view.room) this.support(cameras[0],t)
     const players=[]
     for (const a of this.tracks) {
-      for (const [cam,o] of a.samples) if (t-o.t>1400 || !cameras.includes(cam)) a.samples.delete(cam)
+      for (const [cam,o] of a.samples) if (t-o.t>2100 || !cameras.includes(cam)) a.samples.delete(cam)
       const recent=[...a.samples.values()].filter(o=>t-o.t<=365)
       if (recent.length && a.dirty) {
         a.dirty=false
-        // A delayed laptop pose used to hide a kick already seen by a
-        // phone. Use a short preference for the current angle only when
-        // capture times and visible joints are otherwise comparable.
-        const rank=o=>{
-          let complete=0
-          for (const i of [13,14,15,16,25,26,27,28,31,32]) if (o.p.k[i]) complete++
-          const kick=o.t>=a.seenAt && lifted(o.p.k)
-          return .36*o.fit.quality+complete*.027+(o.cam.primary ? .12 : 0)+(kick ? .36 : 0)+
-            (o.cam===a.source ? .18 : 0)-(t-o.t)/320
-        }
-        const best=recent.sort((l,r)=>rank(r)-rank(l))[0]
+        const best=preferredView(a,recent,t)
         let x=0,z=0,w=0
         for (const o of recent) {
           if (distance(best,o)>1.1) continue
@@ -325,37 +452,23 @@ class People {
           z+=o.z*weight
           w+=weight
         }
-        move(a,{x:x/w,z:z/w},t,.57)
-        const k=joints(best,a)
-        for (const o of recent.slice(1)) {
-          const paired=!o.ambiguous && o.streak>=3 && !best.ambiguous && best.streak>=3
-          if (Math.abs(o.t-best.t)>115 || distance(best,o)>(paired ? 1.15 : .8)) continue
-          const other=joints(o,a)
-          orient(other,k)
-          completePose(k,other)
+        x/=w
+        z/=w
+        // Keep visual corrections out of the acceptance gate for scoring.
+        a.measured ??= {x:a.x,z:a.z,vx:0,vz:0,updated:a.updated}
+        move(a.measured,{x,z},t,.57)
+        if (t-a.center?.t<12000 && !recent.some(o=>o.cam.primary) && !best.agrees) {
+          // A depth disagreement at a handoff often lasts until the next
+          // clean reference pose. Limit that jump while the player stays
+          // close. Release the correction as the player travels away.
+          const delta=distance(a.center,{x,z})
+          const f=.72*clamp((2.3-delta)/1.1,0,1)*clamp((12000-(t-a.center.t))/4000,0,1)
+          x+=f*(a.center.x-x)
+          z+=f*(a.center.z-z)
         }
-        if (!a.pose || best.t>a.seenAt) {
-          a.pose ??= new Athlete()
-          a.k=a.pose.update(k,best.t)
-          a.source=best.cam
-          a.seenAt=best.t
-        } else if (best.t===a.seenAt && recent.length>1) {
-          // A slightly delayed camera may supply missing landmarks. Retain
-          // the original stamp and never mutate a frame already recorded.
-          orient(k,a.k)
-          a.k=a.k.slice()
-          completePose(a.k,k)
-        }
-        if (!a.id) {
-          // A depth error can split one person during a camera handoff.
-          // Give nearby tracks time to converge before showing a duplicate.
-          const uncertain=this.tracks.some(b=>b.id && t-b.t<620 && distance(a,b)<1.55 &&
-            !recent.some(o=>b.samples.get(o.cam)?.t===o.t))
-          const required=uncertain ? (best.cam.primary ? 6 : 10) : (best.cam.primary ? 3 : 5)
-          if ((recent.length>=2 && !uncertain) || best.streak>=required) {
-            a.id=this.nextId++
-          }
-        }
+        move(a,{x,z},t,.57)
+        updatePose(a,recent)
+        if (!a.id && confirmed(a,best,recent,this.tracks,size,t)) a.id=this.nextId++
       }
       if (!a.id || !a.k) continue
       const age=t-a.t
@@ -378,7 +491,7 @@ class People {
       // position never feeds back into the identity or scoring history.
       const dt=clamp(age-350,0,200)
       const k=faded ? a.k.map(v=>v && [round(v[0]+a.vx*dt),v[1],round(v[2]+a.vz*dt)]) : a.k
-      players.push({id:a.id,k,faded,views:recent.length,seenAt:a.seenAt})
+      players.push({id:a.id,k,faded,views:recent.length,seenAt:a.seenAt,appearance:a.appearance})
     }
     return players
   }

@@ -1,24 +1,11 @@
+import { Outfit, patchColor } from './outfit.js'
+
 // All positions refer to the unmirrored, upright frame used for ball tracking.
 const normalized = n => Number.isFinite(n) ? Math.round(Math.max(0, Math.min(1, n)) * 10000) / 10000 : 0
 
 function landmark({ x, y, visibility }) {
   const inside = x >= 0 && x <= 1 && y >= 0 && y <= 1
   return { x: normalized(x), y: normalized(y), visibility: inside ? normalized(visibility) : 0 }
-}
-
-function shirtColor(ctx, x, y, scale) {
-  // Use only the middle of the shirt. The median ignores a stripe or a small
-  // object in front of it. Never send these image patches to another device.
-  const size = Math.min(17, 2 * Math.floor(scale * .09) + 1)
-  x = Math.round(x - size / 2)
-  y = Math.round(y - size / 2)
-  if (x < 0 || y < 0 || x + size > ctx.canvas.width || y + size > ctx.canvas.height) return null
-  const pixels = ctx.getImageData(x, y, size, size).data
-  const channel = new Uint8Array(size * size)
-  return [0, 1, 2].map(c => {
-    for (let i = 0; i < channel.length; i++) channel[i] = pixels[4*i + c]
-    return channel.sort()[Math.floor(channel.length / 2)]
-  })
 }
 
 function detections(poses, ctx, world) {
@@ -44,7 +31,7 @@ function detections(poses, ctx, world) {
     // to half a body. Allow deep bends and high kicks on an upright camera.
     if (sy - hy > .5 * scale) continue
     if (people.some(p => Math.hypot(p.x - x, p.y - y) < .28 * Math.min(scale, p.scale))) continue
-    const shirt = shirtColor(ctx, sx * .6 + hx * .4, sy * .6 + hy * .4, scale)
+    const shirt = patchColor(ctx, sx * .6 + hx * .4, sy * .6 + hy * .4, scale * .09)
     people.push({ x, y, scale, landmarks, shirt })
     if (people.length === 6) break
   }
@@ -112,6 +99,7 @@ export function mergeTiles(tiles,w) {
 }
 
 const poseCanvas = () => document.createElement('canvas').getContext('2d', { willReadFrequently: true })
+const POSE_DEADLINE = 450
 
 export class PoseTracker {
   constructor({ onStatus = () => {}, onResult = () => {}, parallel = false } = {}) {
@@ -120,6 +108,8 @@ export class PoseTracker {
     this.onStatus = onStatus
     this.onResult = onResult
     this.state = 'stopped'
+    this.reducedLoad = false
+    this.retried = false
     this.generation = 0
     this.nextId = 1
     this.ctx = poseCanvas()
@@ -129,12 +119,14 @@ export class PoseTracker {
   reset() {
     this.generation++
     this.tracks = []
+    this.lateResults = 0
     this.nextFrame = this.lastCapture = this.lastWide = -Infinity
     this.ms = this.fps = 0
   }
 
   stop() {
     this.reset()
+    this.reducedLoad = this.retried = false
     this.closeWorkers()
     this.loading = null
     this.model?.close()
@@ -168,7 +160,7 @@ export class PoseTracker {
   // One complete capture per lane. Tiled workers must sample the same shirt
   // pixels as their own landmarks, even if a newer frame finishes first.
   addLane(count,ctx) {
-    const lane = { workers:[], ctx, ready:false }
+    const lane = { workers:[], ctx, ready:false, loadingAt:performance.now() }
     this.lanes.push(lane)
     const fail = () => {
       if (!this.lanes.includes(lane)) return
@@ -225,10 +217,23 @@ export class PoseTracker {
   update(source, time = performance.now()) {
     if (!source) return
     if (this.state === 'stopped') return this.start()
+    // A mobile worker can disappear without firing onerror. Check only
+    // while new frames arrive, using the phone's clock, not relay time.
+    const primary = this.lanes[0]
+    if (!this.parallel && primary &&
+        (primary.job && performance.now()-primary.job.started > 4000 ||
+         !primary.ready && performance.now()-primary.loadingAt > 20000)) {
+      this.closeWorkers()
+      this.reset()
+      if (this.retried) return this.status('error','Player detector did not respond')
+      this.retried = true
+      return this.start()
+    }
     if (this.state !== 'ready') return
-    const width = source.videoWidth ?? source.width, height = source.videoHeight ?? source.height
+    const width = source.videoWidth ?? source.displayWidth ?? source.width
+    const height = source.videoHeight ?? source.displayHeight ?? source.height
     if (!width || !height || source.readyState < 2) return
-    const scale = Math.min(1, 640 / Math.max(width, height))
+    const scale = Math.min(1, (this.reducedLoad ? 416 : 640) / Math.max(width, height))
     const w = Math.round(width * scale), h = Math.round(height * scale)
     if (this.width !== w || this.height !== h) {
       this.reset()
@@ -285,9 +290,15 @@ export class PoseTracker {
 
   result(poses,time,world,ctx,started) {
     const duration = performance.now()-started
-    // A suspended tab can resume with an old worker message. The dropped
-    // result must not influence identity, rate control or the next capture.
-    if (duration > 450) return
+    this.retried = false
+    // Keep stale landmarks out of scoring. One suspended tab or late
+    // capture is harmless. Repeated misses on a phone warrant less work
+    // until the camera is restarted, even if no scan has ever succeeded.
+    if (duration > POSE_DEADLINE) {
+      if (!this.parallel && ++this.lateResults >= 3) this.reducedLoad = true
+      return
+    }
+    this.lateResults = 0
     this.ms = this.ms ? .85*this.ms+.15*duration : duration
     if (Number.isFinite(this.lastCapture)) {
       const gap = time-this.lastCapture
@@ -311,12 +322,14 @@ export class PoseTracker {
     }
     const players = people.map(({ x, y, scale, landmarks, shirt, track }) => {
       if (!track) {
-        track = { id: this.nextId++, x, y, vx: 0, vy: 0, time }
+        track = { id: this.nextId++, x, y, vx: 0, vy: 0, time, outfit: new Outfit() }
         this.tracks.push(track)
       }
       const dt = Math.max(50, time - track.time)
       const vx = (x - track.x) * .55 / dt + .45 * track.vx
       const vy = (y - track.y) * .55 / dt + .45 * track.vy
+      // Display colours are independent of the shirt used for association.
+      const appearance = track.outfit.update(ctx,landmarks,scale,shirt,time)
       // The blue ball can temporarily cover the entire patch.
       if (shirt && track.shirt) {
         shirt = shirt.map((value, i) => Math.round(.2 * value + .8 * track.shirt[i]))
@@ -327,7 +340,7 @@ export class PoseTracker {
         track.top=Math.min(y-1.17*scale,...ys)
         track.bottom=Math.max(y+2.18*scale,...ys)
       }
-      return { id: track.id, landmarks, shirt }
+      return { id: track.id, landmarks, shirt, appearance }
     })
     this.onResult({ time, players })
   }

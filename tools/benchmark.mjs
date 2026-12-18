@@ -7,7 +7,7 @@ import { createInterface } from 'node:readline'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { playerMetrics } from './players.mjs'
-import { touchMetrics, motionMetrics, holdout, contactMetrics } from './metrics.mjs'
+import { touchMetrics, motionMetrics, holdout, contactMetrics, roundScores } from './metrics.mjs'
 
 const {values:options,positionals:[file]}=parseArgs({
   options:{modules:{type:'string',default:'public'},labels:{type:'string'},out:{type:'string'}},
@@ -66,7 +66,10 @@ for await (const line of lines) {
     view.resize(width,height,epoch)
   }
   if (type==='mode') ref.team=team
-  if (type==='roundReset' && !['lost','retrieved'].includes(source)) reset()
+  if (type==='roundReset' && !['lost','retrieved'].includes(source)) {
+    calls.push({kind:'reset',time:at})
+    reset()
+  }
   if (type==='pose') v.pose(value,time)
   if (type==='scene') v.scene(value,time)
   if (type==='ball') {
@@ -99,13 +102,17 @@ for (let t=start.at;t<=now;t+=25) {
   live.push({...read(current,shown.t),delay:current ? t-shown.t : null})
 }
 const counts=calls.filter(c=>c.kind==='count').map(c=>c.time-start.at)
+const landings=calls.filter(c=>c.kind==='floor').map(c=>c.time-start.at)
 const marked=labels && JSON.parse(labels)
+if (marked && !marked.windows && !marked.landings) throw new Error('Provide touch or landing windows')
 const report={
   version:1,input:input.digest('hex'),labels:labels ? digest(labels) : null,
   source:start.source ?? 'Tracking log',durationSec:Math.round((now-start.at)/1000),
   frames:frames.length,points:counts.length,
-  touches:marked ? touchMetrics(counts,marked) : null,
-  contacts:marked ? contactMetrics(marked.windows.flatMap(w=>w.points).map(p=>sample(reviewed,start.at+p*1000))) : null,
+  rounds:roundScores(calls,start),
+  landings:marked?.landings ? touchMetrics(landings,marked.landings) : null,
+  touches:marked?.windows ? touchMetrics(counts,marked) : null,
+  contacts:marked?.windows ? contactMetrics(marked.windows.flatMap(w=>w.points).map(p=>sample(reviewed,start.at+p*1000))) : null,
   replay:motionMetrics(replay),live:motionMetrics(live),holdout:holdout(frames,impacts,reviewFrames),
   players:playerMetrics(reviewed),
   measured:frames.filter(f=>f.ball && !f.ballEstimated).length,

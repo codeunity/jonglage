@@ -1,12 +1,12 @@
 import { readSetting, writeSetting } from './settings.js'
+import { setupDecisions } from './decisions.js'
 import { isReplayLink, setupLab } from './lab.js'
 import { setupFusion } from './fusion.js'
 import { Referee } from './referee.js'
 import { BallLoss } from './ball-loss.js'
 import { GameSound } from './sound.js'
-import { setupVoiceReset } from './voice-reset.js'
 import { setupSoundPanel } from './sound-panel.js'
-import { SessionRecorder, TrackingLog } from './recorder.js'
+import { SessionRecorder } from './recorder.js'
 import { setupCameras, resetCameras, status, clips, recordingStatus } from './cameras.js'
 
 const el = id => document.getElementById(id)
@@ -21,8 +21,8 @@ let rounds = [], muted = false, connected = false
 try {
   const saved = JSON.parse(readSetting('rounds') || '[]')
   if (Array.isArray(saved)) rounds = saved.filter(r => Number.isSafeInteger(r?.score) && r.score >= 0 && Number.isFinite(r.duration))
-  muted = readSetting('muted') === 'yes'
 } catch { /* Scores remain available for this session. */ }
+try { muted = readSetting('muted') === 'yes' } catch {}
 
 function icon(element, name) {
   element.style.setProperty('--icon','url(/icons/' + name + '.svg)')
@@ -159,7 +159,9 @@ function adjust(delta, automatic = false) {
     autoHits = []
     showEvent('Score adjusted')
   }
+  const before = total
   total = Math.max(0,total+delta)
+  if (!automatic && total !== before) decision('correction',delta > 0 ? 'Added one touch' : 'Removed one touch')
   paintScore()
   if (delta <= 0) return sound.stopCount()
   if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
@@ -189,8 +191,14 @@ function endRound(kind, time, manual = false, silent = false) {
   if (!manual) total = Math.max(0,total-autoHits.filter(t => t >= time-140).length)
   endedAt = performance.now()
   elapsed = time-started
+  // Record the corrected final score before saveRound clears it. The
+  // lost-ball timer and the user's buttons don't have a camera report.
+  if (kind === 'lost') decision(kind,'No ball motion for three seconds')
+  else if (manual && kind !== 'retrieved') decision(kind,'Manual call')
+  else decision(kind,ref.detection?.evidence,ref.detection)
+  ref.trace?.write('roundEnd',{kind,time,score:total,manual:manual && ['floor','hand','reset'].includes(kind),silent})
   ending = { hand:'Hand touch',floor:'Floor',lost:'Ball out of view',retrieved:'Ball picked up',
-    voice:'Voice reset',reset:'Round reset' }[kind]
+    reset:'Round reset' }[kind]
   previousPlayer = ref.lastPlayer
   saveRound(ending)
   phase = 'armed'
@@ -209,12 +217,12 @@ function resetRound(source) {
   const now = performance.now()
   ref.trace?.write('roundReset',{ source,score:total,phase })
   // A reset is not a detected impact. Save the full score and preserve Undo.
-  endRound(['lost','retrieved','voice'].includes(source) ? source : 'reset',now,true,true)
-  if (source === 'voice') sound.effect('reset')
+  endRound(['lost','retrieved'].includes(source) ? source : 'reset',now,true,true)
 }
 
 function onCall({ kind, time, effect, part, silent }) {
   if (kind === 'toss') {
+    decision(kind,ref.detection?.evidence,ref.detection)
     previousPlayer = null
     phase = 'live'
     started = time
@@ -227,6 +235,7 @@ function onCall({ kind, time, effect, part, silent }) {
   if (kind === 'retrieved') return resetRound('retrieved')
   if (kind === 'hand' || kind === 'floor') return endRound(kind,time,false,silent)
   if (kind === 'ceiling') {
+    decision(kind,ref.detection?.evidence,ref.detection)
     showEvent('Ceiling!')
     sound.effect('ceiling')
     return
@@ -236,6 +245,7 @@ function onCall({ kind, time, effect, part, silent }) {
     autoHits.push(time)
     adjust(1,true)
   }
+  decision(kind,ref.detection?.evidence,ref.detection)
   const label = kind === 'repeat' ? 'Same player · No point' : kind === 'unknown' ?
     'Player unclear · Check the score' : part === 'head' ? 'Header · +1' : 'Touch · +1'
   showEvent(effect ? (effect === 'face' ? 'Face!' : 'Ouch!') + ' · ' + label : label)
@@ -259,7 +269,8 @@ function nextPhase(resume = false) {
       total = previous.score
       elapsed = previous.duration
       history(true)
-    }
+      decision('undo','Restored previous round')
+    } else decision('resume','Resumed play')
     started = now-(resume ? elapsed : 0)
     phase = resume ? 'live' : 'waiting'
     reset(phase,now)
@@ -273,10 +284,15 @@ function nextPhase(resume = false) {
       el('clock').textContent = time(elapsed)
       previousPlayer = ref.lastPlayer
       phase = 'review'
-    } else phase = 'paused'
+      decision('review','Stopped to check the score')
+    } else {
+      phase = 'paused'
+      decision('pause','Paused play')
+    }
     reset('ready',now)
   } else {
     sound.stopCount()
+    decision('finish','Saved round manually')
     saveRound('Manual')
     phase = 'waiting'
     reset('waiting',now)
@@ -309,6 +325,7 @@ function showPhase() {
 for (const mode of ['team','solo']) {
   el(mode).onclick = () => {
     ref.team = mode === 'team'
+    decision('mode',ref.team ? 'Team scoring' : 'Solo scoring')
     ref.trace?.write('mode',{ team:ref.team })
     el('team').setAttribute('aria-pressed',String(ref.team))
     el('solo').setAttribute('aria-pressed',String(!ref.team))
@@ -339,12 +356,6 @@ el('add').onclick = () => adjust(1)
 el('floorCall').onclick = () => endRound('floor',performance.now(),true)
 el('handCall').onclick = () => endRound('hand',performance.now(),true)
 el('resetRound').onclick = () => resetRound('button')
-setupVoiceReset(notify,duration => {
-  // A command begun during the previous rally must not erase a fresh toss.
-  if (phase !== 'live' || performance.now()-duration<started) return
-  const dialog=document.querySelector('dialog[open]')
-  if (!dialog || (dialog.id === 'lab' && el('labMode').textContent === 'Live')) resetRound('voice')
-})
 
 function audioButton() {
   const action = muted ? 'Unmute' : 'Mute'
@@ -353,11 +364,12 @@ function audioButton() {
   el('sound').classList.toggle('muted',muted)
 }
 el('sound').onclick = () => {
-  const previewStopped = stopPreview()
-  muted = previewStopped || !muted
+  stopPreview()
+  muted = !muted
   sound.setEnabled(!muted)
   audioButton()
-  try { writeSetting('muted',muted ? 'yes' : 'no') } catch {}
+  try { writeSetting('muted',muted ? 'yes' : 'no') }
+  catch { notify('Browser storage unavailable. Mute applies to this tab only.') }
 }
 
 // Browsers may require the first interaction to unlock audio. Scoring
@@ -369,26 +381,20 @@ for (const event of ['pointerdown','keydown','touchend']) {
 
 const recorder = new SessionRecorder({
   getViews:clips,
+  getTracking:() => el('includeTracking').checked ? {score:total,phase,team:ref.team} : null,
   getScore:() => ({ score:total, frame:ref.combined?.log.frames.at(-1), clock:time(elapsed), label:el('state').textContent,
     event:phase === 'armed' ? savedCall() : eventText }),
-  onState(active, stamp) {
+  onState(active, log) {
     recordingStatus(active)
     recordingState(active)
     const save = el('saveTracking')
-    if (active) {
-      save.hidden = true
-      save.onclick = null
-      ref.trace = new TrackingLog({score:total,phase,team:ref.team},stamp)
-    } else {
-      const log = ref.trace
-      ref.trace = null
-      log.finish()
-      save.hidden = false
-      save.onclick = () => log.download()
-    }
+    ref.trace = active ? log : null
+    save.hidden = active || !log
+    save.onclick = save.hidden ? null : () => log.download()
     recordAt = performance.now()
     el('record').classList.toggle('recording',active)
-    tool('record',active ? 'circle-stop' : 'circle-dot',active ? 'Stop and download video' : 'Record a session')
+    if (!active && log) notify('Saving video and tracking log together…')
+    tool('record',active ? 'circle-stop' : 'circle-dot',active ? 'Stop and download recording' : 'Record a session')
     el('record').querySelector('span').textContent = active ? 'Stop · 00:00' : 'Record'
     keepAwake()
   },
@@ -404,7 +410,7 @@ el('recordStart').onclick = () => {
   recorder.start()
 }
 window.addEventListener('beforeunload',event => {
-  if (!recorder.active) return
+  if (!recorder.active && !recorder.saving) return
   event.preventDefault()
   event.returnValue = true
 })
@@ -449,6 +455,7 @@ audioButton()
 ref.reset('waiting',performance.now())
 setupFusion(ref)
 const recordingState=setupLab(ref)
+const decision = setupDecisions(ref,() => total,notify)
 const connect = setupCameras(ref,() => recorder.active,notify)
 // A direct review link should not take over live phones or start a camera.
 if (isReplayLink(location.hash)) {

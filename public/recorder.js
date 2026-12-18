@@ -1,4 +1,5 @@
 import { minimumPairs } from './ball-geometry.js'
+import { recordingZip } from './recording-zip.js'
 
 const width = 1280
 const height = 720
@@ -105,7 +106,7 @@ function drawFrame(ctx, views, { score, clock, label, event, frame }) {
   }
 }
 
-// The log can be saved minutes later. Both files identify the same take.
+// Both entries and any separately downloaded log identify the same take.
 const recordingStamp = () => new Date().toISOString().slice(0, 19).replaceAll(':', '-')
 
 function download(chunks, mimeType, stamp, extension = mimeType.includes('mp4') ? '.mp4' : '.webm') {
@@ -154,6 +155,17 @@ export class TrackingLog {
     this.write(type,{ camera:camera.id,time,value })
   }
 
+  health(view,time) {
+    const camera = this.views.get(view)
+    if (!camera || (camera.state === view.state && time-camera.reported < 1000)) return
+    camera.state = view.state
+    camera.reported = time
+    const age = t => Number.isFinite(t) ? Math.max(0,Math.round(time-t)) : null
+    const { fps,poseFps,poseMs } = view.stats ?? {}
+    this.write('cameraStatus',{ camera:camera.id,time,state:view.state,
+      frameAgeMs:age(view.frameTime),poseAgeMs:age(view.poses.at(-1)?.time),fps,poseFps,poseMs })
+  }
+
   calibration(frame) {
     // Capture state changes immediately and refresh the fit details once
     // per second. No poses, camera connection IDs or pixels in these rows.
@@ -174,14 +186,20 @@ export class TrackingLog {
     this.views.clear()
   }
 
+  blob() {
+    return new Blob([...this.chunks,this.buffer],{type:'application/x-ndjson'})
+  }
+
   download() {
-    download([...this.chunks,this.buffer],'application/x-ndjson',this.stamp,'.tracking.jsonl')
+    download([this.blob()],'application/x-ndjson',this.stamp,'.tracking.jsonl')
   }
 }
 
 export class SessionRecorder {
-  constructor({ getViews, getScore, onState, onError }) {
-    Object.assign(this, { getViews, getScore, onState, onError })
+  saving = 0
+
+  constructor({ getViews, getScore, getTracking, onState, onError }) {
+    Object.assign(this, { getViews, getScore, getTracking, onState, onError })
   }
 
   get supported() {
@@ -212,7 +230,10 @@ export class SessionRecorder {
       if (MediaRecorder.isTypeSupported?.(mp4)) options.mimeType = mp4
       const recorder = new MediaRecorder(stream, options)
       const stamp = recordingStamp()
-      const session = {}
+      const state = this.getTracking?.()
+      // Bind the log to this encoder. Another recording can begin while
+      // this one is still flushing its final chunks or building its ZIP.
+      const session = { log:state ? new TrackingLog(state,stamp) : null }
       recorder.onstart = () => {
         session.ready = true
         if (session.drain) {
@@ -227,17 +248,31 @@ export class SessionRecorder {
         if (data.size) chunks.push(data)
       }
       recorder.onerror = () => { session.failed = true }
-      recorder.onstop = () => {
+      recorder.onstop = async () => {
         clearTimeout(session.drain)
         this.endCapture(session)
         stream.getTracks().forEach(track => track.stop())
-        if (!chunks.length) return this.onError('No video was recorded. Try recording again.')
         try {
-          download(chunks, chunks[0].type || recorder.mimeType, stamp)
+          if (!chunks.length) {
+            session.log?.download()
+            return this.onError('No video was recorded. Try recording again.')
+          }
+          const type = chunks[0].type || recorder.mimeType
+          if (session.log) {
+            try {
+              const archive = await recordingZip(stamp,new Blob(chunks,{type}),session.log.blob())
+              download([archive],'application/zip',stamp,'.zip')
+            } catch {
+              download(chunks,type,stamp)
+              return this.onError('Could not package the log. Video downloaded separately. Open Record to save the log.')
+            }
+          } else download(chunks,type,stamp)
+          if (session.failed) this.onError('Recording stopped early. Check the downloaded clip.')
         } catch {
-          return this.onError('This browser could not download the recording.')
+          this.onError('This browser could not download the recording.')
+        } finally {
+          this.saving--
         }
-        if (session.failed) this.onError('Recording stopped early. Check the downloaded clip.')
       }
       const draw = () => {
         try {
@@ -251,7 +286,7 @@ export class SessionRecorder {
       this.session = session
       session.frames = setInterval(draw, 1000 / fps)
       session.timeout = setTimeout(() => this.stop(), limit)
-      this.onState(true,stamp)
+      this.onState(true,session.log)
       draw()
     } catch {
       stream?.getTracks().forEach(track => track.stop())
@@ -263,8 +298,10 @@ export class SessionRecorder {
     if (session !== this.session) return
     clearInterval(session.frames)
     clearTimeout(session.timeout)
+    this.saving++
     this.session = null
-    this.onState(false)
+    this.onState(false,session.log)
+    session.log?.finish()
   }
 
   stop() {

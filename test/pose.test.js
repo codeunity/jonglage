@@ -67,6 +67,7 @@ test('busy desktop tiles overlap independently and never emit out-of-order poses
   w[0].finish(true)
   w[1].finish()
   assert.deepEqual(results[0].players[0].shirt,[100,100,100])
+  assert.deepEqual(results[0].players[0].appearance.shirt,[100,100,100])
   send(250)
   w[1].finish()
   w[0].finish(true)
@@ -96,6 +97,15 @@ test('portrait cameras reproject the crop, discard inferred off-crop feet and pe
   assert.equal(p.landmarks[27].visibility,0)
   assert.equal(p.id,results[0].players[0].id)
   assert.equal(workers.length,1)
+})
+
+test('a direct phone frame retains its upright dimensions and original pose time',t=>{
+  const {pose,workers,results}=fixture(t,false)
+  pose.update({displayWidth:720,displayHeight:1280,codedWidth:1280,codedHeight:720,color:123},413.75)
+  assert.deepEqual([pose.ctx.canvas.width,pose.ctx.canvas.height],[360,640])
+  workers[0].finish(true)
+  assert.equal(results[0].time,413.75)
+  assert.deepEqual(results[0].players[0].shirt,[123,123,123])
 })
 
 test('portrait crops protect recent heads and shoes, then release stale bounds',()=>{
@@ -145,4 +155,79 @@ test('a fast phone worker sustains 15 Hz poses from 30 Hz without adding a worke
   assert.equal(w.length,1)
   w[0].finish()
   assert.equal(results.at(-1).time,1100)
+})
+
+test('a silent phone worker is replaced once and late messages cannot release its replacement',t=>{
+  let now=0
+  t.mock.method(performance,'now',()=>now)
+  const {pose,workers,results,send}=fixture(t,false)
+  send(870000)
+  now=500
+  send(880000)
+  assert.equal(workers.length,1,'relay clock changes cannot trigger a restart')
+  now=4100
+  send(880100)
+  assert.ok(workers[0].stopped)
+  assert.equal(pose.state,'loading')
+  workers[1].ready()
+  send(880200)
+  workers[0].finish(true)
+  assert.equal(pose.busy,true)
+  assert.deepEqual(results,[])
+  workers[1].finish(true)
+  assert.deepEqual(results.map(r=>r.time),[880200])
+  assert.equal(pose.state,'ready')
+})
+
+test('a stalled phone model load has a bounded retry and a manual restart remains possible',t=>{
+  let now=0
+  t.mock.method(performance,'now',()=>now)
+  const {pose,workers,send}=fixture(t,false)
+  pose.stop()
+  send(0)
+  now=15000
+  send(now)
+  assert.equal(workers.length,2)
+  now=21000
+  send(now)
+  assert.ok(workers[1].stopped)
+  now=42000
+  send(now)
+  assert.equal(pose.state,'error')
+  assert.ok(workers[2].stopped)
+  now=70000
+  send(now)
+  assert.equal(workers.length,3)
+  pose.stop()
+  send(now)
+  workers[3].ready()
+  assert.equal(pose.state,'ready')
+})
+
+test('only consecutive slow phone scans reduce load and stale poses never reach the game',t=>{
+  let now=0
+  t.mock.method(performance,'now',()=>now)
+  const {pose,workers,results}=fixture(t,false)
+  const scan=duration=>{
+    pose.update({width:720,height:1280,color:100},now)
+    now+=duration
+    workers[0].finish(true)
+    now+=100
+  }
+  scan(500)
+  scan(60)
+  scan(500)
+  scan(500)
+  assert.equal(pose.reducedLoad,false)
+  scan(500)
+  assert.equal(pose.reducedLoad,true)
+  assert.equal(results.length,1)
+  scan(180)
+  assert.equal(pose.ctx.canvas.height,416)
+  assert.equal(pose.ctx.canvas.width,234)
+  assert.equal(results.length,2)
+  assert.equal(results[1].players[0].landmarks[11].y,.3)
+  assert.equal(workers.length,1)
+  pose.stop()
+  assert.equal(pose.reducedLoad,false)
 })

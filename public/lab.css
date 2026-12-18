@@ -26,14 +26,17 @@
 .legend,#depthNote,#labMessage{pointer-events:none}
 .legend{left:16px;right:16px;top:15px;font-size:13px;font-weight:700;color:#e0eaf4;flex-wrap:wrap;row-gap:6px}
 #labMode{color:#ff994b;font-size:11px;letter-spacing:1.2px;text-transform:uppercase}
+.labStatus,#depthNote,#labMessage:not(:empty){border-radius:8px;background:#0b141fd9;padding:6px 9px}
+.labStatus{display:flex;align-items:center;gap:8px}
 #labAlignment{margin-left:auto;padding:5px 9px;border-radius:8px;background:#0b141fcd;color:#78dcff;font-size:12px;font-variant-numeric:tabular-nums}
 #labAlignment.pending{color:#ffc585}
 #labMessage{left:10%;width:80%;text-align:center;top:42%;font-size:15px;line-height:1.6;color:#e1e9f4}
-#depthNote{left:16px;bottom:19px;color:#c3d2e0;font-size:12px}
+#depthNote{left:16px;bottom:15px;color:#e0eaf4;font-size:12px;max-width:calc(100% - 230px)}
 .angles{right:12px;bottom:12px;gap:4px}
 .angles button,.playback button,#verdict button{background:#151e29d9;padding:8px 11px;font-size:13px}
 .angles button:hover,.playback button:hover,#verdict button:hover{background:#2b3846}
-.angles [aria-pressed=true],#verdict [aria-pressed=true]{color:#fff;border-color:#ff8a2c;background:#ff760d16}
+.angles [aria-pressed=true]{color:#ffbd85;border-color:#ff9b4e;background:#292119ed}
+#verdict [aria-pressed=true]{color:#fff;border-color:#ff8a2c;background:#ff760d16}
 .playback{border-top:1px solid var(--line);border-bottom:1px solid var(--line);padding:12px 16px;gap:7px}
 #labBack,#labNext{font-size:23px;line-height:16px}
 #labPlay i{width:16px;height:16px}
@@ -85,7 +88,7 @@
   #labSessions small{font-size:11px}
   .playback{gap:3px;padding:10px 6px}
   .playback button,.angles button{padding:7px}
-  #depthNote{font-size:11px;bottom:16px;left:8px;max-width:55%}
+  #depthNote{font-size:11px;bottom:12px;left:8px;max-width:calc(100% - 188px)}
   #labTip,#labStats,#trackingQuality{margin-inline:13px}
   #labTime{font-size:12px;min-width:40px}
   .legend{left:10px;right:10px;top:11px;font-size:12px;gap:6px}

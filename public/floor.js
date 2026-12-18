@@ -1,4 +1,4 @@
-import { GRAVITY } from './motion.js'
+import { GRAVITY, continuous } from './motion.js'
 
 // The same pixel can be a nearby knee or a distant patch of floor.
 // Estimate support only near this ball, at a comparable apparent scale.
@@ -154,6 +154,12 @@ export class Floor {
     }
     const p = { ...ball, time:now }
     this.samples = this.samples.filter(s => now-s.time <= 1450)
+    if (last && now-last.time > 175 && now-last.time <= 275 && !continuous(last,p,aspect)) {
+      // A low stationary patch acquired after a gap must not inherit
+      // the previous target's descent or train the floor from that jump.
+      this.samples = []
+      this.blind = this.reentry = null
+    }
     if (last && now-last.time > 275) {
       // A descent may pass behind a player before the ball is briefly
       // visible again by the planted feet. Require a second low sighting
@@ -221,7 +227,9 @@ export class Floor {
       if (p.y < .57 || (!rolling && !(stopped && fall > 4*r))) return null
     } else if (p.y < level-2*r) return null
     this.remember({ ...p, r:median(tail.map(s => s.r)), y:median(tail.map(s => s.y)) })
-    if (!this.airborne || !(fall > 3*r || rolling || now-recent[0].time >= 345)) return null
+    // A previous landing can teach us the height of a blue shoe. Its
+    // reappearance alone is neither a fresh descent nor a rolling ball.
+    if (!this.airborne || (!rolling && fall <= 3*r)) return null
     this.lastRest = now
     return { time:tail[0].time, resting:true }
   }

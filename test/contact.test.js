@@ -32,6 +32,23 @@ function standing(aspect) {
   return person
 }
 
+test('a high kick with an obscured toe needs two views, a rising thigh and a planted leg', () => {
+  const pose = (time,x,y) => {
+    const person = standing(1)
+    person.landmarks[25] = {x,y,visibility:1}
+    return {time,people:bodies([person],1,time)}
+  }
+  const ball = {x:.91,y:.48,r:.03,time:250}
+  const old = pose(0,.57,.67), kick = pose(200,.70,.5)
+  const inferred = activeKick([old,kick],ball,1,true)
+  assert.equal(inferred.id,1)
+  assert.equal(inferred.part,'player')
+  assert.equal(activeKick([old,kick],ball,1),undefined)
+  assert.equal(activeKick([pose(0,.7,.5),kick],ball,1,true),undefined)
+  old.people[0].points[28].x -= .2
+  assert.equal(activeKick([old,kick],ball,1,true),undefined)
+})
+
 test('a low sweeping foot can identify a player without inferring contact from a held step', () => {
   const ball = {x:.85,y:.64,r:.03,time:250}
   const pose = (time,x,y,id=1) => {

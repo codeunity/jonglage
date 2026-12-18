@@ -6,6 +6,24 @@ import { tossTime } from '../public/vision.js'
 
 const point = (time,x,y) => ({time,x,y,r:.02,confidence:1})
 
+test('a tall distant bounce above the nearest shoe needs continuous vertical travel',()=>{
+  const path=[.30,.42,.53,.67,.58,.52,.49].map((y,i)=>point(100*(i-3),.4+i*.01,y))
+  assert.ok(rebound(path,path[3],1,.75).verticalDrop)
+  assert.equal(rebound(path,path[3],1,.90).verticalDrop,false)
+  path[1].x=.9
+  assert.equal(rebound(path,path[3],1,.75).verticalDrop,false)
+})
+
+test('a sliding bounce at support uses the descent before the two bottom frames',()=>{
+  const path=[[-360,.40,.4],[-240,.42,.53],[-170,.44,.61],[-104,.46,.71],
+    [0,.5,.71],[68,.52,.66],[132,.54,.63]].map(p=>point(...p))
+  const landing=rebound(path,path[4],1,.74)
+  assert.ok(landing.weak && !landing.saved)
+  assert.equal(rebound(path,path[4],1,null).weak,false)
+  path[6]=point(132,.88,.12)
+  assert.equal(rebound(path,path[4],1,.74),null)
+})
+
 test('a hidden pass between two apexes needs matched flights, a real turn and a body', () => {
   for (const aspect of [9/16,16/9]) {
     // Both visible endpoints are heading the wrong way for a conventional

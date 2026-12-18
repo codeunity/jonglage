@@ -91,7 +91,7 @@ export function replayFiles(recording) {
     const session={number:i+1,name:file.name,label,end,count:cameras.length}
     const add=(suffix,angle)=>files.set(id+suffix,{...angle,events:file.events,session})
     if (combined) add('/combined',{name:'Combined',...combined})
-    cameras.forEach((angle,j)=>add(j ? '/'+j : '',angle))
+    cameras.forEach((angle,j)=>add(j ? '/'+j : '',j ? {roomPose:null,...angle} : angle))
   }
   return files
 }
@@ -100,6 +100,12 @@ export function setupLab(ref) {
   const dialog=el('lab'), source=el('labSource'), range=el('scrub')
   const sessions=el('labSessions'), notice=el('labNotice')
   const stage=new Stage(el('space'))
+  const roomButton=el('labRoom')
+  roomButton.onclick=()=>{
+    stage.office=!stage.office
+    stage.dirty=true
+    roomButton.setAttribute('aria-pressed',String(stage.office))
+  }
   const meters = Object.entries(labels).map(([name,label]) => {
     const row=document.createElement('div')
     row.className='meter'
@@ -151,6 +157,17 @@ export function setupLab(ref) {
     const t=view.frameTime
     if (t-(view.log.frames.at(-1)?.t ?? -Infinity)<25) return
     const frame=view.room.step(t,view.poses.at(-1),view.sample)
+    // Keep an individual phone's floor transform with the frame. Replaying a
+    // previous camera placement must not use the current live calibration.
+    if (view.id!=='laptop') {
+      const cam=ref.combined?.cameras?.get(view)
+      const fit=ref.combined?.primary?.id==='laptop' && cam?.log===view.log && cam.fit
+      if (fit!==view.roomFit) {
+        view.roomFit=fit
+        view.roomPose=fit ? {x:fit.tx,z:fit.tz,yaw:Math.atan2(fit.sin,fit.cos),scale:fit.scale} : null
+      }
+      frame.roomPose=view.roomPose ?? null
+    }
     view.log.add(frame)
     recordFrame(view,frame)
   }
@@ -488,7 +505,14 @@ export function setupLab(ref) {
     const shown=!frame ? null : follow ? motion.present(frames,index,position) :
       painted?.t===position ? painted : replaySample(frames,index,position)
     if (painted!==shown || stage.dirty) {
-      stage.draw(frame ? frames : [],index,shown)
+      const pose=shown?.fusion && shown.fusion.primary!=='Laptop' ? null :
+        shown?.roomPose!==undefined ? shown.roomPose : file?.roomPose
+      if (roomButton.disabled!==(pose===null)) {
+        roomButton.disabled=pose===null
+        roomButton.setAttribute('aria-pressed',String(stage.office && pose!==null))
+        roomButton.title=pose===null ? 'The room needs alignment with the laptop' : 'Show the estimated office layout'
+      }
+      stage.draw(frame ? frames : [],index,shown,pose,file?.outfits)
       painted=shown
     }
     // Scrub and readout updates can trigger layout. Keep them independent

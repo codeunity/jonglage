@@ -3,7 +3,10 @@
 //! the hub is locked, so a slow preview cannot block a score.
 
 use crate::packets::{Command, Observation, Report, Timeline, fraction};
-use axum::extract::ws::{CloseFrame, Message, WebSocket};
+use axum::{
+    body::Bytes,
+    extract::ws::{CloseFrame, Message, WebSocket},
+};
 use serde::Serialize;
 use serde_json::json;
 use std::{
@@ -13,16 +16,66 @@ use std::{
 };
 use tokio::{
     sync::{mpsc, oneshot},
-    time::{interval, timeout},
+    time::{Instant, timeout},
 };
+mod datagrams;
+mod heartbeat;
+#[cfg(test)]
+mod tests;
 
 #[derive(Default, Clone)]
 pub struct Relay(Arc<Mutex<Hub>>);
 
+/// Direct delivery to the native scoreboard. No JSON, second socket or
+/// image decoding on the scoring path.
+#[derive(Clone, Debug)]
+pub enum NativeEvent {
+    Peer {
+        id: String,
+        name: String,
+        connected: bool,
+    },
+    Observation {
+        id: String,
+        observation: Observation,
+        /// Unix milliseconds when the relay received the complete message,
+        /// before decoding, validation and queuing for the display.
+        received_at: f64,
+    },
+    Preview {
+        id: String,
+        image: Bytes,
+    },
+}
+
+// JPEG APP15 metadata written by previewFrame() on the camera. The frame
+// stays JPEG-compatible, so the display can decode the original buffer.
+pub fn preview_stamp(image: &[u8]) -> Option<(u32, f64)> {
+    if image.len() < 28 || !image.starts_with(b"\xff\xd8\xff\xef\0\x18KUP1") {
+        return None;
+    }
+    let epoch = u32::from_be_bytes(image[10..14].try_into().ok()?);
+    let captured = f64::from_be_bytes(image[14..22].try_into().ok()?);
+    captured.is_finite().then_some((epoch, captured))
+}
+
+// Keep space for hits, controls and disconnects even when the display
+// stalls. Preview frames are expendable and have the shortest queue.
+const CONTROL_QUEUE: usize = 64;
+const PREVIEW_LIMIT: usize = 6;
+const TRACKING_LIMIT: usize = 16;
+const HIT_LIMIT: usize = 48;
+
+fn pending<T>(tx: &mpsc::Sender<T>) -> usize {
+    tx.max_capacity() - tx.capacity()
+}
+
 #[derive(Default)]
 struct Hub {
     laptop: Option<Client>,
+    native: Option<mpsc::Sender<NativeEvent>>,
     recording: bool,
+    datagram_hash: Option<[u8; 32]>,
     phones: HashMap<String, Phone>,
     names: HashMap<String, String>,
 }
@@ -30,7 +83,10 @@ struct Hub {
 struct Phone {
     name: String,
     link: Client,
-    status: Option<Message>,
+    status: Option<(Observation, f64)>,
+    round_trip: Option<heartbeat::RoundTrip>,
+    timeline: Timeline,
+    datagrams: datagrams::Link,
     camera: Option<Client>,
     viewer: Option<Client>,
 }
@@ -89,6 +145,22 @@ impl Phone {
         text(json!({"type":"peer","id":id,"name":self.name,"connected":connected}))
     }
 
+    fn announce(&mut self, id: &str, connected: bool, hash: Option<[u8; 32]>) {
+        // Only the authenticated camera receives a one-use upgrade ticket.
+        let transport = self.datagrams.offer(hash.filter(|_| connected));
+        self.link
+            .send(text(json!({"type":"peer","id":id,"name":self.name,
+            "connected":connected,"binary":1,"timing":1,"transport":transport})));
+    }
+
+    fn notify(&self, id: &str, tx: &mpsc::Sender<NativeEvent>, connected: bool) {
+        let _ = tx.try_send(NativeEvent::Peer {
+            id: id.into(),
+            name: self.name.clone(),
+            connected,
+        });
+    }
+
     fn clear_previews(&mut self) {
         self.camera = None;
         self.viewer = None;
@@ -96,21 +168,31 @@ impl Phone {
 }
 
 impl Hub {
+    fn connected(&self) -> bool {
+        self.laptop.is_some() || self.native.as_ref().is_some_and(|tx| !tx.is_closed())
+    }
+
     fn attach(&mut self, endpoint: &Endpoint, client: Client) -> Result<(), CloseFrame> {
         match endpoint {
             Endpoint::Laptop => {
+                if self.native.as_ref().is_some_and(|tx| !tx.is_closed()) {
+                    return Err(close(4409, "Native scoreboard active"));
+                }
+                self.native = None;
                 if let Some(old) = self.laptop.take() {
                     old.replace();
                 }
                 self.recording = false;
                 for (id, phone) in &mut self.phones {
                     phone.clear_previews();
-                    let peer = phone.peer(id, true);
-                    client.send(peer.clone());
-                    if let Some(status) = &phone.status {
-                        client.send(status.clone());
+                    client.send(phone.peer(id, true));
+                    if let Some((status, _)) = &phone.status {
+                        client.send(text(Report {
+                            id,
+                            observation: status.clone(),
+                        }));
                     }
-                    phone.link.send(peer);
+                    phone.announce(id, true, self.datagram_hash);
                 }
                 self.laptop = Some(client);
             }
@@ -131,17 +213,22 @@ impl Hub {
                     .entry(id.clone())
                     .or_insert_with(|| format!("Phone {number}"))
                     .clone();
-                let phone = Phone {
+                let mut phone = Phone {
                     name,
                     link: client,
                     status: None,
+                    round_trip: None,
+                    timeline: Timeline::default(),
+                    datagrams: datagrams::Link::default(),
                     camera: None,
                     viewer: None,
                 };
-                let peer = phone.peer(id, self.laptop.is_some());
-                phone.link.send(peer.clone());
+                phone.announce(id, self.connected(), self.datagram_hash);
+                if let Some(tx) = &self.native {
+                    phone.notify(id, tx, true);
+                }
                 if let Some(laptop) = &self.laptop {
-                    laptop.send(peer);
+                    laptop.send(phone.peer(id, true));
                 }
                 if self.recording {
                     phone
@@ -151,7 +238,8 @@ impl Hub {
                 self.phones.insert(id.clone(), phone);
             }
             Endpoint::Viewer(id) | Endpoint::Camera(id) => {
-                let Some(phone) = self.phones.get_mut(id).filter(|_| self.laptop.is_some()) else {
+                let connected = self.connected();
+                let Some(phone) = self.phones.get_mut(id).filter(|_| connected) else {
                     return Err(close(4404, "Camera unavailable"));
                 };
                 let slot = if matches!(endpoint, Endpoint::Viewer(_)) {
@@ -171,6 +259,9 @@ impl Hub {
         let phone = self.phones.remove(id)?;
         if let Some(laptop) = &self.laptop {
             laptop.send(phone.peer(id, false));
+        }
+        if let Some(tx) = &self.native {
+            phone.notify(id, tx, false);
         }
         Some(phone)
     }
@@ -196,7 +287,7 @@ impl Hub {
                 self.recording = false;
                 for (id, phone) in &mut self.phones {
                     phone.clear_previews();
-                    phone.link.send(phone.peer(id, false));
+                    phone.announce(id, false, None);
                 }
             }
             Endpoint::Phone(id) => {
@@ -236,19 +327,61 @@ impl Hub {
 }
 
 impl Relay {
+    /// Install the sole local consumer before accepting phone connections.
+    pub fn native(&self) -> mpsc::Receiver<NativeEvent> {
+        let (tx, rx) = mpsc::channel(CONTROL_QUEUE);
+        let mut hub = self.0.lock().unwrap();
+        if let Some(old) = hub.laptop.take() {
+            old.replace();
+        }
+        hub.recording = false;
+        let hash = hub.datagram_hash;
+        for (id, phone) in &mut hub.phones {
+            phone.clear_previews();
+            phone.notify(id, &tx, true);
+            if let Some((status, received_at)) = &phone.status {
+                let _ = tx.try_send(NativeEvent::Observation {
+                    id: id.clone(),
+                    observation: status.clone(),
+                    received_at: *received_at,
+                });
+            }
+            phone.announce(id, true, hash);
+        }
+        hub.native = Some(tx);
+        rx
+    }
+
+    pub fn command(&self, cmd: Command) -> Result<(), ()> {
+        self.0.lock().unwrap().command(cmd)
+    }
+
     fn route(
         &self,
         endpoint: &Endpoint,
         tx: &mpsc::Sender<Message>,
-        timeline: &mut Timeline,
         msg: Message,
     ) -> Result<(), ()> {
         match (endpoint, msg) {
             (Endpoint::Camera(id), Message::Binary(image)) if image.starts_with(&[0xff, 0xd8]) => {
-                let hub = self.0.lock().unwrap();
-                if hub.current(endpoint, tx)
-                    && let Some(viewer) = &hub.phones[id].viewer
+                let now = now_ms();
+                if let Some((_, captured)) = preview_stamp(&image)
+                    && !(-180.0..=500.0).contains(&(now - captured))
                 {
+                    return Ok(());
+                }
+                let hub = self.0.lock().unwrap();
+                if !hub.current(endpoint, tx) {
+                    return Ok(());
+                }
+                if let Some(native) = &hub.native {
+                    if pending(native) < PREVIEW_LIMIT {
+                        let _ = native.try_send(NativeEvent::Preview {
+                            id: id.clone(),
+                            image,
+                        });
+                    }
+                } else if let Some(viewer) = &hub.phones[id].viewer {
                     viewer.send(Message::Binary(image));
                 }
             }
@@ -259,36 +392,95 @@ impl Relay {
                     hub.command(command)?;
                 }
             }
-            (Endpoint::Phone(id), Message::Text(data)) => {
+            (Endpoint::Phone(id), data) => {
                 let now = now_ms();
-                let mut observation: Observation = serde_json::from_str(&data).map_err(|_| ())?;
+                let observation: Observation = match data {
+                    Message::Text(data) => serde_json::from_str(&data).map_err(|_| ())?,
+                    Message::Binary(data) => Observation::decode(&data)?,
+                    _ => return Err(()),
+                };
                 if let Observation::Clock { sent_at } = observation {
                     let _ = tx.try_send(text(
                         json!({"type":"clock","sentAt":sent_at,"receivedAt":now}),
                     ));
                     return Ok(());
                 }
-                if !timeline.accept(&mut observation, now)? {
-                    return Ok(());
-                }
-                let is_status = matches!(observation, Observation::PoseStatus { .. });
-                let packet = text(Report { id, observation });
-                let mut hub = self.0.lock().unwrap();
-                if !hub.current(endpoint, tx) {
-                    return Ok(());
-                }
-                if is_status {
-                    hub.phones.get_mut(id).unwrap().status = Some(packet.clone());
-                }
-                if let Some(laptop) = &hub.laptop {
-                    // Bound stale work after a network stall. Reserve space
-                    // for status and peer changes even if the viewer is slow.
-                    if is_status || laptop.tx.max_capacity() - laptop.tx.capacity() < 8 {
-                        laptop.send(packet);
-                    }
-                }
+                self.observe(id, tx, None, observation, now)?;
             }
             _ => return Err(()),
+        }
+        Ok(())
+    }
+
+    // Both paths share the camera's clock and epoch. Never accept a packet
+    // from a previous pairing, QUIC connection or WebSocket.
+    fn observe(
+        &self,
+        id: &str,
+        tx: &mpsc::Sender<Message>,
+        datagram: Option<usize>,
+        mut observation: Observation,
+        received_at: f64,
+    ) -> Result<(), ()> {
+        let mut hub = self.0.lock().unwrap();
+        let Some(phone) = hub
+            .phones
+            .get_mut(id)
+            .filter(|p| p.link.tx.same_channel(tx))
+        else {
+            return Ok(());
+        };
+        if let Some(connection) = datagram {
+            phone.datagrams.received(connection, &phone.link)?;
+        }
+        let limit = match &observation {
+            Observation::Frame {
+                stamp,
+                result: Some(ball),
+                ..
+            } if ball.hit => {
+                // Later ball frames stay on the reliable stream until this
+                // acknowledgement, so a UDP sample can't overtake a hit.
+                if phone.datagrams.active() {
+                    phone.link.send(text(
+                        json!({"type":"hitSeen","capturedAt":stamp.captured_at}),
+                    ));
+                }
+                HIT_LIMIT
+            }
+            Observation::Frame { .. } | Observation::Pose { .. } => TRACKING_LIMIT,
+            _ => CONTROL_QUEUE,
+        };
+        if !phone.timeline.accept(&mut observation, received_at)? {
+            return Ok(());
+        }
+        if matches!(observation, Observation::PoseStatus { .. }) {
+            phone.status = Some((observation.clone(), received_at));
+        }
+        if let Some(native) = &hub.native {
+            if pending(native) < limit {
+                let _ = native.try_send(NativeEvent::Observation {
+                    id: id.into(),
+                    observation,
+                    received_at,
+                });
+            }
+        } else if let Some(laptop) = &hub.laptop
+            && pending(&laptop.tx) < limit
+        {
+            // JSON conversion for older browsers can be expensive on pose
+            // frames. Never serialize under the hub lock.
+            let output = laptop.tx.clone();
+            drop(hub);
+            let report = text(Report { id, observation });
+            let hub = self.0.lock().unwrap();
+            if hub
+                .phones
+                .get(id)
+                .is_some_and(|p| p.link.tx.same_channel(tx))
+            {
+                let _ = output.try_send(report);
+            }
         }
         Ok(())
     }
@@ -300,7 +492,7 @@ impl Relay {
             (false, true) => Endpoint::Viewer(id),
             (true, true) => Endpoint::Camera(id),
         };
-        let (tx, mut rx) = mpsc::channel(if preview { 1 } else { 64 });
+        let (tx, mut rx) = mpsc::channel(if preview { 1 } else { CONTROL_QUEUE });
         let (stop, mut stopped) = oneshot::channel();
         let client = Client {
             tx: tx.clone(),
@@ -311,25 +503,29 @@ impl Relay {
             let _ = socket.send(Message::Close(Some(frame))).await;
             return;
         }
-        let mut timeline = Timeline::default();
-        let mut heartbeat = interval(Duration::from_secs(10));
-        heartbeat.tick().await;
-        let mut alive = true;
+        let mut heartbeat = heartbeat::Heartbeat::new(matches!(endpoint, Endpoint::Phone(_)));
         loop {
             let next = tokio::select! {
                 frame=&mut stopped=>Message::Close(frame.ok()),
                 Some(msg)=rx.recv()=>msg,
-                _=heartbeat.tick()=>{
-                    if !alive {break;}
-                    alive=false;
-                    Message::Ping(Default::default())
-                }
+                ping=heartbeat.tick()=>match ping {
+                    Some(ping)=>ping,
+                    None=>break,
+                },
                 incoming=socket.recv()=>match incoming {
-                    Some(Ok(Message::Pong(_)))=>{alive=true;continue;}
+                    Some(Ok(Message::Pong(payload)))=>{
+                        let now = Instant::now();
+                        if let Some(elapsed) = heartbeat.pong(&payload, now)
+                            && let Endpoint::Phone(id) = &endpoint
+                        {
+                            self.record_round_trip(id, &tx, now, elapsed);
+                        }
+                        continue;
+                    }
                     Some(Ok(Message::Ping(_)))=>continue,
                     Some(Ok(Message::Close(_)))|Some(Err(_))|None=>break,
                     Some(Ok(packet))=>{
-                        if self.route(&endpoint,&tx,&mut timeline,packet).is_ok() {continue;}
+                        if self.route(&endpoint,&tx,packet).is_ok() {continue;}
                         Message::Close(Some(close(4400,"Invalid message")))
                     }
                 }
