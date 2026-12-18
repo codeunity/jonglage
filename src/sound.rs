@@ -33,17 +33,6 @@ impl Sound {
         Self { tx, error }
     }
 
-    pub fn speakers() -> Vec<String> {
-        let Ok(devices) = cpal::default_host().output_devices() else {
-            return vec![];
-        };
-        let mut names: Vec<_> = devices.filter_map(|device| device.name().ok()).collect();
-        names.retain(|name| !name.is_empty());
-        names.sort();
-        names.dedup();
-        names
-    }
-
     pub fn select(&self, name: &str) {
         let _ = self.tx.send(Command::Select(name.to_owned()));
     }
@@ -73,6 +62,83 @@ impl Sound {
     }
 }
 
+// CPAL's output_devices() probes every sample format on every endpoint.
+// On Windows that can take seconds. Rodio needs the default output format,
+// so check just that for discovery and when resolving a saved device.
+fn outputs() -> Result<impl Iterator<Item = (String, cpal::Device)>, cpal::DevicesError> {
+    Ok(cpal::default_host().devices()?.filter_map(|device| {
+        device.default_output_config().ok()?;
+        let name = device.name().ok()?;
+        (!name.is_empty()).then_some((name, device))
+    }))
+}
+
+// Keep discovery independent of both playback and the UI. Only refresh
+// while the dialog is visible, with at most one Windows query in flight.
+#[derive(Default)]
+pub struct SpeakerList {
+    names: Vec<String>,
+    scan: Option<mpsc::Receiver<Option<Vec<String>>>>,
+    checked: Option<Instant>,
+    failed: bool,
+}
+
+impl SpeakerList {
+    pub fn refresh(&mut self) {
+        self.update(Instant::now(), || {
+            Some(outputs().ok()?.map(|(name, _)| name).collect())
+        });
+    }
+
+    fn update(
+        &mut self,
+        now: Instant,
+        query: impl FnOnce() -> Option<Vec<String>> + Send + 'static,
+    ) {
+        if let Some(scan) = &self.scan {
+            match scan.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return,
+                Ok(Some(mut names)) => {
+                    names.sort();
+                    names.dedup();
+                    self.names = names;
+                    self.failed = false;
+                }
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => self.failed = true,
+            }
+            self.scan = None;
+            self.checked = Some(now);
+        }
+        if self
+            .checked
+            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(2))
+        {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.scan = Some(rx);
+        thread::spawn(move || {
+            let _ = tx.send(query());
+        });
+    }
+
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    pub fn status(&self, selection: &str) -> Option<&'static str> {
+        if self.checked.is_none() {
+            Some("Checking outputs…")
+        } else if self.failed {
+            Some("Could not check outputs. Retrying…")
+        } else if !selection.is_empty() && !self.names.iter().any(|name| name == selection) {
+            Some("Saved speaker disconnected")
+        } else {
+            None
+        }
+    }
+}
+
 struct Output {
     _stream: OutputStream,
     handle: OutputStreamHandle,
@@ -97,13 +163,14 @@ impl Playing {
 
 impl Output {
     fn open(name: &str) -> Result<Self, String> {
-        let host = cpal::default_host();
         let speaker = if name.is_empty() {
-            host.default_output_device().ok_or("No default speaker")?
+            cpal::default_host()
+                .default_output_device()
+                .ok_or("No default speaker")?
         } else {
-            host.output_devices()
+            outputs()
                 .map_err(|e| e.to_string())?
-                .find(|d| d.name().ok().as_deref() == Some(name))
+                .find_map(|(label, device)| (label == name).then_some(device))
                 .ok_or_else(|| {
                     format!("{name} unavailable. Reconnect or choose another speaker.")
                 })?
@@ -410,6 +477,67 @@ fn clips(n: u32) -> Vec<usize> {
 mod tests {
     use super::*;
     use std::sync::OnceLock;
+
+    #[test]
+    fn slow_speaker_lookup_cannot_block_the_dialog_or_queue_more_scans() {
+        let mut speakers = SpeakerList::default();
+        let (entered, started) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let now = Instant::now();
+        speakers.update(now, move || {
+            entered.send(thread::current().id()).unwrap();
+            wait.recv_timeout(Duration::from_secs(3)).ok()?;
+            Some(vec!["USB".into(), "Headset".into(), "USB".into()])
+        });
+        assert_ne!(
+            started.recv_timeout(Duration::from_secs(2)).unwrap(),
+            thread::current().id()
+        );
+        assert!(speakers.names().is_empty() && speakers.status("").is_some());
+        let later = now + Duration::from_secs(10);
+        speakers.update(later, || panic!("duplicate scan"));
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while speakers.scan.is_some() {
+            assert!(Instant::now() < deadline);
+            speakers.update(later, || panic!("duplicate scan"));
+            thread::yield_now();
+        }
+        assert_eq!(speakers.names(), ["Headset", "USB"]);
+        assert_eq!(speakers.status("USB"), None);
+        speakers.update(later + Duration::from_millis(500), || {
+            panic!("cache is still fresh")
+        });
+        assert!(speakers.scan.is_none());
+    }
+
+    #[test]
+    fn refresh_preserves_cached_outputs_on_error_and_tracks_hotplug() {
+        let mut speakers = SpeakerList {
+            names: vec!["USB".into()],
+            ..Default::default()
+        };
+        let mut now = Instant::now();
+        for devices in [None, Some(vec![]), Some(vec!["USB".into()])] {
+            let (tx, rx) = mpsc::channel();
+            speakers.scan = Some(rx);
+            tx.send(devices.clone()).unwrap();
+            speakers.update(now, || panic!("unexpected scan"));
+            assert_eq!(
+                speakers.status("USB").is_some(),
+                devices.as_ref().is_none_or(Vec::is_empty)
+            );
+            if devices.is_none() {
+                assert_eq!(speakers.names(), ["USB"]);
+            } else {
+                assert_eq!(speakers.status(""), None);
+            }
+            now += Duration::from_secs(3);
+        }
+        speakers.update(now, || Some(Vec::new()));
+        assert!(speakers.scan.is_some());
+        assert_eq!(speakers.names(), ["USB"]);
+    }
 
     fn bank() -> &'static Bank {
         static BANK: OnceLock<Bank> = OnceLock::new();

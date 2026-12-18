@@ -276,7 +276,7 @@ pub(super) enum Action {
 type Saving = thread::JoinHandle<Result<PathBuf, String>>;
 type Packet = (u32, String, Observation);
 
-/// Explicit opt-in. The video recorder already includes all observations,
+/// The video recorder already includes all observations,
 /// so never run both writers for the same frames. Finish segments off the
 /// capture path and join any remaining ones on shutdown.
 #[derive(Default)]

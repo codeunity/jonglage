@@ -8,6 +8,8 @@ Finish any active recording and close the previous Jonglage server console. Doub
 
 The first build needs Rust for Windows x64 MSVC and internet access. Cargo verifies and caches the native [MediaPipe runtime](pose/NOTICE.md). Laptop capture and silent H.264 recording use FFmpeg on PATH. The laptop camera starts only when you click **Enable laptop camera**. Use the arrow beside it to choose a device before starting. Phone cameras work independently.
 
+After the first build, run `powershell -File .\tools\install-windows-shortcuts.ps1` from the project directory to add Jonglage to the desktop and Start menu. Right-click **Jonglage** in Start and choose **Pin to taskbar**. The shortcuts open the installed build directly. Run **Jonglage.cmd** again after updating the source to rebuild it.
+
 You can also run the desktop from the project directory.
 
 ```sh
@@ -24,9 +26,9 @@ Hand calls require evidence of a catch or direct contact with a raised hand. A s
 
 Select the results below the scoreboard, then **Open folder** for `%LOCALAPPDATA%\Jonglage`. Override the location with `JONGLAGE_HOME`. The app writes `decisions.jsonl` for calls and reasons and `timing.jsonl` for a camera summary every five seconds while cameras are connected, even with recording off. Each log rotates at 2 MiB and retains one previous segment. These logs contain no video, audio or player poses. Settings, round scores and pairing credentials live in separate files. Keep `identity.json` private.
 
-**Replay** keeps 30 seconds in memory per camera across score resets. Select a saved session or a live camera in the first menu. Saved sessions start playing at the longest marked rally when available. Pause to step through samples or use the timeline to seek. Switching angles in the same recording keeps the selected time. Scoring continues while you review. Drag a Jonglage ZIP or `.tracking.jsonl` onto the window to open it. The library also reads the existing combined sessions in the project's `recordings` directory.
+**Replay** keeps 30 seconds in memory per camera across score resets. Select a saved session or a live camera in the first menu. Each new recording starts playing at 0:00. Pause to step through samples or use the timeline to seek. Switching angles in the same recording keeps the selected time and playback state. Scoring continues while you review. Drag a Jonglage ZIP or `.tracking.jsonl` onto the window to open it. The library also reads the existing combined sessions in the project's `recordings` directory.
 
-**Replay → Auto-save tracking** is off by default. Switch it on once to keep ball positions, player poses, clothing colours and scoring decisions locally without video or sound. The app creates a new log in `%LOCALAPPDATA%\Jonglage\recordings` for each session and every 15 minutes of continuous use. Files stay there until you remove them. A green dot by Replay indicates active tracking storage.
+**Replay → Auto-save tracking** is on by default. It keeps ball positions, player poses, clothing colours and scoring decisions locally without video or sound. You can turn it off at any time and the app remembers your choice. The app creates a new log in `%LOCALAPPDATA%\Jonglage\recordings` for each session and every 15 minutes of continuous use. Files stay there until you remove them. A green dot by Replay indicates active tracking storage.
 
 **Record** (labelled **Video** during auto-save) creates a ZIP of the silent camera mosaic and matching tracking log in that folder. Stop it manually or let it finish after 15 minutes. The ZIP takes over from auto-save during video capture. Auto-save resumes when new observations arrive.
 
@@ -152,6 +154,6 @@ Copy-Item -LiteralPath tracker/target/wasm32-unknown-unknown/release/tracker.was
 
 ## Data and assets
 
-Camera analysis runs locally. Phones send tracking data and previews to the laptop. Browser history and preferences stay in that browser. Desktop settings and decision summaries stay on the laptop. Recording is optional and saves a silent video locally. Get everyone’s permission before recording. Jonglage does not request microphone access.
+Camera analysis runs locally. Phones send tracking data and previews to the laptop. Browser history and preferences stay in that browser. The desktop app saves settings, decision summaries and, by default, tracking logs on the laptop. You can disable tracking storage in **Replay**. Video recording is optional and silent. Get everyone’s permission before recording. Jonglage does not request microphone access.
 
 See [audio credits](public/audio/credits.txt), [voice notes](public/audio/voice-notes.txt) and [MediaPipe notices](public/mediapipe/NOTICE.txt). Redistribution rights for some audio excerpts are unverified.

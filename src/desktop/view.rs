@@ -109,7 +109,6 @@ impl Dashboard {
                 "sounds",
             )
         {
-            self.speakers = Sound::speakers();
             self.dialog = Some(Dialog::Audio);
         }
         if Control::new("")

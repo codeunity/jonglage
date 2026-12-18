@@ -124,6 +124,24 @@ async fn start_phone(state: &mut site::State, port: u16, forget: bool) -> Result
     Ok(())
 }
 
+#[cfg(all(windows, feature = "desktop"))]
+fn find_desktop_assets() -> io::Result<()> {
+    // Windows may launch a pin with the executable directory as its
+    // working directory. Find the matching assets for either build path.
+    if !std::path::Path::new("public/phone.html").is_file() {
+        let exe = env::current_exe()?;
+        if let Some(root) = exe
+            .ancestors()
+            .skip(1)
+            .take(4)
+            .find(|p| p.join("public/phone.html").is_file() && p.join("Jonglage.cmd").is_file())
+        {
+            env::set_current_dir(root)?;
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
     let port = configured_port("PORT", 4173)?;
@@ -132,6 +150,10 @@ async fn main() -> Result<()> {
     #[cfg(feature = "desktop")]
     if let Some(path) = env::args_os().skip_while(|a| a != "--analyze").nth(1) {
         return game::analyze(&std::path::PathBuf::from(path));
+    }
+    #[cfg(all(windows, feature = "desktop"))]
+    if !web {
+        find_desktop_assets()?;
     }
     let laptop = web
         .then(|| TcpListener::bind((Ipv4Addr::LOCALHOST, port)))
@@ -160,8 +182,8 @@ async fn main() -> Result<()> {
             unsafe extern "system" {
                 fn FreeConsole() -> i32;
             }
-            // SAFETY: detaches only this GUI process from the launcher's
-            // console. Web mode and command-line analysis keep their stdio.
+            // SAFETY: detach only the GUI from its launcher after the
+            // phone startup messages have finished using the console.
             unsafe { FreeConsole() };
         }
         return desktop::run(state, rx, error);

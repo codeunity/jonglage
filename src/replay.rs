@@ -57,6 +57,8 @@ struct Rally {
 #[derive(Clone, Default)]
 struct Clip {
     name: String,
+    // Only angles from one take in the current archive share a timeline.
+    angle_group: Option<usize>,
     frames: VecDeque<Frame>,
     // Keep asynchronous pose arrivals on their capture timeline. A pose
     // finishing late should never move an earlier ball sample forward.
@@ -297,7 +299,7 @@ pub struct Replay {
     playing: bool,
     rate: f64,
     time: f64,
-    last: f64,
+    last: Option<f64>,
     orbit: Orbit,
     view: LiveView,
     graphics: Graphics,
@@ -320,7 +322,7 @@ impl Default for Replay {
             playing: false,
             rate: 1.,
             time: 0.,
-            last: 0.,
+            last: None,
             orbit: Orbit::default(),
             view: LiveView::default(),
             graphics: Graphics::default(),
@@ -364,7 +366,7 @@ impl Replay {
     }
 
     pub fn open(&mut self) {
-        self.last = 0.;
+        self.last = None;
         let dir = crate::identity::home().join("recordings");
         self.files = recordings(&[&dir, Path::new("recordings")]);
         if self.loading.is_none() && self.archive.clips.is_empty() {
@@ -398,13 +400,12 @@ impl Replay {
     }
 
     fn select(&mut self, source: Option<Source>) {
-        let switch_angle = self.recording.is_some()
-            && matches!(
-                (self.source, source),
-                (Some(Source::Saved(_)), Some(Source::Saved(_)))
-            );
+        let previous = self.source;
         self.source = source;
-        if switch_angle {
+        if let (Some(Source::Saved(from)), Some(Source::Saved(to))) = (previous, source)
+            && let Some(group) = self.archive.clips[from].angle_group
+            && self.archive.clips[to].angle_group == Some(group)
+        {
             return;
         }
         if self.frozen.is_some() && matches!(source, Some(Source::Live(_))) {
@@ -415,21 +416,11 @@ impl Replay {
         self.frozen = None;
         self.follow = matches!(source, Some(Source::Live(_)));
         self.playing = matches!(source, Some(Source::Saved(_)));
+        // The first sample is 0:00 even when its timestamp is an absolute
+        // camera time. Do not advance it by the previous session's last tick.
+        self.last = None;
         self.time = if let Some(Source::Saved(i)) = source {
-            let clip = &self.archive.clips[i];
-            // Open on a real rally, with each complete take still available.
-            clip.rallies
-                .iter()
-                .max_by_key(|r| r.points.len())
-                .map(|r| r.start)
-                .or_else(|| {
-                    clip.frames
-                        .iter()
-                        .find(|f| f.ball.is_some())
-                        .map(|f| f.t)
-                        .or_else(|| clip.frames.front().map(|f| f.t))
-                })
-                .unwrap_or_default()
+            self.archive.clips[i].frames.front().map_or(0., |f| f.t)
         } else {
             0.
         };
@@ -443,7 +434,6 @@ impl Replay {
                     self.archive = archive;
                     self.source = None;
                     self.select((!self.archive.clips.is_empty()).then_some(Source::Saved(0)));
-                    self.last = now;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.loading = None;
@@ -565,12 +555,10 @@ impl Replay {
         };
         let live = matches!(self.source, Some(Source::Live(_)));
         let (start, end) = (c.frames.front().unwrap().t, c.frames.back().unwrap().t);
-        let dt = if self.last == 0. {
-            0.
-        } else {
-            (now - self.last).clamp(0., 250.)
-        };
-        self.last = now;
+        let dt = self
+            .last
+            .replace(now)
+            .map_or(0., |last| (now - last).clamp(0., 250.));
         if self.follow {
             self.time = c.display_time(now).clamp(start, end);
         } else if self.playing {
@@ -760,9 +748,13 @@ struct Saved {
 }
 
 impl Saved {
-    fn add(mut self, clips: &mut Vec<Clip>) {
+    fn add(self, clips: &mut Vec<Clip>) {
+        self.add_angles(clips, clips.len());
+    }
+
+    fn add_angles(mut self, clips: &mut Vec<Clip>, group: usize) {
         if let Some(combined) = self.combined {
-            combined.add(clips);
+            combined.add_angles(clips, group);
         }
         if !self.frames.is_empty()
             && self.frames.iter().all(|f| f.t.is_finite())
@@ -781,6 +773,7 @@ impl Saved {
             }
             let phone = self.name.to_lowercase().contains("phone");
             clips.push(Clip {
+                angle_group: Some(group),
                 room: self
                     .room
                     .filter(RoomPose::valid)
@@ -790,8 +783,11 @@ impl Saved {
                 ..Clip::default()
             });
         }
-        for angle in self.angles.into_iter().chain(self.archive) {
-            angle.add(clips);
+        for angle in self.angles {
+            angle.add_angles(clips, group);
+        }
+        for session in self.archive {
+            session.add(clips);
         }
     }
 }
@@ -1015,6 +1011,7 @@ fn read_log(reader: impl Read) -> Result<Vec<Clip>, Box<dyn std::error::Error>> 
                 tracks.insert(*camera, (stamp, key));
                 clips.push(Clip {
                     name: format!("Recording · {name}"),
+                    angle_group: Some(0),
                     room: (name.eq_ignore_ascii_case("laptop")).then(RoomPose::default),
                     ..Clip::default()
                 });
@@ -1343,11 +1340,73 @@ mod tests {
         replay.archive.clips.push(clip);
         replay.select(Some(Source::Saved(0)));
         replay.time = 11.;
-        replay.last = 100.;
+        replay.last = Some(100.);
         replay.playing = true;
         show(&mut replay, 116.7);
         assert!(replay.playing);
         assert!((replay.time - 27.7).abs() < 0.001);
+    }
+
+    #[test]
+    fn new_sessions_start_at_zero_while_angles_keep_the_paused_time() {
+        let saved: Saved = serde_json::from_str(
+            r#"{
+                "name":"Camera","frames":[{"t":11.5},{"t":901.75}],
+                "combined":{"name":"Combined","frames":[{"t":10.25},{"t":900.5}]},
+                "angles":[{"name":"Phone","frames":[{"t":12.5},{"t":903.75}]}],
+                "archive":[{"name":"Another take","frames":[{"t":20.25},{"t":700,"ball":[0,1,1,1]},{"t":900}]}]
+            }"#,
+        ).unwrap();
+        let mut replay = Replay::default();
+        saved.add(&mut replay.archive.clips);
+        replay.select(Some(Source::Saved(0)));
+        replay.time = 456.75;
+        replay.playing = false;
+        for i in [1, 2] {
+            replay.select(Some(Source::Saved(i)));
+            show(&mut replay, i as f64 * 100.);
+            assert_eq!(replay.time, 456.75);
+            assert!(!replay.playing);
+        }
+        replay.select(Some(Source::Saved(3)));
+        show(&mut replay, 500.125);
+        assert!(replay.playing);
+        assert_eq!(replay.time, 20.25);
+        show(&mut replay, 516.625);
+        assert_eq!(replay.time, 36.75);
+    }
+
+    #[test]
+    fn replacing_a_recording_restarts_even_when_both_use_the_same_camera_index() {
+        let log = br#"{"type":"camera","at":1000,"camera":0,"name":"Laptop","width":480,"height":270,"epoch":1}
+{"type":"camera","at":1000,"camera":1,"name":"Phone","width":480,"height":270,"epoch":1}
+{"type":"ball","time":1000.25,"camera":0,"value":null}
+{"type":"ball","time":1020,"camera":1,"value":null}
+{"type":"decision","time":5000,"kind":"count"}
+{"type":"ball","time":9000,"camera":0,"value":null}
+{"type":"ball","time":9020,"camera":1,"value":null}
+"#;
+        let mut replay = Replay::default();
+        replay.archive.clips = read_log(&log[..]).unwrap();
+        replay.select(Some(Source::Saved(0)));
+        replay.time = 6400.25;
+        replay.playing = false;
+        replay.select(Some(Source::Saved(1)));
+        assert_eq!(replay.time, 6400.25);
+        assert!(!replay.playing);
+
+        let (tx, rx) = mpsc::channel();
+        replay.loading = Some(rx);
+        tx.send(Archive {
+            clips: read_log(&log[..]).unwrap(),
+            errors: vec![],
+        })
+        .unwrap();
+        show(&mut replay, 300.5);
+        assert!(replay.playing);
+        assert_eq!(replay.time, 1000.25);
+        show(&mut replay, 316.75);
+        assert_eq!(replay.time, 1016.5);
     }
 
     #[test]
@@ -1364,14 +1423,21 @@ mod tests {
             replay.archive.errors
         );
         assert!(replay.archive.clips.len() >= 2);
-        replay.last = 300.;
         for i in 0..replay.archive.clips.len() {
             let clip = &replay.archive.clips[i];
             eprintln!("{} {} frames", clip.name, clip.frames.len());
+            let start = clip.frames[0].t;
+            let now = 316.2 + i as f64 * 32.2;
+            let new_session = i == 0
+                || clip.angle_group.is_none()
+                || clip.angle_group != replay.archive.clips[i - 1].angle_group;
             replay.select(Some(Source::Saved(i)));
-            replay.playing = true;
+            show(&mut replay, now);
+            if new_session {
+                assert_eq!(replay.time, start);
+            }
             let before = replay.time;
-            show(&mut replay, 316.2 + i as f64 * 32.2);
+            show(&mut replay, now + 16.1);
             assert!(replay.time > before && replay.playing);
         }
     }

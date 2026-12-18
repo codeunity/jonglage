@@ -176,7 +176,13 @@ impl Dashboard {
                 self.sound.count(7);
             }
         });
-        ui.label(egui::RichText::new("Output device").font(bold(17.)));
+        self.speakers.refresh();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Output device").font(bold(17.)));
+            if let Some(status) = self.speakers.status(&self.settings.speaker) {
+                ui.weak(status);
+            }
+        });
         let label = if self.settings.speaker.is_empty() {
             "Windows default"
         } else {
@@ -188,7 +194,7 @@ impl Dashboard {
             .selected_text(label)
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut self.settings.speaker, String::new(), "Windows default");
-                for device in &self.speakers {
+                for device in self.speakers.names() {
                     ui.selectable_value(&mut self.settings.speaker, device.clone(), device);
                 }
             });
@@ -289,7 +295,7 @@ impl Dashboard {
             ),
             (
                 "Review a session",
-                "Replay keeps the last 30 seconds. Turn on Auto-save tracking there to keep future sessions on this laptop without video. Record includes video. Drag a ZIP or tracking log onto the app to play it.",
+                "Replay keeps the last 30 seconds. Auto-save tracking is on by default and saves sessions locally without video. Turn it off in Replay. Drag a ZIP or tracking log onto the app to play it.",
             ),
         ] {
             ui.label(egui::RichText::new(title).font(bold(17.)).color(WHITE));

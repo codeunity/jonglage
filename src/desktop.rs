@@ -81,7 +81,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             team: true,
-            auto_tracking: false,
+            auto_tracking: true,
             muted: false,
             speaker: String::new(),
             hand: HAND[0].0.into(),
@@ -143,7 +143,7 @@ struct Dashboard {
     board: Snapshot,
     settings: Settings,
     devices: Vec<String>,
-    speakers: Vec<String>,
+    speakers: crate::sound::SpeakerList,
     sound: Arc<Sound>,
     feeds: BTreeMap<u32, Feed>,
     replay: Replay,
@@ -186,7 +186,7 @@ impl Dashboard {
             settings,
             board: Snapshot::default(),
             devices: vec![],
-            speakers: vec![],
+            speakers: Default::default(),
             feeds: BTreeMap::new(),
             replay,
             assets,
@@ -361,13 +361,14 @@ impl Dashboard {
             ctx.request_repaint_after(Duration::from_millis(250));
             return;
         }
-        // Enter borderless mode once the actual window exists. Windows can
-        // override the startup show state. Use its answer for every toggle.
-        if self.first_frame {
-            self.first_frame = false;
-            self.set_fullscreen(ctx, true);
-        } else if let Some(full) = ctx.input(|i| i.viewport().fullscreen) {
+        // Request fullscreen again only if the host overrode the initial
+        // window state. A redundant resize stalls the first visible frame.
+        if let Some(full) = ctx.input(|i| i.viewport().fullscreen) {
             self.fullscreen = full;
+            if self.first_frame && !full {
+                self.set_fullscreen(ctx, true);
+            }
+            self.first_frame = false;
         }
         let old = self.settings.clone();
         if let Some(path) = ctx.input(|i| {
@@ -430,15 +431,20 @@ impl eframe::App for Dashboard {
     }
 }
 
+fn initial_viewport() -> egui::ViewportBuilder {
+    // egui-winit applies inner_size again after creating the window. An
+    // explicit windowed size here would shrink a fullscreen window on Windows.
+    egui::ViewportBuilder::default()
+        .with_fullscreen(true)
+        .with_min_inner_size([880., 590.])
+}
+
 pub fn run(
     server: site::State,
     rx: Receiver<NativeEvent>,
     error: Option<String>,
 ) -> crate::Result<()> {
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_maximized(true)
-        .with_inner_size([1250., 810.])
-        .with_min_inner_size([880., 590.]);
+    let mut viewport = initial_viewport();
     if let Some(icon) = theme::window_icon() {
         viewport = viewport.with_icon(icon);
     }

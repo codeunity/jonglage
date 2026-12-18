@@ -4,13 +4,14 @@ use live::Camera;
 #[test]
 fn settings_round_trip_and_keep_output_device() {
     let existing: Settings = serde_json::from_str(r#"{"speaker":"Old speaker"}"#).unwrap();
-    assert!(!existing.auto_tracking);
+    assert!(Settings::default().auto_tracking);
+    assert!(existing.auto_tracking);
     let dir = std::env::temp_dir().join(format!("jonglage-sound-test-{}", std::process::id()));
     let path = dir.join("settings.json");
     let s = Settings {
         muted: true,
         team: false,
-        auto_tracking: true,
+        auto_tracking: false,
         speaker: "USB Speakers".into(),
         hand: "hand-short".into(),
         groin: "groin-ui".into(),
@@ -25,6 +26,10 @@ fn settings_round_trip_and_keep_output_device() {
 
 #[tokio::test]
 async fn fullscreen_uses_observed_state_and_ignores_repeated_f11() {
+    let initial = initial_viewport();
+    assert_eq!(initial.fullscreen, Some(true));
+    assert!(initial.inner_size.is_none());
+    assert_ne!(initial.maximized, Some(true));
     let server = site::State::laptop(4173, "test".into()).unwrap();
     let (_tx, rx) = tokio::sync::mpsc::channel(10);
     let ctx = egui::Context::default();
@@ -60,7 +65,7 @@ async fn fullscreen_uses_observed_state_and_ignores_repeated_f11() {
                 }
             })
     };
-    assert_eq!(run(false, None), Some(true));
+    assert_eq!(run(true, None), None);
     // The host can decline or externally leave fullscreen.
     assert_eq!(run(false, Some((egui::Key::F11, false))), Some(true));
     assert_eq!(run(true, Some((egui::Key::F11, true))), None);
@@ -138,6 +143,13 @@ async fn four_feeds_reach_referee_without_rendering_and_dialogs_draw() {
     let ctx = egui::Context::default();
     let mut app = Dashboard::new(&ctx, server, rx, None);
     assert!(app.fullscreen);
+    // Keep synthetic camera observations out of the user's recordings.
+    app.settings.auto_tracking = false;
+    app.worker
+        .live
+        .lock()
+        .unwrap()
+        .configure(&app.settings, now_ms());
     for i in 1..=4 {
         tx.try_send(NativeEvent::Peer {
             id: i.to_string(),
