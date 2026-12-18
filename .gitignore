@@ -6,11 +6,29 @@ target/
 *.key
 *.pem
 *.pfx
+
+# Local app data, including a custom JONGLAGE_HOME and in-progress saves
+identity.json
+identity.*.new
+settings.json
+settings.*.new
+rounds.json
+rounds.*.new
+decisions*.jsonl
+timing*.jsonl
+camera-start*.jsonl
+
+# Recordings, replay exports and temporary media
+recordings/
 *.webm
 *.tracking.jsonl
 *.mp4
+*.mic-*.s16le
+jonglage-*.zip
+jonglage-*.zip.part
+four-camera-replays*.html
 /*.mp3
-/recordings/
+
 /mounts/
 .DS_Store
 Thumbs.db

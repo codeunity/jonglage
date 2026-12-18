@@ -1410,6 +1410,25 @@ mod tests {
     }
 
     #[test]
+    fn four_camera_export_prefers_the_standard_name() {
+        let dir = std::env::temp_dir().join(format!("jonglage-export-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let standard = dir.join("four-camera-replays.html");
+        let legacy = dir.join("four-camera-replays-01-jan.html");
+        let unrelated = dir.join("other.html");
+        fs::write(&unrelated, "").unwrap();
+        assert_eq!(four_camera_export(&dir), None);
+        fs::write(&legacy, "").unwrap();
+        assert_eq!(four_camera_export(&dir).as_ref(), Some(&legacy));
+        fs::write(&standard, "").unwrap();
+        assert_eq!(four_camera_export(&dir).as_ref(), Some(&standard));
+        for path in [standard, legacy, unrelated] {
+            fs::remove_file(path).unwrap();
+        }
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn saved_sessions_can_play_when_available() {
         let mut replay = Replay::default();
         let dir = Path::new("recordings");
