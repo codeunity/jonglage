@@ -5,7 +5,13 @@ fn view(samples: &[(f64, f64, f64)]) -> View {
         aspect: 1.,
         path: samples
             .iter()
-            .map(|&(t, x, y)| Sample { t, x, y, r: 0.02 })
+            .map(|&(t, x, y)| Sample {
+                t,
+                x,
+                y,
+                r: 0.02,
+                confidence: 1.,
+            })
             .collect(),
         ..View::default()
     }

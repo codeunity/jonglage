@@ -31,7 +31,8 @@ function detections(poses, ctx, world) {
     // to half a body. Allow deep bends and high kicks on an upright camera.
     if (sy - hy > .5 * scale) continue
     if (people.some(p => Math.hypot(p.x - x, p.y - y) < .28 * Math.min(scale, p.scale))) continue
-    const shirt = patchColor(ctx, sx * .6 + hx * .4, sy * .6 + hy * .4, scale * .09)
+    const shirt = [11,12,23,24].every(i => landmarks[i].visibility >= .55)
+      ? patchColor(ctx, sx * .6 + hx * .4, sy * .6 + hy * .4, scale * .09) : null
     people.push({ x, y, scale, landmarks, shirt })
     if (people.length === 6) break
   }
@@ -49,6 +50,33 @@ function matchCost(track, person, time) {
   const color = track.shirt && person.shirt
     ? Math.hypot(...track.shirt.map((value, i) => value - person.shirt[i])) : 0
   return distance + sizeChange * .7 + Math.min(color / 200, .85) + elapsed / 1800
+}
+
+// Choose the cheapest set of viable pairs that keeps the most IDs. Greedy
+// matching can take a crossing player's only viable ID for someone else.
+// The mask is over current detections (at most six), never historical IDs.
+function assignTracks(people,tracks,time) {
+  if (!people.length || !tracks.length) return
+  const states = new Array(1 << people.length)
+  let best = states[0] = {count:0,cost:0}
+  for (const track of tracks) {
+    const costs = people.map(person => matchCost(track,person,time))
+    // Descend so a state created with this track cannot use it again.
+    for (let mask=states.length-1;mask>=0;mask--) {
+      const prev = states[mask]
+      if (!prev) continue
+      for (let i=0;i<people.length;i++) {
+        const next = mask | (1 << i)
+        if (next === mask || !Number.isFinite(costs[i])) continue
+        const cost = prev.cost + costs[i]
+        if (states[next] && states[next].cost <= cost) continue
+        const count = prev.count+1
+        const state = states[next] = {prev,track,i,cost,count}
+        if (count > best.count || (count === best.count && cost < best.cost)) best = state
+      }
+    }
+  }
+  for (;best.prev;best=best.prev) people[best.i].track = best.track
 }
 
 // The detector downsamples to a square. Split wide frames across CPU workers
@@ -120,7 +148,7 @@ export class PoseTracker {
     this.generation++
     this.tracks = []
     this.lateResults = 0
-    this.nextFrame = this.lastCapture = this.lastWide = -Infinity
+    this.nextFrame = this.lastCapture = this.lastWide = this.lastBand = -Infinity
     this.ms = this.fps = 0
   }
 
@@ -150,6 +178,7 @@ export class PoseTracker {
   }
 
   start() {
+    this.loadingAt = performance.now()
     this.status('loading')
     if (typeof Worker === 'undefined' || typeof OffscreenCanvas === 'undefined') return this.fallback()
     const count = this.parallel && navigator.hardwareConcurrency >= 6 ? 2 : 1
@@ -160,7 +189,7 @@ export class PoseTracker {
   // One complete capture per lane. Tiled workers must sample the same shirt
   // pixels as their own landmarks, even if a newer frame finishes first.
   addLane(count,ctx) {
-    const lane = { workers:[], ctx, ready:false, loadingAt:performance.now() }
+    const lane = { workers:[], ctx, ready:false }
     this.lanes.push(lane)
     const fail = () => {
       if (!this.lanes.includes(lane)) return
@@ -183,24 +212,24 @@ export class PoseTracker {
             if (lane.ready && lane === this.lanes[0]) this.status('ready')
             return
           }
-          const {parts,started} = lane.job
+          const {parts,started,age} = lane.job
           if (parts[i].height) restoreBand(data.landmarks,parts[i],ctx.canvas.height)
           Object.assign(parts[i],data)
           if (parts.some(tile => !tile.landmarks)) return
           lane.job = null
           if (data.generation !== this.generation || data.time <= this.lastCapture) return
           const {landmarks,worldLandmarks} = parts.length === 1 ? data : mergeTiles(parts,ctx.canvas.width)
-          this.result(landmarks,data.time,worldLandmarks,ctx,started)
+          this.result(landmarks,data.time,worldLandmarks,ctx,started,age)
         }
       }
     } catch { fail() }
   }
 
   // Older browsers can run the same model on the main thread at a lower rate.
-  async fallback() {
+  async fallback(loading = import('./pose-model.js').then(module => module.loadModel())) {
     this.closeWorkers()
+    this.loadingAt = performance.now()
     if (this.state !== 'loading') this.status('loading')
-    const loading = import('./pose-model.js').then(module => module.loadModel())
     this.loading = loading
     try {
       const model = await loading
@@ -214,22 +243,24 @@ export class PoseTracker {
     }
   }
 
-  update(source, time = performance.now()) {
+  // Return true after taking pixels so the phone can separate other reads.
+  update(source, time = performance.now(), age = 0) {
     if (!source) return
     if (this.state === 'stopped') return this.start()
-    // A mobile worker can disappear without firing onerror. Check only
-    // while new frames arrive, using the phone's clock, not relay time.
+    // Both worker startup and a fallback model fetch can silently stall.
+    // Check only while frames arrive, on the phone's monotonic clock.
     const primary = this.lanes[0]
-    if (!this.parallel && primary &&
-        (primary.job && performance.now()-primary.job.started > 4000 ||
-         !primary.ready && performance.now()-primary.loadingAt > 20000)) {
+    if (!this.parallel &&
+        (primary?.job && performance.now()-primary.job.started > 4000 ||
+         this.state === 'loading' && performance.now()-this.loadingAt > 20000)) {
+      this.loading = null
       this.closeWorkers()
       this.reset()
       if (this.retried) return this.status('error','Player detector did not respond')
       this.retried = true
       return this.start()
     }
-    if (this.state !== 'ready') return
+    if (this.state !== 'ready' || age >= POSE_DEADLINE) return
     const width = source.videoWidth ?? source.displayWidth ?? source.width
     const height = source.videoHeight ?? source.displayHeight ?? source.height
     if (!width || !height || source.readyState < 2) return
@@ -268,15 +299,21 @@ export class PoseTracker {
       ctx.drawImage(source, 0, 0, w, h)
       if (lane) {
         const parts = poseTiles(w,h,lane.workers.length > 1)
-        if (h>w*1.4 && time-this.lastWide<850 && this.tracks.some(p=>time-p.time<400)) {
+        // A distant player may never clear the full portrait scan's
+        // threshold. Alternate a central crop with a full search until
+        // acquired, even if the full scan missed its timing deadline.
+        const recent = this.tracks.some(p=>time-p.time<400)
+        const band = recent ? time-this.lastWide<850 : !this.parallel && this.lastWide>this.lastBand
+        if (h>w*1.4 && band) {
           Object.assign(parts[0],portraitBand(w,h,this.tracks,time))
+          this.lastBand=time
         } else this.lastWide=time
-        lane.job = {started,parts}
+        lane.job = {started,parts,age}
         parts.forEach(({left,width,top=0,height=h},i) => {
           const frame = ctx.getImageData(left,top,width,height)
           lane.workers[i].postMessage({ frame, time, generation: this.generation }, [frame.data.buffer])
         })
-        return
+        return true
       }
       poses = this.model.detect(ctx.getImageData(0,0,w,h))
     } catch (error) {
@@ -285,19 +322,20 @@ export class PoseTracker {
       if (lane) return this.fallback()
       return this.status('error', error.message || String(error))
     }
-    this.result(poses.landmarks,time,poses.worldLandmarks,ctx,started)
+    this.result(poses.landmarks,time,poses.worldLandmarks,ctx,started,age)
+    return true
   }
 
-  result(poses,time,world,ctx,started) {
+  result(poses,time,world,ctx,started,age) {
     const duration = performance.now()-started
-    this.retried = false
     // Keep stale landmarks out of scoring. One suspended tab or late
     // capture is harmless. Repeated misses on a phone warrant less work
     // until the camera is restarted, even if no scan has ever succeeded.
-    if (duration > POSE_DEADLINE) {
+    if (age + duration > POSE_DEADLINE) {
       if (!this.parallel && ++this.lateResults >= 3) this.reducedLoad = true
       return
     }
+    this.retried = false
     this.lateResults = 0
     this.ms = this.ms ? .85*this.ms+.15*duration : duration
     if (Number.isFinite(this.lastCapture)) {
@@ -307,19 +345,7 @@ export class PoseTracker {
     this.lastCapture = time
     const people = detections(poses,ctx,world)
     this.tracks = this.tracks.filter(t => time >= t.time && time - t.time < 1250)
-    // Detection order changes even with little movement. Assign one-to-one
-    // using predicted position, size and shirt color, keeping IDs through gaps.
-    const pairs = []
-    for (const person of people) for (const track of this.tracks) {
-      const cost = matchCost(track, person, time)
-      if (Number.isFinite(cost)) pairs.push({ person, track, cost })
-    }
-    const assigned = new Set()
-    for (const { person, track } of pairs.sort((a, b) => a.cost - b.cost)) {
-      if (person.track || assigned.has(track)) continue
-      person.track = track
-      assigned.add(track)
-    }
+    assignTracks(people,this.tracks,time)
     const players = people.map(({ x, y, scale, landmarks, shirt, track }) => {
       if (!track) {
         track = { id: this.nextId++, x, y, vx: 0, vy: 0, time, outfit: new Outfit() }
@@ -334,6 +360,7 @@ export class PoseTracker {
       if (shirt && track.shirt) {
         shirt = shirt.map((value, i) => Math.round(.2 * value + .8 * track.shirt[i]))
       }
+      shirt ??= track.shirt ?? null
       Object.assign(track, { x, y, scale, vx, vy, time, shirt })
       if (ctx.canvas.height>ctx.canvas.width*1.4) {
         const ys=landmarks.filter(p=>p.visibility>.35).map(p=>p.y*ctx.canvas.height)

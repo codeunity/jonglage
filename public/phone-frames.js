@@ -23,12 +23,18 @@ export class PhoneWorkload {
     return {lite, fps:lite ? 5 : recording && !limited ? 14 : 8}
   }
 
-  checkDue(now,startedPreview) {
+  previewDue(now,next,startedPose) {
+    // Let a pose read have this frame when a phone is struggling. Keep
+    // the original cadence and bound the deferral even at low camera FPS.
+    return now >= next && (!startedPose || now >= this.#limitedUntil || now-next >= 50)
+  }
+
+  checkDue(now,startedRead) {
     // Separate the two extra reads. Keep enough samples for a three-frame
     // obstruction warning within ViewCheck's 3.2-second history.
     const interval = now < this.#limitedUntil ? 1200 : 520
     const elapsed = now - this.#lastCheck
-    if (elapsed < interval || (startedPreview && elapsed < interval + 150)) return false
+    if (elapsed < interval || (startedRead && elapsed < interval + 150)) return false
     this.#lastCheck = now
     return true
   }

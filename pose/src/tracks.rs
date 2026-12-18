@@ -1,11 +1,13 @@
 use super::Person;
 use std::time::Instant;
 
+const MAX_PLAYERS: usize = 6;
+
 struct Body {
     x: f64,
     y: f64,
     size: f64,
-    color: [f64; 3],
+    color: Option<[f64; 3]>,
 }
 
 impl Body {
@@ -20,29 +22,33 @@ impl Body {
         if size < 9. || sy - hy > size * 0.5 {
             return None;
         }
-        // A small median shirt patch distinguishes overlapping players.
-        // Store only the three channel medians, never a camera image.
-        let px = ((sx * 0.6 + hx * 0.4) as usize).min(w - 1);
-        let py = ((sy * 0.6 + hy * 0.4) as usize).min(h - 1);
+        // Avoid sampling the background for a clipped or occluded torso.
+        let px = (sx * 0.6 + hx * 0.4) as usize;
+        let py = (sy * 0.6 + hy * 0.4) as usize;
         let r = ((size * 0.09) as usize).min(8);
-        let mut patch = [[0u8; 17 * 17]; 3];
-        let mut count = 0;
-        for y in py.saturating_sub(r)..=(py + r).min(h - 1) {
-            for x in px.saturating_sub(r)..=(px + r).min(w - 1) {
-                for i in 0..3 {
-                    patch[i][count] = rgba[4 * (y * w + x) + i];
-                }
-                count += 1;
-            }
-        }
-        let color =
-            patch.map(|mut channel| *channel[..count].select_nth_unstable(count / 2).1 as f64);
+        let visible = [a, b, c, d].iter().all(|p| p[2] >= 0.55);
+        let color = (visible && px >= r && py >= r && px + r < w && py + r < h)
+            .then(|| Self::shirt(rgba, w, px, py, r));
         Some(Self {
             x: (sx + hx) / 2.,
             y: (sy + hy) / 2.,
             size,
             color,
         })
+    }
+
+    fn shirt(rgba: &[u8], w: usize, px: usize, py: usize, r: usize) -> [f64; 3] {
+        let mut patch = [[0u8; 17 * 17]; 3];
+        let mut count = 0;
+        for y in py - r..=py + r {
+            for x in px - r..=px + r {
+                for i in 0..3 {
+                    patch[i][count] = rgba[4 * (y * w + x) + i];
+                }
+                count += 1;
+            }
+        }
+        patch.map(|mut channel| *channel[..count].select_nth_unstable(count / 2).1 as f64)
     }
 }
 
@@ -64,10 +70,9 @@ impl Track {
         if distance > (0.78 + dt / 0.35).min(2.2) || size > 0.8 {
             return None;
         }
-        let color = (0..3)
-            .map(|i| (body.color[i] - self.body.color[i]).powi(2))
-            .sum::<f64>()
-            .sqrt();
+        let color = body.color.zip(self.body.color).map_or(0., |(a, b)| {
+            (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f64>().sqrt()
+        });
         Some(distance + size * 0.7 + (color / 200.).min(0.85) + dt / 1.8)
     }
 
@@ -75,8 +80,10 @@ impl Track {
         let dt = now.duration_since(self.last).as_secs_f64().max(0.05);
         self.vx = 0.55 * (body.x - self.body.x) / dt + 0.45 * self.vx;
         self.vy = 0.55 * (body.y - self.body.y) / dt + 0.45 * self.vy;
-        for i in 0..3 {
-            body.color[i] = 0.2 * body.color[i] + 0.8 * self.body.color[i];
+        if let Some(old) = self.body.color {
+            body.color = Some(body.color.map_or(old, |rgb| {
+                std::array::from_fn(|i| 0.2 * rgb[i] + 0.8 * old[i])
+            }));
         }
         self.body = body;
         self.last = now;
@@ -91,6 +98,53 @@ pub(super) struct Tracks {
 }
 
 impl Tracks {
+    // At crossings, the nearest pair can steal the only viable ID of
+    // another player. Find the lowest total cost for the largest feasible
+    // set. A bit per detection bounds the search to at most 64 states.
+    fn matches(
+        &self,
+        candidates: &[(Body, Vec<[f64; 4]>)],
+        now: Instant,
+    ) -> [Option<usize>; MAX_PLAYERS] {
+        let count = 1usize << candidates.len();
+        if count == 1 || self.active.is_empty() {
+            return [None; MAX_PLAYERS];
+        }
+        let mut states = vec![(f64::INFINITY, [None; MAX_PLAYERS]); count];
+        states[0].0 = 0.;
+        for (i, track) in self.active.iter().enumerate() {
+            let mut costs = [None; MAX_PLAYERS];
+            for (slot, (body, _)) in costs.iter_mut().zip(candidates) {
+                *slot = track.cost(body, now);
+            }
+            // Descending masks ensure this ID can be used only once.
+            for mask in (0..count).rev() {
+                let (total, ids) = states[mask];
+                if !total.is_finite() {
+                    continue;
+                }
+                for (j, cost) in costs.iter().enumerate() {
+                    let Some(cost) = cost else { continue };
+                    let next = mask | (1 << j);
+                    if next != mask && total + cost < states[next].0 {
+                        states[next] = (total + cost, ids);
+                        states[next].1[j] = Some(i);
+                    }
+                }
+            }
+        }
+        let mut best = 0usize;
+        for mask in 1..count {
+            if states[mask].0.is_finite()
+                && (mask.count_ones() > best.count_ones()
+                    || (mask.count_ones() == best.count_ones() && states[mask].0 < states[best].0))
+            {
+                best = mask;
+            }
+        }
+        states[best].1
+    }
+
     pub fn assign(
         &mut self,
         poses: Vec<Vec<[f64; 4]>>,
@@ -106,41 +160,28 @@ impl Tracks {
         self.active
             .retain(|t| now.duration_since(t.last).as_millis() < 1250);
         let mut candidates = Vec::new();
-        let mut pairs = Vec::new();
         for points in poses {
             let Some(body) = Body::measure(&points, rgba, w, h) else {
                 continue;
             };
-            if candidates.iter().any(|(b, _, _): &(Body, _, _)| {
+            if candidates.iter().any(|(b, _): &(Body, _)| {
                 (b.x - body.x).hypot(b.y - body.y) < 0.28 * b.size.min(body.size)
             }) {
                 continue;
             }
-            for (i, t) in self.active.iter().enumerate() {
-                if let Some(cost) = t.cost(&body, now) {
-                    pairs.push((cost, i, candidates.len()));
-                }
-            }
-            candidates.push((body, points, None));
-            if candidates.len() == 6 {
+            candidates.push((body, points));
+            if candidates.len() == MAX_PLAYERS {
                 break;
             }
         }
-        // Model detection order changes freely. Match each ID at most once.
-        pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut taken = vec![false; self.active.len()];
-        for (_, i, j) in pairs {
-            if !taken[i] && candidates[j].2.is_none() {
-                taken[i] = true;
-                candidates[j].2 = Some(i);
-            }
-        }
+        let matches = self.matches(&candidates, now);
         candidates
             .into_iter()
-            .map(|(body, landmarks, index)| {
-                let id = if let Some(i) = index {
+            .zip(matches)
+            .map(|((body, landmarks), index)| {
+                let track = if let Some(i) = index {
                     self.active[i].update(body, now);
-                    self.active[i].id
+                    &self.active[i]
                 } else {
                     self.next_id += 1;
                     self.active.push(Track {
@@ -150,9 +191,13 @@ impl Tracks {
                         vx: 0.,
                         vy: 0.,
                     });
-                    self.next_id
+                    self.active.last().unwrap()
                 };
-                Person { id, landmarks }
+                Person {
+                    id: track.id,
+                    shirt: track.body.color,
+                    landmarks,
+                }
             })
             .collect()
     }
@@ -193,5 +238,53 @@ mod tests {
         assert_eq!(ids(400, &[0.28]), [1]);
         assert_eq!(ids(700, &[0.72, 0.3]), [2, 1]);
         assert_eq!(ids(2200, &[0.72]), [3]);
+    }
+
+    #[test]
+    fn a_close_pair_cannot_steal_another_players_only_match() {
+        let mut tracks = Tracks::default();
+        let start = Instant::now();
+        let frame = vec![0; 100 * 100 * 4];
+        tracks.assign(vec![player(0.3), player(0.6)], &frame, 100, 100, start);
+        // 0.43 is nearer to the first player, but 0.15 has no viable
+        // match besides the first player.
+        let next = tracks.assign(
+            vec![player(0.43), player(0.15)],
+            &frame,
+            100,
+            100,
+            start + Duration::from_millis(100),
+        );
+        assert_eq!([next[0].id, next[1].id], [2, 1]);
+    }
+
+    #[test]
+    fn shirt_uses_medians_and_survives_a_brief_occlusion_but_expires_with_the_track() {
+        let mut tracks = Tracks::default();
+        let start = Instant::now();
+        let mut frame = [30, 75, 120, 255].repeat(100 * 100);
+        frame[4 * (38 * 100 + 50)..4 * (38 * 100 + 51)].copy_from_slice(&[0, 190, 255, 255]);
+        let people = tracks.assign(vec![player(0.5)], &frame, 100, 100, start);
+        assert_eq!(people[0].shirt, Some([30., 75., 120.]));
+        let mut clipped = player(0.5);
+        clipped[11][2] = 0.;
+        frame.fill(0);
+        let people = tracks.assign(
+            vec![clipped.clone()],
+            &frame,
+            100,
+            100,
+            start + Duration::from_millis(100),
+        );
+        assert_eq!(people[0].shirt, Some([30., 75., 120.]));
+        let people = tracks.assign(
+            vec![clipped],
+            &frame,
+            100,
+            100,
+            start + Duration::from_millis(1500),
+        );
+        assert_eq!(people[0].shirt, None);
+        assert_eq!(people[0].id, 2);
     }
 }

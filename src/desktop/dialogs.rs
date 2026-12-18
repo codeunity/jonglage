@@ -16,9 +16,9 @@ impl Dashboard {
             Dialog::Pair => ("smartphone", "Add phone camera", 394.),
             Dialog::Help => ("circle-help", "How to play", 456.),
             Dialog::History => ("history", "Rounds & decisions", 570.),
-            Dialog::Audio => ("audio-lines", "Game sounds", 435.),
+            Dialog::Audio => ("audio-lines", "Game sounds", 500.),
             Dialog::Device => ("video", "Laptop camera", 412.),
-            Dialog::Replay => ("box", "3D view & replay", 1060.),
+            Dialog::Replay => ("box", "3D view & replay", 1380.),
             Dialog::Camera(id) => (
                 "video",
                 self.board
@@ -30,8 +30,9 @@ impl Dashboard {
         };
         let title = title.to_owned();
         let screen = ctx.screen_rect();
-        let width = width.min(screen.width() - 100.);
-        let height = (screen.height() - 140.).max(250.);
+        let replay = dialog == Dialog::Replay;
+        let width = width.min(screen.width() - if replay { 78. } else { 100. });
+        let height = (screen.height() - if replay { 120. } else { 140. }).max(250.);
         let frame = egui::Frame::new()
             .fill(TILE)
             .stroke(Stroke::new(1_f32, LINE))
@@ -70,15 +71,28 @@ impl Dashboard {
                     centered(header.right_center() - vec2(15., 0.), 34., 34.),
                     "close",
                 );
+            if replay && Control::new(if self.settings.auto_tracking {
+                "Auto-save tracking · On"
+            } else {
+                "Auto-save tracking · Off"
+            })
+                .size(14.)
+                .icon("circle-dot")
+                .selected(self.settings.auto_tracking)
+                .tip("Save ball positions, player poses and calls on this laptop while cameras run. No video. New file every 15 minutes until disabled.")
+                .draw(ui, &self.assets, centered(header.right_center() - vec2(165., 0.), 230., 36.), "auto-tracking")
+            {
+                self.settings.auto_tracking = !self.settings.auto_tracking;
+            }
             ui.add_space(5.);
             if dialog == Dialog::Cameras {
                 let (r, _) =
                     ui.allocate_exact_size(vec2(width, height.min(630.)), egui::Sense::hover());
                 self.cameras(ui, r, now);
             } else if dialog == Dialog::Replay {
-                ui.allocate_ui(vec2(width, height.min(740.)), |ui| {
-                    ui.set_height(height.min(740.));
-                    self.replay.show(ui, now);
+                ui.allocate_ui(vec2(width, height), |ui| {
+                    ui.set_height(height);
+                    self.replay.show(ui, now, &self.assets);
                 });
             } else {
                 egui::ScrollArea::vertical()
@@ -144,16 +158,33 @@ impl Dashboard {
     }
 
     fn audio(&mut self, ui: &mut Ui, now: f64) {
-        ui.checkbox(&mut self.settings.muted, "Mute game audio");
-        ui.add_space(8.);
-        ui.label("Output device");
+        let muted = self.settings.muted;
+        ui.horizontal(|ui| {
+            if Control::new(if muted { "Unmute" } else { "Mute" })
+                .icon(if muted { "volume-x" } else { "volume-2" })
+                .kind(if muted { Kind::Muted } else { Kind::Normal })
+                .button(ui, &self.assets, "mute")
+            {
+                self.settings.muted = !muted;
+            }
+            if Control::new("Test score")
+                .size(15.)
+                .icon("play")
+                .kind(Kind::Primary)
+                .button(ui, &self.assets, "test-score")
+            {
+                self.sound.count(7);
+            }
+        });
+        ui.label(egui::RichText::new("Output device").font(bold(17.)));
         let label = if self.settings.speaker.is_empty() {
             "Windows default"
         } else {
             &self.settings.speaker
         };
         egui::ComboBox::from_id_salt("speaker")
-            .width(ui.available_width() - 12.)
+            .width(ui.available_width())
+            .truncate()
             .selected_text(label)
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut self.settings.speaker, String::new(), "Windows default");
@@ -161,9 +192,6 @@ impl Dashboard {
                     ui.selectable_value(&mut self.settings.speaker, device.clone(), device);
                 }
             });
-        if ui.button("Test score").clicked() {
-            self.sound.count(7);
-        }
         ui.separator();
         for (name, selected, options) in [
             ("Hand", &mut self.settings.hand, &HAND[..]),
@@ -172,11 +200,13 @@ impl Dashboard {
             ui.label(egui::RichText::new(name).font(bold(17.)));
             ui.horizontal_wrapped(|ui| {
                 for &(key, title) in options {
-                    if ui
-                        .selectable_value(selected, key.to_owned(), title)
-                        .clicked()
+                    if Control::new(title)
+                        .size(15.)
+                        .selected(selected == key)
+                        .button(ui, &self.assets, key)
                     {
-                        self.sound.effect(if key == "random" {
+                        *selected = key.to_owned();
+                        self.sound.preview(if key == "random" {
                             GROIN[1 + (now as usize % 4)].0
                         } else {
                             key
@@ -185,27 +215,56 @@ impl Dashboard {
                 }
             });
         }
-        ui.weak("Saved automatically. Tests play even when game audio is muted.");
+        ui.label(egui::RichText::new("Other reactions").font(bold(17.)));
+        ui.horizontal_wrapped(|ui| {
+            for (key, title) in [("floor", "Floor"), ("ceiling", "Ceiling"), ("face", "Face")] {
+                if Control::new(title)
+                    .icon("play")
+                    .size(15.)
+                    .button(ui, &self.assets, key)
+                {
+                    self.sound.preview(key);
+                }
+            }
+        });
+        ui.weak("Choices save automatically. Previews play even when muted.");
+        if let Some(error) = self.sound.error() {
+            ui.colored_label(WARM, error);
+        }
     }
     fn device(&mut self, ui: &mut Ui) {
         let running = self.board.cameras.contains_key(&0);
         if running {
             ui.label("Stop the laptop camera to switch inputs.");
         }
-        ui.add_enabled_ui(!running, |ui| {
-            ui.selectable_value(
-                &mut self.settings.video_device,
-                String::new(),
-                "First available",
-            );
-            for name in &self.devices {
-                ui.selectable_value(&mut self.settings.video_device, name.clone(), name);
-            }
-        });
+        let name = &self.settings.video_device;
+        egui::ComboBox::from_id_salt("input")
+            .width(ui.available_width())
+            .truncate()
+            .selected_text(if name.is_empty() {
+                "First available"
+            } else {
+                name
+            })
+            .show_ui(ui, |ui| {
+                ui.add_enabled_ui(!running, |ui| {
+                    ui.selectable_value(
+                        &mut self.settings.video_device,
+                        String::new(),
+                        "First available",
+                    );
+                    for name in &self.devices {
+                        ui.selectable_value(&mut self.settings.video_device, name.clone(), name);
+                    }
+                });
+            });
         if self.devices.is_empty() {
             ui.weak("No cameras found. Check your connection and FFmpeg.");
         }
-        if ui.button("Refresh devices").clicked() {
+        if Control::new("Refresh devices")
+            .icon("video")
+            .button(ui, &self.assets, "refresh")
+        {
             self.refresh_devices();
         }
     }
@@ -230,7 +289,7 @@ impl Dashboard {
             ),
             (
                 "Review a session",
-                "Select the results below the score to see past decisions. Record saves video and tracking together. Replay also shows the last 30 seconds live.",
+                "Replay keeps the last 30 seconds. Turn on Auto-save tracking there to keep future sessions on this laptop without video. Record includes video. Drag a ZIP or tracking log onto the app to play it.",
             ),
         ] {
             ui.label(egui::RichText::new(title).font(bold(17.)).color(WHITE));
@@ -259,7 +318,11 @@ impl Dashboard {
         ui.separator();
         ui.label("Decisions and camera timing are saved automatically on this laptop.");
         ui.monospace(home().display().to_string());
-        if ui.button("Open folder").clicked() {
+        if Control::new("Open folder")
+            .icon("chevron-right")
+            .size(15.)
+            .button(ui, &self.assets, "folder")
+        {
             let result = fs::create_dir_all(home()).and_then(|_| {
                 std::process::Command::new("explorer.exe")
                     .arg(home())

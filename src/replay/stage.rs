@@ -1,6 +1,6 @@
 //! The scoreboard's live view and the replay inspector have independent
 //! orbits and clocks. Reviewing a rally must never freeze the live view.
-use super::{Clip, Replay, Skeleton, Xyz, ball_shader, office, people};
+use super::{Assets, Clip, Control, Replay, Skeleton, Xyz, ball_shader, office, people};
 use eframe::egui::{self, Color32, FontId, Painter, Pos2, Rect, Sense, Ui, vec2};
 use serde::Deserialize;
 use std::borrow::Cow;
@@ -94,7 +94,7 @@ impl Replay {
             ball.destroy(gl);
         }
     }
-    pub fn live_controls(&mut self, ui: &mut Ui, now: f64) {
+    pub fn live_controls(&mut self, ui: &mut Ui, now: f64, assets: &Assets) {
         let sources = available(&self.live, now);
         if self
             .view
@@ -112,6 +112,7 @@ impl Replay {
         if !sources.is_empty() {
             egui::ComboBox::from_id_salt("live-source")
                 .width(97.)
+                .truncate()
                 .selected_text(label)
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.view.preferred, None, "Auto");
@@ -125,7 +126,10 @@ impl Replay {
                 });
         }
         let top = self.view.orbit.pitch > 1.45;
-        if ui.button(if top { "Front" } else { "Top" }).clicked() {
+        if Control::new(if top { "Front" } else { "Top" })
+            .size(14.)
+            .button(ui, assets, "top")
+        {
             self.view.orbit = if top {
                 Orbit::default()
             } else {
@@ -138,12 +142,13 @@ impl Replay {
         }
     }
     pub fn live_scene(&mut self, ui: &Ui, rect: Rect, now: f64) {
-        let sources = available(&self.live, now);
+        let fresh = |c: &&Clip| c.frames.back().is_some_and(|f| now - f.t < 900.);
         let selected = self
             .view
             .preferred
-            .and_then(|id| sources.get(&id))
-            .or_else(|| sources.values().next());
+            .and_then(|id| self.live.get(&id))
+            .filter(fresh)
+            .or_else(|| self.live.values().find(fresh));
         let sample = selected.map(|c| {
             // Stay on one host timeline when switching angles. A slow player
             // scan may delay only the drawing, never contact decisions.
@@ -152,7 +157,7 @@ impl Replay {
             self.view.last_time = self.view.last_time.max(target).min(now);
             let time = self.view.last_time.min(newest);
             let index = c.frames.partition_point(|f| f.t <= time).saturating_sub(1);
-            (*c, index, time)
+            (c, index, time)
         });
         self.view.orbit.draw(ui, rect, sample, &self.graphics);
     }
@@ -172,7 +177,9 @@ impl Clip {
         } else {
             0.
         };
-        end - (lag + 45.).clamp(75., 420.)
+        // Advance on the laptop clock between camera deliveries. The last
+        // sample is a hard limit, so a stall cannot invent a trajectory.
+        (now - (lag + 70.).clamp(75., 420.)).min(end)
     }
     fn people_at(&self, index: usize, time: f64) -> Cow<'_, [Skeleton]> {
         let (start, a, stop, b) = if self.poses.is_empty() {
@@ -481,7 +488,9 @@ mod tests {
             ..Default::default()
         });
         clip.poses.push_back((2800., vec![person(1, 0.)]));
-        assert_eq!(clip.display_time(3420.), 2980.);
+        assert_eq!(clip.display_time(3420.), 3000.);
+        assert_eq!(clip.display_time(3436.), 3016.);
+        assert_eq!(clip.display_time(3980.), 3400.);
         let cameras = BTreeMap::from([(0, clip)]);
         assert_eq!(available(&cameras, 3420.).len(), 1);
         assert!(available(&cameras, 4500.).is_empty());

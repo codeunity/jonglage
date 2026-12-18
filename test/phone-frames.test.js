@@ -28,6 +28,17 @@ test('spread advisory checks across frames while allowing repeated obstruction e
   assert.ok(work.checkDue(3200,false))
 })
 
+test('only a busy phone defers a coincident preview and never starves the preview stream', () => {
+  const work = new PhoneWorkload()
+  assert.equal(work.previewDue(101,100,true),true)
+  work.observe(110,9,{ms:240})
+  assert.equal(work.previewDue(199,200,false),false)
+  assert.equal(work.previewDue(200,200,true),false)
+  assert.equal(work.previewDue(233,200,false),true)
+  assert.equal(work.previewDue(450,400,true),true)
+  assert.equal(work.previewDue(3200,3200,true),true)
+})
+
 function fixture(t,{processor=true,videoCallback=true}={}) {
   const restore = []
   function install(key,value) {

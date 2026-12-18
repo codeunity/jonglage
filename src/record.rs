@@ -1,4 +1,4 @@
-//! A version 1 tracking log and a silent H.264 composite share a clock.
+//! A version 1 tracking log and optional silent H.264 composite share a clock.
 //! Input events go to a dedicated writer. The encoder reads the newest
 //! preview for each camera, so a slow video pipe cannot delay the referee.
 use crate::{
@@ -64,11 +64,38 @@ enum Event {
 
 pub struct Recording {
     scene: Shared,
+    video: bool,
     tx: mpsc::SyncSender<Event>,
     worker: Option<JoinHandle<Outcome>>,
 }
 
 impl Recording {
+    pub fn tracking(now: f64, team: bool, score: u32) -> Self {
+        Self::tracking_in(identity::home().join("recordings"), now, team, score)
+    }
+
+    fn tracking_in(dir: PathBuf, now: f64, team: bool, score: u32) -> Self {
+        let start = Instant::now();
+        Self::spawn(score, false, move |shared, rx| {
+            // This path starts from an observation, so even creating the
+            // directory and reserving the file belong on the writer thread.
+            let result = new_tracking_file(&dir, now).and_then(|(path, log)| {
+                write_log(log, rx, start, now, team, score)?;
+                Ok(path)
+            });
+            let mut state = shared.lock().unwrap();
+            match result {
+                // Report a saturated queue even if the remaining rows flushed.
+                Ok(path) => state.error.clone().map_or(Ok(path), Err),
+                Err(e) => {
+                    let message = format!("Cannot save tracking in {}. {e}", dir.display());
+                    state.error = Some(message.clone());
+                    Err(message)
+                }
+            }
+        })
+    }
+
     pub fn start(now: f64, team: bool, score: u32) -> Result<Self, String> {
         Self::start_in(identity::home().join("recordings"), now, team, score)
     }
@@ -79,15 +106,7 @@ impl Recording {
         fs::create_dir_all(&dir).map_err(|e| format!("Cannot create {}. {e}", dir.display()))?;
         let log = File::create_new(base.with_extension("tracking.jsonl"))
             .map_err(|e| format!("Cannot create the tracking log in {}. {e}", dir.display()))?;
-        let scene = Arc::new(Mutex::new(Scene {
-            score,
-            ..Scene::default()
-        }));
-        // At four cameras and 30 frames + 10 pose scans per second this
-        // covers over ten seconds of disk stalls. No pixel payloads here.
-        let (tx, rx) = mpsc::sync_channel(2048);
-        let shared = scene.clone();
-        let worker = thread::spawn(move || {
+        Ok(Self::spawn(score, true, move |shared, rx| {
             let video_state = shared.clone();
             let video = base.with_extension("mp4");
             let encoder = thread::spawn(move || {
@@ -119,12 +138,28 @@ impl Recording {
                 pack(&base).map_err(|e| e.to_string())
             };
             save().map_err(|e| format!("{e} Available files kept in {}.", dir.display()))
-        });
-        Ok(Self {
+        }))
+    }
+
+    fn spawn(
+        score: u32,
+        video: bool,
+        write: impl FnOnce(Shared, mpsc::Receiver<Event>) -> Outcome + Send + 'static,
+    ) -> Self {
+        let scene = Arc::new(Mutex::new(Scene {
+            score,
+            ..Scene::default()
+        }));
+        // At four cameras and 30 frames + 10 pose scans per second this
+        // covers over ten seconds of disk stalls. No pixel payloads here.
+        let (tx, rx) = mpsc::sync_channel(2048);
+        let shared = scene.clone();
+        Self {
             scene,
+            video,
             tx,
-            worker: Some(worker),
-        })
+            worker: Some(thread::spawn(move || write(shared, rx))),
+        }
     }
 
     fn send(&self, event: Event) {
@@ -138,7 +173,7 @@ impl Recording {
         if !matches!(obs, Observation::Frame { .. } | Observation::Pose { .. }) {
             return;
         }
-        {
+        if self.video {
             let mut scene = self.scene.lock().unwrap();
             let tile = scene.tiles.entry(id).or_default();
             if tile.name != name {
@@ -152,7 +187,8 @@ impl Recording {
     }
 
     pub fn preview(&self, id: u32, width: usize, height: usize, data: Arc<Vec<u8>>) {
-        if width == 0
+        if !self.video
+            || width == 0
             || height == 0
             || width.checked_mul(height).and_then(|n| n.checked_mul(4)) != Some(data.len())
         {
@@ -173,17 +209,20 @@ impl Recording {
     }
 
     pub fn remove(&self, id: u32) {
-        self.scene.lock().unwrap().tiles.remove(&id);
+        if self.video {
+            self.scene.lock().unwrap().tiles.remove(&id);
+        }
         self.send(Event::Remove(id));
     }
 
     pub fn call(&self, now: f64, call: &Call) {
-        let mut scene = self.scene.lock().unwrap();
-        scene.score = if is_end(call) { 0 } else { call.score };
-        if call.kind != "ignored" {
-            scene.call = Some((Instant::now(), *call));
+        if self.video {
+            let mut scene = self.scene.lock().unwrap();
+            scene.score = if is_end(call) { 0 } else { call.score };
+            if call.kind != "ignored" {
+                scene.call = Some((Instant::now(), *call));
+            }
         }
-        drop(scene);
         self.send(Event::Call(now, *call));
     }
 
@@ -202,8 +241,27 @@ impl Recording {
 
 impl Drop for Recording {
     fn drop(&mut self) {
-        // Closing the event sender drains the log before packaging.
-        self.scene.lock().unwrap().stop = Some(Instant::now());
+        // Dropping the event sender drains the log. Only video has an encoder.
+        if self.video {
+            self.scene.lock().unwrap().stop = Some(Instant::now());
+        }
+    }
+}
+
+fn new_tracking_file(dir: &Path, now: f64) -> io::Result<(PathBuf, File)> {
+    fs::create_dir_all(dir)?;
+    let stem = format!("auto-{now:.0}");
+    let mut path = dir.join(format!("{stem}.tracking.jsonl"));
+    let mut next = 2;
+    loop {
+        match File::create_new(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                path = dir.join(format!("{stem}-{next}.tracking.jsonl"));
+                next += 1;
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -652,6 +710,119 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("jonglage-{name}-{n}"));
         fs::create_dir(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn tracking_drains_replayable_rows_without_video_or_overwriting_a_take() {
+        let root = scratch("tracking");
+        let dir = root.join("recordings");
+        let rec = Recording::tracking_in(dir.clone(), 1000., true, 4);
+        let stamp = Stamp {
+            width: 480,
+            height: 270,
+            captured_at: 1011.,
+            epoch: 2,
+        };
+        rec.observe(
+            1020.,
+            8,
+            "Stand",
+            &Observation::Frame {
+                stamp: stamp.clone(),
+                result: Some(Ball {
+                    x: 0.4,
+                    y: 0.4,
+                    r: 0.02,
+                    confidence: 0.85,
+                    hit: true,
+                    hit_time: Some(1005.),
+                }),
+                stats: None,
+            },
+        );
+        rec.observe(
+            1030.,
+            8,
+            "Stand",
+            &Observation::Pose {
+                stamp,
+                players: vec![],
+            },
+        );
+        // Even a mistakenly forwarded preview must never be retained.
+        let pixels = Arc::new(vec![100; 4]);
+        rec.preview(8, 1, 1, pixels.clone());
+        assert_eq!(Arc::strong_count(&pixels), 1);
+        assert!(rec.scene.lock().unwrap().tiles.is_empty());
+        rec.call(
+            1040.,
+            &Call {
+                time: 1035.,
+                kind: "floor",
+                evidence: "Resting ball",
+                views: 1,
+                score: 4,
+                effect: None,
+            },
+        );
+        rec.mode(1045., false);
+        let path = rec.stop().join().unwrap().unwrap();
+        assert_eq!(path, dir.join("auto-1000.tracking.jsonl"));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        let data = fs::read_to_string(&path).unwrap();
+        let rows: Vec<serde_json::Value> = data
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            rows.iter()
+                .map(|r| r["type"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "start", "camera", "ball", "pose", "decision", "roundEnd", "score", "mode", "stop"
+            ]
+        );
+        assert_eq!(rows[0]["version"], 1);
+        assert_eq!(rows[0]["score"], 4);
+        assert_eq!(rows[0]["team"], true);
+        assert_eq!(rows[1]["name"], "Stand");
+        assert_eq!(rows[2]["time"], 1011.);
+        assert_eq!(rows[2]["value"]["hitTime"], 1005.);
+        assert_eq!(rows[5]["kind"], "floor");
+        assert_eq!(rows[6]["score"], 0);
+        assert!(rows[8]["at"].as_f64().unwrap() >= 1045.);
+        crate::game::analyze(&path).unwrap();
+
+        let other = Recording::tracking_in(dir.clone(), 1000., false, 0)
+            .stop()
+            .join()
+            .unwrap()
+            .unwrap();
+        assert_ne!(other, path);
+        assert_eq!(fs::read_to_string(&path).unwrap(), data);
+        fs::remove_file(other).unwrap();
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn tracking_reports_a_worker_creation_error_both_live_and_on_stop() {
+        let dir = scratch("tracking-error");
+        let blocked = dir.join("recordings");
+        fs::write(&blocked, b"preserve").unwrap();
+        let rec = Recording::tracking_in(blocked.clone(), 1000., false, 0);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while rec.error().is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let message = rec
+            .error()
+            .expect("worker should report the failed directory creation");
+        assert_eq!(rec.stop().join().unwrap().unwrap_err(), message);
+        assert_eq!(fs::read(&blocked).unwrap(), b"preserve");
+        fs::remove_file(blocked).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]

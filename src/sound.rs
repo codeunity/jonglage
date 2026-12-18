@@ -1,6 +1,7 @@
 use cpal::traits::{DeviceTrait, HostTrait};
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source, buffer::SamplesBuffer};
 use std::{
+    collections::HashMap,
     io::Cursor,
     sync::{Arc, Mutex, mpsc},
     thread,
@@ -18,6 +19,7 @@ enum Command {
     Select(String),
     Count(u32),
     Effect(String),
+    Preview(String),
     StopCount,
     Stop,
 }
@@ -27,11 +29,7 @@ impl Sound {
         let (tx, rx) = mpsc::channel();
         let error = Arc::new(Mutex::new(None));
         let status = error.clone();
-        thread::spawn(move || {
-            if let Err(message) = run(rx, &status) {
-                *status.lock().unwrap() = Some(message);
-            }
-        });
+        thread::spawn(move || run(rx, &status));
         Self { tx, error }
     }
 
@@ -58,6 +56,10 @@ impl Sound {
         let _ = self.tx.send(Command::Effect(key.to_owned()));
     }
 
+    pub fn preview(&self, key: &str) {
+        let _ = self.tx.send(Command::Preview(key.to_owned()));
+    }
+
     pub fn stop_count(&self) {
         let _ = self.tx.send(Command::StopCount);
     }
@@ -74,8 +76,6 @@ impl Sound {
 struct Output {
     _stream: OutputStream,
     handle: OutputStreamHandle,
-    number: Option<Playing>,
-    reaction: Option<Playing>,
 }
 
 struct Playing {
@@ -84,12 +84,14 @@ struct Playing {
 }
 
 impl Playing {
-    fn audible(&self) -> bool {
-        !self.sink.empty()
-    }
-
-    fn stalled(&self) -> bool {
-        self.audible() && Instant::now() > self.deadline
+    fn start(sink: Sink, sample: SamplesBuffer<i16>, volume: f32) -> Self {
+        let duration = sample.total_duration().unwrap_or(Duration::from_secs(10));
+        sink.set_volume(volume);
+        sink.append(sample);
+        Self {
+            sink,
+            deadline: Instant::now() + duration + Duration::from_secs(1),
+        }
     }
 }
 
@@ -111,99 +113,160 @@ impl Output {
         Ok(Self {
             _stream: stream,
             handle,
-            number: None,
-            reaction: None,
         })
     }
 
-    fn play(&self, sample: SamplesBuffer<i16>, volume: f32) -> Result<Playing, String> {
-        let sink = Sink::try_new(&self.handle).map_err(|e| e.to_string())?;
-        let duration = sample.total_duration().unwrap_or(Duration::from_secs(10));
-        sink.set_volume(volume);
-        sink.append(sample);
-        Ok(Playing {
-            sink,
-            deadline: Instant::now() + duration + Duration::from_secs(1),
-        })
+    fn sink(&self) -> Result<Sink, String> {
+        Sink::try_new(&self.handle).map_err(|e| e.to_string())
+    }
+}
+
+// Keep only the newest score behind the word being spoken. Reactions have
+// their own channel so a scored contact can be heard alongside its number.
+#[derive(Default)]
+struct Playback {
+    pending: Option<u32>,
+    effect: Option<String>,
+    number: Option<Playing>,
+    reaction: Option<(String, Playing)>,
+}
+
+impl Playback {
+    fn apply(&mut self, command: Command) -> Option<String> {
+        match command {
+            Command::Select(name) => {
+                *self = Self::default();
+                return Some(name);
+            }
+            Command::Count(score) => self.pending = Some(score),
+            // A drop immediately after a hit shouldn't cut off the rarer call.
+            // An explicit sound check or manual floor call always takes priority.
+            Command::Effect(key) if key == "floor" && self.rare_reaction() => {}
+            Command::Effect(key) | Command::Preview(key) => self.effect = Some(key),
+            Command::StopCount => {
+                self.pending = None;
+                self.number = None;
+            }
+            Command::Stop => *self = Self::default(),
+        }
+        None
+    }
+
+    fn rare_reaction(&self) -> bool {
+        self.effect
+            .as_ref()
+            .or_else(|| self.reaction.as_ref().map(|(key, _)| key))
+            .is_some_and(|key| key.starts_with("groin-") || key.starts_with("hand"))
+    }
+
+    fn ready(&self) -> bool {
+        self.effect.is_some() || (self.pending.is_some() && self.number.is_none())
+    }
+
+    fn next_check(&self) -> Option<Duration> {
+        if self.ready() {
+            return Some(Duration::ZERO);
+        }
+        let reaction = self.reaction.as_ref().map(|(_, sound)| sound);
+        // Only poll for a transition if a word is waiting or its volume
+        // needs restoring. A lone clip can sleep until the device timeout.
+        if self.pending.is_some() || (self.number.is_some() && reaction.is_some()) {
+            return Some(Duration::from_millis(12));
+        }
+        self.number
+            .as_ref()
+            .or(reaction)
+            .map(|playing| playing.deadline.saturating_duration_since(Instant::now()))
+    }
+
+    fn refresh(&mut self) -> bool {
+        if self.number.as_ref().is_some_and(|n| n.sink.empty()) {
+            self.number = None;
+        }
+        if self.reaction.as_ref().is_some_and(|(_, r)| r.sink.empty()) {
+            self.reaction = None;
+            if let Some(number) = &self.number {
+                number.sink.set_volume(0.94);
+            }
+        }
+        // A disconnected USB/Bluetooth device can leave a sink stuck forever.
+        let now = Instant::now();
+        if self.number.as_ref().is_some_and(|n| n.deadline <= now)
+            || self
+                .reaction
+                .as_ref()
+                .is_some_and(|(_, r)| r.deadline <= now)
+        {
+            self.reaction = None;
+            self.number = None;
+            return false;
+        }
+        true
     }
 
     fn advance(
         &mut self,
-        effect: Option<&str>,
-        words: &Words,
-        pending: &mut Option<u32>,
+        bank: &Bank,
+        mut sink: impl FnMut() -> Result<Sink, String>,
     ) -> Result<(), String> {
-        if let Some(key) = effect {
-            let sample = reaction(key)?;
+        if let Some(key) = self.effect.take() {
+            let sample = bank.reaction(&key)?;
+            self.reaction = Some((key, Playing::start(sink()?, sample, 1.0)));
             if let Some(number) = &self.number {
                 number.sink.set_volume(0.52);
             }
-            self.reaction = Some(self.play(sample, 1.0)?);
         }
-        if !self.number.as_ref().is_some_and(Playing::audible)
-            && let Some(n) = pending.take()
+        if self.number.is_none()
+            && let Some(n) = self.pending.take()
         {
-            let volume = if self.reaction.as_ref().is_some_and(Playing::audible) {
-                0.52
-            } else {
-                0.94
-            };
-            self.number = Some(self.play(words.score(n), volume)?);
+            let volume = if self.reaction.is_some() { 0.52 } else { 0.94 };
+            let sample = bank.words.as_ref().map_err(Clone::clone)?.score(n);
+            self.number = Some(Playing::start(sink()?, sample, volume));
         }
         Ok(())
     }
 }
 
-// A fast rally can outpace speech. Finish the current word and retain
-// only the newest waiting score. A round end discards that score too.
-fn run(rx: mpsc::Receiver<Command>, status: &Mutex<Option<String>>) -> Result<(), String> {
-    let words = Words::load()?;
+fn run(rx: mpsc::Receiver<Command>, status: &Mutex<Option<String>>) {
+    let bank = Bank::load();
     let mut name = String::new();
     let mut output: Option<Output> = None;
-    let mut pending = None;
+    let mut playback = Playback::default();
     loop {
-        let command = if pending.is_some() {
-            match rx.recv_timeout(Duration::from_millis(12)) {
+        let command = if let Some(wait) = playback.next_check() {
+            match rx.recv_timeout(wait) {
                 Ok(c) => Some(c),
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
             }
         } else {
-            let Ok(c) = rx.recv() else { return Ok(()) };
+            let Ok(c) = rx.recv() else { return };
             Some(c)
         };
-        let mut effect = None;
-        match command {
-            Some(Command::Select(next)) => {
+        if !playback.refresh() {
+            output = None;
+            *status.lock().unwrap() =
+                Some("Speaker stopped responding. Reconnect or select another output.".into());
+        }
+        // Decoding and opening a Windows endpoint can take longer than a hit.
+        // Apply any queued mute, reset or newer score before the first sample.
+        for command in command.into_iter().chain(rx.try_iter()) {
+            if let Some(next) = playback.apply(command) {
                 name = next;
-                pending = None;
                 output = None;
                 *status.lock().unwrap() = None;
-                continue;
             }
-            Some(Command::Count(n)) => pending = Some(n),
-            Some(Command::Effect(key)) => effect = Some(key),
-            Some(Command::Stop | Command::StopCount) => {
-                pending = None;
-                if let Some(out) = &mut output {
-                    out.number = None;
-                    if matches!(command, Some(Command::Stop)) {
-                        out.reaction = None;
-                    }
-                }
-                continue;
+        }
+        if !playback.ready() {
+            continue;
+        }
+        if let Some(out) = &output {
+            if let Err(message) = playback.advance(&bank, || out.sink()) {
+                *status.lock().unwrap() = Some(message);
+                output = None;
+                playback = Playback::default();
             }
-            None => (),
-        }
-        // CPAL can stop consuming a sink after a USB/Bluetooth disconnect.
-        // Reopen the chosen device instead of waiting forever on that sink.
-        if output.as_ref().is_some_and(|o| {
-            o.number.as_ref().is_some_and(Playing::stalled)
-                || o.reaction.as_ref().is_some_and(Playing::stalled)
-        }) {
-            output = None;
-        }
-        if output.is_none() {
+        } else {
             match Output::open(&name) {
                 Ok(out) => {
                     output = Some(out);
@@ -211,43 +274,56 @@ fn run(rx: mpsc::Receiver<Command>, status: &Mutex<Option<String>>) -> Result<()
                 }
                 Err(e) => {
                     *status.lock().unwrap() = Some(e);
-                    pending = None;
-                    continue;
+                    playback = Playback::default();
                 }
             }
-        }
-        let out = output.as_mut().unwrap();
-        if let Err(message) = out.advance(effect.as_deref(), &words, &mut pending) {
-            *status.lock().unwrap() = Some(message);
-            output = None;
-            pending = None;
         }
     }
 }
 
-fn reaction(key: &str) -> Result<SamplesBuffer<i16>, String> {
-    // Only the bundled effects can be selected. Never use a device or
-    // preference string as a filesystem path.
-    macro_rules! effects {
-        ($($id:literal),*) => {
-            match key {
-                $($id => include_bytes!(concat!("../public/audio/", $id, ".mp3")).as_slice(),)*
-                _ => return Err(format!("Unknown sound {key}")),
+struct Bank {
+    words: Result<Words, String>,
+    effects: HashMap<&'static str, Result<SamplesBuffer<i16>, String>>,
+}
+
+impl Bank {
+    fn load() -> Self {
+        // Decode once off the UI thread, never at the instant of contact.
+        // Only bundled keys are valid. Preferences are never used as paths.
+        macro_rules! effects {
+            ($($id:literal),*) => {
+                HashMap::from([
+                    $(($id, decode(include_bytes!(concat!("../public/audio/", $id, ".mp3")))),)*
+                ])
             }
         }
+        let effects = effects!(
+            "floor",
+            "ceiling",
+            "face",
+            "hand",
+            "hand-short",
+            "hand-frechheit",
+            "groin-omg",
+            "groin-aah",
+            "groin-oof",
+            "groin-ui"
+        );
+        Self {
+            words: Words::load(),
+            effects,
+        }
     }
-    let bytes = effects!(
-        "floor",
-        "ceiling",
-        "face",
-        "hand",
-        "hand-short",
-        "hand-frechheit",
-        "groin-omg",
-        "groin-aah",
-        "groin-oof",
-        "groin-ui"
-    );
+
+    fn reaction(&self, key: &str) -> Result<SamplesBuffer<i16>, String> {
+        self.effects
+            .get(key)
+            .cloned()
+            .ok_or_else(|| format!("Unknown sound {key}"))?
+    }
+}
+
+fn decode(bytes: &'static [u8]) -> Result<SamplesBuffer<i16>, String> {
     let decoder = Decoder::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
     Ok(SamplesBuffer::new(
         decoder.channels(),
@@ -333,6 +409,26 @@ fn clips(n: u32) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::OnceLock;
+
+    fn bank() -> &'static Bank {
+        static BANK: OnceLock<Bank> = OnceLock::new();
+        BANK.get_or_init(Bank::load)
+    }
+
+    // Sink::new_idle exposes the same audio queue as Sink::try_new without a
+    // device. Advance exactly one new channel and return its PCM output.
+    fn play(state: &mut Playback) -> rodio::queue::SourcesQueueOutput<f32> {
+        let mut audio = None;
+        state
+            .advance(bank(), || {
+                let (sink, samples) = Sink::new_idle();
+                assert!(audio.replace(samples).is_none());
+                Ok(sink)
+            })
+            .unwrap();
+        audio.unwrap()
+    }
 
     #[test]
     fn native_count_composition() {
@@ -346,7 +442,7 @@ mod tests {
 
     #[test]
     fn decode_every_clip_without_opening_a_speaker() {
-        let words = Words::load().unwrap();
+        let words = bank().words.as_ref().unwrap();
         for (i, pair) in words.cues.windows(2).enumerate() {
             assert!(
                 words.samples[pair[0]..pair[1]]
@@ -355,11 +451,61 @@ mod tests {
                 "word {i}"
             );
         }
-        assert!(words.score(11).count() > 0);
-        for name in [
-            "floor",
-            "ceiling",
-            "face",
+        let mut state = Playback::default();
+        let mut seen = 0;
+        for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/public/audio")).unwrap()
+        {
+            let path = file.unwrap().path();
+            if path.extension().is_none_or(|ext| ext != "mp3") {
+                continue;
+            }
+            let key = path.file_stem().unwrap().to_str().unwrap();
+            if key == "count-recorded" {
+                continue;
+            }
+            seen += 1;
+            let len = bank().reaction(key).unwrap().count();
+            state.apply(Command::Effect(key.into()));
+            let peak = play(&mut state)
+                .take(len + 1)
+                .map(f32::abs)
+                .fold(0., f32::max);
+            assert!(peak > 0.01, "silent clip {key}");
+            assert!(
+                state.refresh() && state.reaction.is_none(),
+                "unfinished {key}"
+            );
+        }
+        assert_eq!(seen, 10);
+        assert_eq!(seen, bank().effects.len());
+        assert!(bank().reaction("../floor").is_err());
+    }
+
+    #[test]
+    fn rapid_scores_only_speak_the_latest_and_reset_cancels_both() {
+        let mut state = Playback::default();
+        assert_eq!(state.next_check(), None);
+        state.apply(Command::Count(7));
+        assert_eq!(state.next_check(), Some(Duration::ZERO));
+        let audio = play(&mut state);
+        assert!(state.next_check().unwrap() > Duration::from_millis(12));
+        state.apply(Command::Count(8));
+        state.apply(Command::Count(9));
+        assert!(!state.ready());
+        assert_eq!(state.next_check(), Some(Duration::from_millis(12)));
+        assert_eq!(state.pending, Some(9));
+        let len = bank().words.as_ref().unwrap().score(7).count();
+        let peak = audio.take(len + 1).map(f32::abs).fold(0., f32::max);
+        assert!(peak > 0.01 && state.refresh() && state.ready());
+        let _nine = play(&mut state);
+        state.apply(Command::Count(10));
+        state.apply(Command::StopCount);
+        assert!(state.number.is_none() && !state.ready());
+    }
+
+    #[test]
+    fn a_drop_preserves_both_queued_and_playing_hand_or_groin_except_manual_floor() {
+        for key in [
             "hand",
             "hand-short",
             "hand-frechheit",
@@ -368,7 +514,67 @@ mod tests {
             "groin-oof",
             "groin-ui",
         ] {
-            assert!(reaction(name).unwrap().any(|v| v.unsigned_abs() > 100));
+            let mut state = Playback::default();
+            state.apply(Command::Effect(key.into()));
+            state.apply(Command::Effect("floor".into()));
+            let _audio = play(&mut state);
+            assert_eq!(state.reaction.as_ref().unwrap().0, key);
+            state.apply(Command::StopCount);
+            state.apply(Command::Effect("floor".into()));
+            assert!(!state.ready());
+            state.apply(Command::Preview("floor".into()));
+            let _floor = play(&mut state);
+            assert_eq!(state.reaction.as_ref().unwrap().0, "floor");
         }
+    }
+
+    #[test]
+    fn score_volume_recovers_when_reaction_finishes() {
+        let mut state = Playback::default();
+        state.apply(Command::Count(10));
+        let _score = play(&mut state);
+        state.apply(Command::Effect("face".into()));
+        let reaction = play(&mut state);
+        assert_eq!(state.number.as_ref().unwrap().sink.volume(), 0.52);
+        let len = bank().reaction("face").unwrap().count();
+        assert_eq!(reaction.take(len + 1).count(), len + 1);
+        assert!(state.refresh());
+        assert_eq!(state.number.as_ref().unwrap().sink.volume(), 0.94);
+    }
+
+    #[test]
+    fn mute_and_speaker_selection_clear_old_requests_before_a_new_preview() {
+        let mut state = Playback::default();
+        state.apply(Command::Count(2));
+        let _score = play(&mut state);
+        state.apply(Command::Effect("ceiling".into()));
+        let _reaction = play(&mut state);
+        state.apply(Command::Count(3));
+        state.apply(Command::Stop);
+        assert!(state.number.is_none() && state.reaction.is_none() && !state.ready());
+        state.apply(Command::Count(4));
+        state.apply(Command::Effect("groin-ui".into()));
+        assert_eq!(
+            state
+                .apply(Command::Select("USB speaker".into()))
+                .as_deref(),
+            Some("USB speaker")
+        );
+        state.apply(Command::Preview("ceiling".into()));
+        let _preview = play(&mut state);
+        assert!(state.number.is_none() && state.pending.is_none());
+        assert_eq!(state.reaction.as_ref().unwrap().0, "ceiling");
+    }
+
+    #[test]
+    fn a_stalled_output_is_released_without_replaying_the_stuck_word() {
+        let mut state = Playback::default();
+        state.apply(Command::Count(3));
+        let _score = play(&mut state);
+        state.apply(Command::Count(4));
+        state.number.as_mut().unwrap().deadline = Instant::now();
+        assert!(!state.refresh());
+        assert!(state.number.is_none() && state.ready());
+        assert_eq!(state.pending, Some(4));
     }
 }

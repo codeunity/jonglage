@@ -1,5 +1,6 @@
 //! Camera-local depth estimates for review only. The scorer sees the original
 //! observations. Combined views are used only when saved with a calibration.
+use crate::desktop::theme::{Assets, Control, Kind};
 use crate::packets::{Appearance, Ball, Observation, Player, Stamp};
 mod ball_shader;
 mod office;
@@ -62,6 +63,7 @@ struct Clip {
     poses: VecDeque<(f64, Vec<Skeleton>)>,
     rallies: Vec<Rally>,
     geometry: (u16, u16, u64),
+    cut_next: bool,
     horizon: Option<f32>,
     room: Option<RoomPose>,
     pose_lag: Option<f64>,
@@ -77,12 +79,18 @@ impl Clip {
         }
         let geometry = (stamp.width, stamp.height, stamp.epoch);
         if geometry != self.geometry {
-            *self = Self {
-                geometry,
-                room: self.room,
-                name: std::mem::take(&mut self.name),
-                ..Self::default()
-            };
+            // A reset, pause or rotation changes the tracker epoch. Keep the
+            // rally on the original timeline, but never blend across the cut.
+            self.cut_next = !self.frames.is_empty();
+            self.geometry = geometry;
+            self.depth = None;
+            self.horizon = None;
+            self.pose_lag = None;
+            if let Some((last, _)) = self.poses.back()
+                && *last < t
+            {
+                self.poses.push_back((t.next_down(), vec![]));
+            }
         }
         let aspect = stamp.width as f32 / stamp.height as f32;
         let focal = (aspect * 0.67).max(0.85);
@@ -112,9 +120,16 @@ impl Clip {
                     .as_ref()
                     .filter(|b| b.r > 0.)
                     .map(|b| self.ball(b, t, aspect, focal));
+                if let Some(end) = ball
+                    && !self.cut_next
+                    && self.frames.back().is_some_and(|f| f.ball.is_none())
+                {
+                    self.bridge_gap(t, end);
+                }
                 self.frames.push_back(Frame {
                     t,
                     ball,
+                    cut: std::mem::take(&mut self.cut_next),
                     ..Frame::default()
                 });
             }
@@ -128,6 +143,43 @@ impl Clip {
         }
         while self.frames.len() > 3601 || self.frames.front().is_some_and(|f| f.t < t - HISTORY) {
             self.frames.pop_front();
+        }
+    }
+
+    // Review only. Recover at most 150 ms between reliable observations.
+    // Never draw through a tracker reset, an implausible jump or a floor
+    // contact. Positions remain marked as estimates, outside the scorer.
+    fn bridge_gap(&mut self, t: f64, end: [f32; 4]) {
+        let Some((i, first)) = self
+            .frames
+            .iter()
+            .enumerate()
+            .rev()
+            .take_while(|(_, f)| t - f.t <= 150.)
+            .find(|(_, f)| f.cut || f.ball.is_some())
+        else {
+            return;
+        };
+        let Some(start) = first.ball else { return };
+        let dt = (t - first.t) as f32;
+        if !(1.0..=150.).contains(&dt)
+            || start[3].min(end[3]) < 0.6
+            || start[1].min(end[1]) < 0.18
+            || (start[0] - end[0])
+                .hypot(start[1] - end[1])
+                .hypot(start[2] - end[2])
+                > 0.10 + 0.010 * dt
+        {
+            return;
+        }
+        let begin = first.t;
+        for f in self.frames.range_mut(i + 1..) {
+            let w = (f.t - begin) as f32 / dt;
+            let mut xyz = std::array::from_fn(|j| start[j] + (end[j] - start[j]) * w);
+            // A short free-flight arc in metres, with elapsed time in seconds.
+            xyz[1] += 4.905 * (dt * 0.001).powi(2) * w * (1. - w);
+            f.ball = Some(xyz);
+            f.ball_estimated = true;
         }
     }
 
@@ -214,7 +266,7 @@ impl Clip {
         if self.poses.is_empty() {
             return &frame.players;
         }
-        let i = self.poses.partition_point(|(t, _)| *t <= frame.t + 40.);
+        let i = self.poses.partition_point(|(t, _)| *t <= frame.t);
         i.checked_sub(1)
             .map(|i| &self.poses[i])
             .filter(|(t, _)| frame.t - t <= 360.)
@@ -238,6 +290,8 @@ pub struct Replay {
     frozen: Option<BTreeMap<u32, Clip>>,
     archive: Archive,
     loading: Option<mpsc::Receiver<Archive>>,
+    files: Vec<PathBuf>,
+    recording: Option<PathBuf>,
     source: Option<Source>,
     follow: bool,
     playing: bool,
@@ -259,6 +313,8 @@ impl Default for Replay {
                 errors: vec![],
             },
             loading: None,
+            files: vec![],
+            recording: None,
             source: None,
             follow: true,
             playing: false,
@@ -307,8 +363,50 @@ impl Replay {
         });
     }
 
+    pub fn open(&mut self) {
+        self.last = 0.;
+        let dir = crate::identity::home().join("recordings");
+        self.files = recordings(&[&dir, Path::new("recordings")]);
+        if self.loading.is_none() && self.archive.clips.is_empty() {
+            if let Some(path) = self.files.first()
+                && self.live.is_empty()
+            {
+                self.open_recording(path.clone());
+            } else {
+                self.open_sessions();
+            }
+        }
+    }
+
+    fn open_sessions(&mut self) {
+        self.recording = None;
+        self.load(|| load_archive(Path::new("recordings")));
+    }
+
+    pub fn open_recording(&mut self, path: PathBuf) {
+        self.recording = Some(path.clone());
+        self.load(move || match read_desktop(&path) {
+            Ok(clips) => Archive {
+                clips,
+                errors: vec![],
+            },
+            Err(e) => Archive {
+                clips: vec![],
+                errors: vec![format!("Could not read recording ({e})")],
+            },
+        });
+    }
+
     fn select(&mut self, source: Option<Source>) {
+        let switch_angle = self.recording.is_some()
+            && matches!(
+                (self.source, source),
+                (Some(Source::Saved(_)), Some(Source::Saved(_)))
+            );
         self.source = source;
+        if switch_angle {
+            return;
+        }
         if self.frozen.is_some() && matches!(source, Some(Source::Live(_))) {
             // Compare another angle at the same instant, even if the live
             // ring buffer has already rolled past the paused rally.
@@ -316,7 +414,7 @@ impl Replay {
         }
         self.frozen = None;
         self.follow = matches!(source, Some(Source::Live(_)));
-        self.playing = false;
+        self.playing = matches!(source, Some(Source::Saved(_)));
         self.time = if let Some(Source::Saved(i)) = source {
             let clip = &self.archive.clips[i];
             // Open on a real rally, with each complete take still available.
@@ -327,8 +425,9 @@ impl Replay {
                 .or_else(|| {
                     clip.frames
                         .iter()
-                        .find(|f| f.ball.is_some() && !f.players.is_empty())
+                        .find(|f| f.ball.is_some())
                         .map(|f| f.t)
+                        .or_else(|| clip.frames.front().map(|f| f.t))
                 })
                 .unwrap_or_default()
         } else {
@@ -336,13 +435,15 @@ impl Replay {
         };
     }
 
-    pub fn show(&mut self, ui: &mut Ui, now: f64) {
+    pub fn show(&mut self, ui: &mut Ui, now: f64, assets: &Assets) {
         if let Some(rx) = &self.loading {
             match rx.try_recv() {
                 Ok(archive) => {
                     self.loading = None;
                     self.archive = archive;
+                    self.source = None;
                     self.select((!self.archive.clips.is_empty()).then_some(Source::Saved(0)));
+                    self.last = now;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.loading = None;
@@ -358,6 +459,7 @@ impl Replay {
             .as_ref()
             .unwrap_or(&self.live)
             .iter()
+            .filter(|(_, c)| !c.frames.is_empty())
             .map(|(&id, c)| (Source::Live(id), c.name.clone()))
             .chain(
                 self.archive
@@ -371,85 +473,77 @@ impl Replay {
             self.select(sources.first().map(|s| s.0));
         }
         let mut selected = self.source;
+        let mut file = None;
+        ui.spacing_mut().item_spacing = vec2(7., 8.);
+        ui.spacing_mut().interact_size.y = 36.;
         ui.horizontal_wrapped(|ui| {
             let label = sources
                 .iter()
                 .find(|(s, _)| Some(*s) == selected)
-                .map_or("Camera", |s| &s.1);
+                .map_or("Choose a session", |s| s.1.as_str());
             egui::ComboBox::from_id_salt("replay-source")
-                .width(224.)
+                .width(273.)
+                .truncate()
                 .selected_text(label)
                 .show_ui(ui, |ui| {
                     for (s, name) in &sources {
                         ui.selectable_value(&mut selected, Some(*s), name);
                     }
+                    if !self.files.is_empty() {
+                        ui.separator();
+                        ui.weak("Recordings on this laptop");
+                        for path in &self.files {
+                            let name = recording_label(path);
+                            if ui
+                                .selectable_label(self.recording.as_ref() == Some(path), name)
+                                .clicked()
+                            {
+                                file = Some(path.clone());
+                                ui.close_menu();
+                            }
+                        }
+                    }
                 });
             if self.loading.is_some() {
                 ui.spinner();
-                ui.label("Reading recordings…");
-            } else {
-                if ui.button("Load saved sessions").clicked() {
-                    self.load(|| load_archive(Path::new("recordings")));
-                }
-                ui.menu_button("Open recording", |ui| {
-                    let mut files: Vec<_> =
-                        fs::read_dir(crate::identity::home().join("recordings"))
-                            .into_iter()
-                            .flatten()
-                            .flatten()
-                            .map(|f| f.path())
-                            .filter(|p| {
-                                p.file_name().and_then(|v| v.to_str()).is_some_and(|s| {
-                                    s.starts_with("jonglage-")
-                                        && (s.ends_with(".zip") || s.ends_with(".tracking.jsonl"))
-                                })
-                            })
-                            .collect();
-                    files.sort_unstable();
-                    if files.is_empty() {
-                        ui.label("No desktop recordings yet");
-                    }
-                    egui::ScrollArea::vertical()
-                        .max_height(280.)
-                        .show(ui, |ui| {
-                            for path in files.into_iter().rev() {
-                                let name = path.file_name().unwrap().to_string_lossy();
-                                if ui.button(name.as_ref()).clicked() {
-                                    self.load(move || match read_desktop(&path) {
-                                        Ok(clips) => Archive {
-                                            clips,
-                                            errors: vec![],
-                                        },
-                                        Err(e) => Archive {
-                                            clips: vec![],
-                                            errors: vec![format!("Could not read recording ({e})")],
-                                        },
-                                    });
-                                    ui.close_menu();
-                                    break;
-                                }
-                            }
-                        });
-                });
+                ui.label("Reading…");
+            } else if self.recording.is_some()
+                && Control::new("Saved sessions")
+                    .size(14.)
+                    .button(ui, assets, "sessions")
+            {
+                self.open_sessions();
             }
-            if ui.button("Front").clicked() {
+            if Control::new("Front").size(14.).button(ui, assets, "front") {
                 self.orbit = Orbit {
                     yaw: 0.,
                     ..Orbit::default()
                 };
             }
-            if ui.button("Overhead").clicked() {
+            if Control::new("Top").size(14.).button(ui, assets, "top") {
                 self.orbit = Orbit {
                     yaw: 0.,
                     pitch: 1.55,
                     zoom: 0.68,
                 };
             }
-            ui.checkbox(&mut self.graphics.office, "Office");
-            if ui.button("Reset view").clicked() {
+            if Control::new("Office")
+                .selected(self.graphics.office)
+                .size(14.)
+                .button(ui, assets, "office")
+            {
+                self.graphics.office = !self.graphics.office;
+            }
+            if Control::new("Reset view")
+                .size(14.)
+                .button(ui, assets, "reset-view")
+            {
                 self.orbit = Orbit::default();
             }
         });
+        if let Some(path) = file {
+            self.open_recording(path);
+        }
         if selected != self.source {
             self.select(selected);
         }
@@ -462,12 +556,20 @@ impl Replay {
             None => None,
         };
         let Some(c) = clip.filter(|c| !c.frames.is_empty()) else {
-            ui.label("Waiting for camera frames. Load saved sessions to review previous games.");
+            if self.loading.is_none() {
+                ui.label(
+                    "Use Record to save a session, or drop a recording ZIP or tracking log here.",
+                );
+            }
             return;
         };
         let live = matches!(self.source, Some(Source::Live(_)));
         let (start, end) = (c.frames.front().unwrap().t, c.frames.back().unwrap().t);
-        let dt = (now - self.last).clamp(0., 125.);
+        let dt = if self.last == 0. {
+            0.
+        } else {
+            (now - self.last).clamp(0., 250.)
+        };
         self.last = now;
         if self.follow {
             self.time = c.display_time(now).clamp(start, end);
@@ -480,17 +582,21 @@ impl Replay {
         }
         self.time = self.time.clamp(start, end);
         ui.horizontal_wrapped(|ui| {
-            if live && ui.selectable_label(self.follow, "Live").clicked() {
+            if live
+                && Control::new("Live")
+                    .size(14.)
+                    .selected(self.follow)
+                    .button(ui, assets, "follow")
+            {
                 self.follow = true;
                 self.playing = false;
             }
-            if ui
-                .button(if self.playing || self.follow {
-                    "Pause"
-                } else {
-                    "Play"
-                })
-                .clicked()
+            let running = self.playing || self.follow;
+            if Control::new(if running { "Pause" } else { "Play" })
+                .icon(if running { "pause" } else { "play" })
+                .kind(Kind::Primary)
+                .size(14.)
+                .button(ui, assets, "playback")
             {
                 self.playing = !(self.playing || self.follow);
                 self.follow = false;
@@ -499,14 +605,13 @@ impl Replay {
                 }
             }
             for (name, forward) in [("‹", false), ("›", true)] {
-                if ui
-                    .button(name)
-                    .on_hover_text(if forward {
+                if Control::new(name)
+                    .tip(if forward {
                         "Next sample"
                     } else {
                         "Previous sample"
                     })
-                    .clicked()
+                    .button(ui, assets, name)
                 {
                     let idx = if forward {
                         c.frames
@@ -540,6 +645,8 @@ impl Replay {
                     |i| format!("Rally {} · {} touches", i + 1, c.rallies[i].points.len()),
                 );
                 egui::ComboBox::from_id_salt("replay-rally")
+                    .width(201.)
+                    .truncate()
                     .selected_text(label)
                     .show_ui(ui, |ui| {
                         for (i, r) in c.rallies.iter().enumerate() {
@@ -548,7 +655,7 @@ impl Replay {
                                     Some(i) == round,
                                     format!(
                                         "{} · Rally {} · {} touches",
-                                        clock(r.start),
+                                        clock(r.start - start),
                                         i + 1,
                                         r.points.len()
                                     ),
@@ -556,6 +663,7 @@ impl Replay {
                                 .clicked()
                             {
                                 self.time = r.start.clamp(start, end);
+                                self.playing = true;
                             }
                         }
                     });
@@ -573,6 +681,9 @@ impl Replay {
                 .add(
                     egui::Slider::new(&mut offset, 0.0..=(end - start).max(1.))
                         .show_value(false)
+                        // Rounding playback time on every draw would look like
+                        // a seek and immediately pause fractional timestamps.
+                        .clamping(egui::SliderClamping::Edits)
                         .step_by(1.),
                 )
                 .changed()
@@ -596,7 +707,7 @@ impl Replay {
             self.frozen = Some(self.live.clone());
         }
         if self.playing || self.follow {
-            ui.ctx().request_repaint_after(Duration::from_millis(16));
+            crate::desktop::animate(ui.ctx());
         }
     }
 }
@@ -685,6 +796,53 @@ impl Saved {
     }
 }
 
+fn recording_label(path: &Path) -> String {
+    let file = path.file_name().unwrap_or_default().to_string_lossy();
+    if let Some(stem) = file
+        .strip_prefix("auto-")
+        .or_else(|| file.strip_prefix("jonglage-"))
+        && let Some(ms) = stem.split(['.', '-']).next().filter(|v| v.len() == 13)
+        && let Ok(stamp) = ms.parse::<i64>()
+        && let Ok(t) = time::OffsetDateTime::from_unix_timestamp(stamp / 1000)
+    {
+        let kind = if file.starts_with("auto-") {
+            "Auto"
+        } else if file.ends_with(".zip") {
+            "Video + tracking"
+        } else {
+            "Tracking"
+        };
+        return format!(
+            "{} · {:02}:{:02}:{:02} UTC · {kind}",
+            t.date(),
+            t.hour(),
+            t.minute(),
+            t.second()
+        );
+    }
+    file.into_owned()
+}
+
+fn recordings(dirs: &[&Path]) -> Vec<PathBuf> {
+    let mut files: Vec<_> = dirs
+        .iter()
+        .filter_map(|dir| fs::read_dir(dir).ok())
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = path.file_name()?.to_str()?;
+            if !name.ends_with(".zip") && !name.ends_with(".tracking.jsonl") {
+                return None;
+            }
+            let metadata = entry.metadata().ok()?;
+            metadata.is_file().then(|| (metadata.modified().ok(), path))
+        })
+        .collect();
+    files.sort_unstable_by(|a, b| b.cmp(a));
+    files.into_iter().map(|(_, p)| p).collect()
+}
+
 // Prefer the standard filename, but keep older exports with a date suffix readable.
 fn four_camera_export(dir: &Path) -> Option<PathBuf> {
     let standard = dir.join("four-camera-replays.html");
@@ -735,9 +893,7 @@ fn load_archive(dir: &Path) -> Archive {
         }
     }
     if result.clips.is_empty() && result.errors.is_empty() {
-        result
-            .errors
-            .push("No saved sessions found in recordings/".into());
+        result.errors.push("No saved sessions yet.".into());
     }
     result
 }
@@ -749,7 +905,9 @@ fn read_desktop(path: &Path) -> Result<Vec<Clip>, Box<dyn std::error::Error>> {
     if path.extension().is_some_and(|v| v == "zip") {
         read_zip(file)
     } else {
-        read_log(file)
+        // A tracking-only file may still be growing. Review a fixed snapshot.
+        let size = file.metadata()?.len();
+        read_log(file.take(size))
     }
 }
 
@@ -785,14 +943,57 @@ fn read_log(reader: impl Read) -> Result<Vec<Clip>, Box<dyn std::error::Error>> 
             time: f64,
             value: Vec<Player>,
         },
+        Decision {
+            kind: String,
+            time: f64,
+            score: Option<usize>,
+        },
         #[serde(other)]
         Other,
     }
-    let mut tracks = BTreeMap::new();
+    let mut tracks = BTreeMap::<u32, (Stamp, usize)>::new();
     let mut clips = Vec::<Clip>::new();
-    for line in BufReader::new(reader).lines() {
-        let row: Row = serde_json::from_str(&line?)?;
+    let mut rallies = Vec::<Rally>::new();
+    let mut points = Vec::<f64>::new();
+    let mut reader = BufReader::new(reader);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let row: Row = match serde_json::from_str(&line) {
+            Err(err) if err.is_eof() && !line.ends_with('\n') => break,
+            other => other?,
+        };
         let (camera, time) = match &row {
+            Row::Decision { kind, time, score } => {
+                match kind.as_str() {
+                    "count" => points.push(*time),
+                    "correction" | "undo" => {
+                        if kind == "undo"
+                            && let Some(last) = rallies.pop()
+                        {
+                            points = last.points;
+                        }
+                        if let Some(n) = score.filter(|n| *n <= 10_000) {
+                            points.resize(n, *time);
+                        }
+                    }
+                    "floor" | "hand" | "lost" | "reset" | "retrieved" if !points.is_empty() => {
+                        rallies.push(Rally {
+                            start: points[0] - 650.,
+                            stop: *time,
+                            points: std::mem::take(&mut points),
+                        });
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             Row::Camera {
                 camera,
                 name,
@@ -806,10 +1007,14 @@ fn read_log(reader: impl Read) -> Result<Vec<Clip>, Box<dyn std::error::Error>> 
                     epoch: *epoch,
                     captured_at: 0.,
                 };
+                if let Some((previous, _)) = tracks.get_mut(camera) {
+                    *previous = stamp;
+                    continue;
+                }
                 let key = clips.len();
                 tracks.insert(*camera, (stamp, key));
                 clips.push(Clip {
-                    name: format!("Recording · {name} · {}", key + 1),
+                    name: format!("Recording · {name}"),
                     room: (name.eq_ignore_ascii_case("laptop")).then(RoomPose::default),
                     ..Clip::default()
                 });
@@ -839,6 +1044,30 @@ fn read_log(reader: impl Read) -> Result<Vec<Clip>, Box<dyn std::error::Error>> 
     clips.retain(|c| !c.frames.is_empty());
     if clips.is_empty() {
         return Err("No recorded camera frames".into());
+    }
+    if let Some(first) = points.first() {
+        rallies.push(Rally {
+            start: first - 650.,
+            stop: clips
+                .iter()
+                .map(|c| c.frames.back().unwrap().t)
+                .reduce(f64::max)
+                .unwrap(),
+            points,
+        });
+    }
+    for clip in &mut clips {
+        let start = clip.frames.front().unwrap().t;
+        let end = clip.frames.back().unwrap().t;
+        clip.rallies = rallies
+            .iter()
+            .filter(|r| r.stop >= start && r.start <= end)
+            .cloned()
+            .map(|mut r| {
+                r.start = r.start.max(start);
+                r
+            })
+            .collect();
     }
     Ok(clips)
 }
@@ -1011,12 +1240,140 @@ mod tests {
 
     fn show(replay: &mut Replay, now: f64) {
         let context = egui::Context::default();
+        let assets = Assets::new(&context);
         let output = context.run(Default::default(), |ctx| {
             egui::Window::new("3D replay")
                 .default_size([900., 580.])
-                .show(ctx, |ui| replay.show(ui, now));
+                .show(ctx, |ui| replay.show(ui, now, &assets));
         });
         assert!(!output.shapes.is_empty());
+    }
+
+    #[test]
+    fn replay_modal_handles_pause_step_resume_and_seek() {
+        let context = egui::Context::default();
+        let assets = Assets::new(&context);
+        let mut replay = Replay::default();
+        let mut clip = Clip {
+            name: "Synthetic camera".into(),
+            ..Clip::default()
+        };
+        for i in 0..=200 {
+            clip.frames.push_back(Frame {
+                t: i as f64 * 33.25,
+                ..Default::default()
+            });
+        }
+        replay.archive.clips.push(clip);
+        replay.select(Some(Source::Saved(0)));
+        let mut now = 123.45;
+        let mut draw = |replay: &mut Replay, events| {
+            now += 16.67;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(1024., 768.),
+                )),
+                events,
+                ..Default::default()
+            };
+            context.run(input, |ctx| {
+                egui::Modal::new(egui::Id::new("test replay")).show(ctx, |ui| {
+                    ui.set_width(850.);
+                    ui.set_height(550.);
+                    replay.show(ui, now, &assets);
+                });
+            })
+        };
+        let mut click = |replay: &mut Replay, label: &str, seek: bool| {
+            let mut output = draw(replay, vec![]);
+            for _ in 0..3 {
+                output = draw(replay, vec![]);
+            }
+            let mut pos = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        Some(t.pos + t.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("Missing replay control {label}"));
+            if seek {
+                pos.x = 512.;
+                pos.y += 44.;
+            }
+            for pressed in [true, false] {
+                draw(
+                    replay,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+        click(&mut replay, "Pause", false);
+        assert!(!replay.playing);
+        let paused = replay.time;
+        click(&mut replay, "›", false);
+        assert!(!replay.playing && replay.time > paused);
+        click(&mut replay, "Play", false);
+        assert!(replay.playing);
+        click(&mut replay, "Pause", true);
+        assert!(!replay.playing && (replay.time - 3325.).abs() < 60.);
+    }
+
+    #[test]
+    fn fractional_playback_does_not_pause_without_user_input() {
+        let mut replay = Replay::default();
+        let mut clip = Clip::default();
+        for t in [10.214, 50.314, 105.4, 195.9, 212.1] {
+            clip.frames.push_back(Frame {
+                t,
+                ..Default::default()
+            });
+        }
+        replay.archive.clips.push(clip);
+        replay.select(Some(Source::Saved(0)));
+        replay.time = 11.;
+        replay.last = 100.;
+        replay.playing = true;
+        show(&mut replay, 116.7);
+        assert!(replay.playing);
+        assert!((replay.time - 27.7).abs() < 0.001);
+    }
+
+    #[test]
+    fn saved_sessions_can_play_when_available() {
+        let mut replay = Replay::default();
+        let dir = Path::new("recordings");
+        if four_camera_export(dir).is_none() {
+            return;
+        }
+        replay.archive = load_archive(dir);
+        assert!(
+            replay.archive.errors.is_empty(),
+            "{:?}",
+            replay.archive.errors
+        );
+        assert!(replay.archive.clips.len() >= 2);
+        replay.last = 300.;
+        for i in 0..replay.archive.clips.len() {
+            let clip = &replay.archive.clips[i];
+            eprintln!("{} {} frames", clip.name, clip.frames.len());
+            replay.select(Some(Source::Saved(i)));
+            replay.playing = true;
+            let before = replay.time;
+            show(&mut replay, 316.2 + i as f64 * 32.2);
+            assert!(replay.time > before && replay.playing);
+        }
     }
 
     #[test]
@@ -1041,17 +1398,57 @@ mod tests {
     }
 
     #[test]
-    fn ignore_stale_samples_and_start_over_on_rotation() {
+    fn fill_only_short_in_flight_gaps_between_observations_in_the_same_epoch() {
+        for (end, epoch, expected) in [(100., 1, true), (200., 1, false), (100., 2, false)] {
+            let mut replay = Replay::default();
+            let mut missing = frame(50., 1);
+            if let Observation::Frame { result, .. } = &mut missing {
+                *result = None;
+            }
+            replay.observe(0, "Test", &frame(0., 1));
+            replay.observe(0, "Test", &missing);
+            assert!(replay.live[&0].frames[1].ball.is_none());
+            replay.observe(0, "Test", &frame(end, epoch));
+            let f = &replay.live[&0].frames[1];
+            assert_eq!(f.ball.is_some(), expected);
+            assert_eq!(f.ball_estimated, expected);
+            if let Some(b) = f.ball {
+                assert!((b[1] - 0.9423).abs() < 0.001);
+            }
+        }
+    }
+
+    #[test]
+    fn ignore_stale_samples_but_keep_the_last_rally_after_reset() {
         let mut replay = Replay::default();
         for (t, epoch) in [(0., 1), (30., 2), (50., 1), (25., 2)] {
             replay.observe(42, "View", &frame(t, epoch));
         }
         let frames = &replay.live[&42].frames;
-        assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].t, 30.);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].t, 0.);
+        assert_eq!(frames[1].t, 30.);
+        assert!(frames[1].cut);
         let [x, y, z, _] = frames[0].ball.unwrap();
         assert_eq!(x, 0.);
         assert!((y - 0.93).abs() < 0.01 && z > 1.);
+    }
+
+    #[test]
+    fn growing_tracking_log_replays_complete_rows_and_respects_corrections() {
+        let clips = read_log(&br#"{"type":"camera","at":1000,"camera":2,"name":"Phone","width":480,"height":270,"epoch":1}
+{"type":"ball","time":1000,"camera":2,"value":null}
+{"type":"decision","time":1010,"kind":"count","score":1}
+{"type":"decision","time":1020,"kind":"correction","score":2}
+{"type":"decision","time":1030,"kind":"floor","score":2}
+{"type":"decision","time":1040,"kind":"undo","score":2}
+{"type":"ball","time":1100,"camera":2,"value":null}
+{"type":"ball","time":11"# [..]).unwrap();
+        let c = &clips[0];
+        assert_eq!(c.frames.len(), 2);
+        assert_eq!(c.rallies.len(), 1);
+        assert_eq!(c.rallies[0].points, [1010., 1020.]);
+        assert_eq!(c.rallies[0].stop, 1100.);
     }
 
     #[test]
@@ -1066,11 +1463,17 @@ mod tests {
 {"type":"camera","at":1010,"camera":0,"name":"Laptop","width":480,"height":270,"epoch":1}
 {"type":"ball","time":1011,"camera":0,"value":{"x":0.55,"y":0.3,"r":0.025,"confidence":0.9,"hit":false}}
 {"type":"pose","time":1010,"camera":0,"value":[]}
+{"type":"decision","time":1200,"kind":"count"}
+{"type":"decision","time":1500,"kind":"floor"}
+{"type":"camera","at":1600,"camera":0,"name":"Laptop","width":480,"height":270,"epoch":2}
 {"type":"ball","time":60200,"camera":0,"value":null}
 "#).unwrap();
         let clips = read_zip(zip.finish().unwrap()).unwrap();
         assert_eq!(clips.len(), 1);
         assert_eq!(clips[0].frames.len(), 2);
+        assert!(clips[0].frames[1].cut);
+        assert_eq!(clips[0].rallies.len(), 1);
+        assert_eq!(clips[0].rallies[0].points, [1200.]);
         assert_eq!(clips[0].poses[0].0, 1010.);
         assert!(clips[0].frames[0].ball.is_some());
         assert!(clips[0].frames[1].ball.is_none());

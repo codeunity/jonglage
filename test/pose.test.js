@@ -42,7 +42,10 @@ function fixture(t, parallel=true) {
         for (const j of [11,12]) points[j]={x:.3,y:.62,visibility:1}
         points[27].y=.25
       }
-      this.onmessage({data:{...this.job,landmarks:person ? [points] : []}})
+      const landmarks=Array.isArray(person)
+        ? person.map(x=>points.map(p=>({...p,x})))
+        : person ? [points] : []
+      this.onmessage({data:{...this.job,landmarks}})
       this.job=undefined
     }
     terminate() { this.stopped=true }
@@ -99,6 +102,33 @@ test('portrait cameras reproject the crop, discard inferred off-crop feet and pe
   assert.equal(workers.length,1)
 })
 
+test('a portrait phone can acquire its first player after late and empty full scans',t=>{
+  let now=0
+  t.mock.method(performance,'now',()=>now)
+  const {pose,workers,results}=fixture(t,false)
+  const heights=[]
+  const read=pose.ctx.getImageData.bind(pose.ctx)
+  pose.ctx.getImageData=(x,y,w,h)=>{
+    if (w===360) heights.push([y,h])
+    return read(x,y,w,h)
+  }
+  const scan=(delay,person)=>{
+    assert.equal(pose.update({width:720,height:1280,color:100},now),true)
+    now+=delay
+    workers[0].finish(person)
+    now+=100
+  }
+  scan(510,true)
+  scan(60,false)
+  scan(60,false)
+  scan(60,'distant')
+  assert.deepEqual(heights,[[0,640],[130,400],[0,640],[130,400]])
+  assert.deepEqual(results.map(f=>f.players.length),[0,0,1])
+  assert.equal(results.at(-1).players[0].landmarks[11].y,.4781)
+  assert.equal(results.at(-1).players[0].landmarks[27].visibility,0)
+  assert.equal(workers.length,1)
+})
+
 test('a direct phone frame retains its upright dimensions and original pose time',t=>{
   const {pose,workers,results}=fixture(t,false)
   pose.update({displayWidth:720,displayHeight:1280,codedWidth:1280,codedHeight:720,color:123},413.75)
@@ -106,6 +136,35 @@ test('a direct phone frame retains its upright dimensions and original pose time
   workers[0].finish(true)
   assert.equal(results[0].time,413.75)
   assert.deepEqual(results[0].players[0].shirt,[123,123,123])
+})
+
+test('a player crossing does not force a new ID when both existing IDs still fit',t=>{
+  const {workers,results,send}=fixture(t,false)
+  send(0)
+  workers[0].finish([.3,.55])
+  send(100)
+  // Both IDs can reach .41, but only the first can reach .17.
+  workers[0].finish([.41,.17])
+  assert.deepEqual(results.map(f=>f.players.map(p=>p.id)),[[1,2],[2,1]])
+})
+
+test('the phone pose budget includes camera age and skips expired work before pixel readback',t=>{
+  let now=1000
+  t.mock.method(performance,'now',()=>now)
+  const {pose,workers,results}=fixture(t,false)
+  const source={width:640,height:360,color:120}
+  pose.update(source,540,460)
+  assert.equal(pose.busy,false)
+  pose.update(source,850,150)
+  now+=310
+  workers[0].finish(true)
+  assert.equal(results.length,0)
+  assert.equal(pose.lateResults,1)
+  pose.update(source,1295,15)
+  now+=320
+  workers[0].finish(true)
+  assert.equal(results[0].time,1295)
+  assert.equal(pose.ms,320,'inference diagnostics must exclude capture and ball-tracker time')
 })
 
 test('portrait crops protect recent heads and shoes, then release stale bounds',()=>{
@@ -202,6 +261,44 @@ test('a stalled phone model load has a bounded retry and a manual restart remain
   send(now)
   workers[3].ready()
   assert.equal(pose.state,'ready')
+})
+
+test('a stalled fallback fetch is superseded and a late model cannot replace the new worker',async t=>{
+  let now=0,resolve,closed=false
+  t.mock.method(performance,'now',()=>now)
+  const {pose,workers,send,results}=fixture(t,false)
+  const old=pose.fallback(new Promise(done=>{resolve=done}))
+  assert.ok(workers[0].stopped)
+  now=21000
+  send(now)
+  assert.equal(workers.length,2)
+  workers[1].ready()
+  resolve({close(){closed=true}})
+  await old
+  assert.equal(closed,true)
+  send(now)
+  workers[1].finish(true)
+  assert.equal(results[0].time,now)
+  assert.equal(pose.state,'ready')
+})
+
+test('an expired result cannot renew the watchdog retry allowance',t=>{
+  let now=0
+  t.mock.method(performance,'now',()=>now)
+  const {pose,workers,send,results}=fixture(t,false)
+  send(now)
+  now=4200
+  send(now)
+  workers[1].ready()
+  send(now)
+  now+=510
+  workers[1].finish(true)
+  send(now)
+  now+=4200
+  send(now)
+  assert.equal(pose.state,'error')
+  assert.equal(workers.length,2)
+  assert.deepEqual(results,[])
 })
 
 test('only consecutive slow phone scans reduce load and stale poses never reach the game',t=>{

@@ -20,7 +20,8 @@ if not exist "target\release" mkdir "target\release"
 rem Keep the exact application path covered by the existing Windows phone rule.
 copy /b /y "target\native\release\jonglage.exe" "target\release\jonglage.exe" >nul
 if errorlevel 1 goto failed
-start "Jonglage - close to stop" /min "target\release\jonglage.exe" %*
+rem The GUI must inherit a normal show state. Detach just its console in Rust.
+start "Jonglage" /b "target\release\jonglage.exe" --launcher %*
 exit /b
 :failed
 echo Cannot start Jonglage. Close any running copy and check the Rust build above.

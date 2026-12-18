@@ -154,6 +154,16 @@ async fn main() -> Result<()> {
     }
     #[cfg(feature = "desktop")]
     if let Some(rx) = native {
+        #[cfg(windows)]
+        if env::args().any(|a| a == "--launcher") {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn FreeConsole() -> i32;
+            }
+            // SAFETY: detaches only this GUI process from the launcher's
+            // console. Web mode and command-line analysis keep their stdio.
+            unsafe { FreeConsole() };
+        }
         return desktop::run(state, rx, error);
     }
     println!("Jonglage at http://localhost:{port}/");

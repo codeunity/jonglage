@@ -79,8 +79,12 @@ impl Dashboard {
         p.text(pos2(x + 196., y), LEFT, "Jonglage", bold(22.), WHITE);
         let end = r.right();
         if Control::new("")
-            .icon(if self.focus { "minimize" } else { "maximize" })
-            .tip(if self.focus {
+            .icon(if self.fullscreen {
+                "minimize"
+            } else {
+                "maximize"
+            })
+            .tip(if self.fullscreen {
                 "Exit fullscreen (Esc)"
             } else {
                 "Fullscreen scoreboard (F11)"
@@ -93,7 +97,7 @@ impl Dashboard {
                 "fullscreen",
             )
         {
-            self.fullscreen(ui.ctx());
+            self.set_fullscreen(ui.ctx(), !self.fullscreen);
         }
         if Control::new("Sounds")
             .icon("audio-lines")
@@ -127,6 +131,8 @@ impl Dashboard {
             format!("Stop  {}", clock(now - start))
         } else if self.board.saving {
             "Saving…".into()
+        } else if self.board.tracking {
+            "Video".into()
         } else {
             "Record".into()
         };
@@ -174,6 +180,8 @@ impl Dashboard {
             .enabled(enabled)
             .tip(if self.board.recording.is_some() {
                 "Stop recording"
+            } else if self.board.tracking {
+                "Tracking is auto-saved. Click to record video too. Change auto-save in Replay."
             } else if enabled {
                 "Record video and tracking for up to 15 minutes"
             } else {
@@ -461,11 +469,20 @@ impl Dashboard {
             .icon(&p, "box", pos2(inner.left() + 12., y), 23., ORANGE);
         p.text(pos2(inner.left() + 33., y), LEFT, label, bold(21.), WHITE);
         let replay = centered(pos2(inner.right() - 46., y), 92., 36.);
+        if self.board.tracking {
+            p.circle_filled(replay.left_center() - vec2(6., 0.), 3., GREEN);
+        }
         if Control::new("Replay")
             .icon("history")
             .size(14.)
+            .tip(if self.board.tracking {
+                "Auto-saving tracking · Open replay"
+            } else {
+                "Replay and auto-save settings"
+            })
             .draw(ui, &self.assets, replay, "replay")
         {
+            self.replay.open();
             self.dialog = Some(Dialog::Replay);
         }
         let offset = if short { 77. } else { 131. };
@@ -482,7 +499,7 @@ impl Dashboard {
             |ui| {
                 ui.spacing_mut().button_padding = vec2(8., 4.);
                 ui.spacing_mut().interact_size.y = 32.;
-                self.replay.live_controls(ui, now);
+                self.replay.live_controls(ui, now, &self.assets);
             },
         );
         let count = self.board.cameras.len();

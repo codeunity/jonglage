@@ -3,11 +3,14 @@ use crate::packets::{Ball, Stamp};
 use live::Camera;
 #[test]
 fn settings_round_trip_and_keep_output_device() {
+    let existing: Settings = serde_json::from_str(r#"{"speaker":"Old speaker"}"#).unwrap();
+    assert!(!existing.auto_tracking);
     let dir = std::env::temp_dir().join(format!("jonglage-sound-test-{}", std::process::id()));
     let path = dir.join("settings.json");
     let s = Settings {
         muted: true,
         team: false,
+        auto_tracking: true,
         speaker: "USB Speakers".into(),
         hand: "hand-short".into(),
         groin: "groin-ui".into(),
@@ -18,6 +21,50 @@ fn settings_round_trip_and_keep_output_device() {
     assert!(s == serde_json::from_slice::<Settings>(&fs::read(&path).unwrap()).unwrap());
     fs::remove_file(path).unwrap();
     fs::remove_dir(dir).unwrap();
+}
+
+#[tokio::test]
+async fn fullscreen_uses_observed_state_and_ignores_repeated_f11() {
+    let server = site::State::laptop(4173, "test".into()).unwrap();
+    let (_tx, rx) = tokio::sync::mpsc::channel(10);
+    let ctx = egui::Context::default();
+    let mut app = Dashboard::new(&ctx, server, rx, None);
+    let mut run = |fullscreen, key| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(area(0., 0., 1250., 810.)),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .fullscreen = Some(fullscreen);
+        if let Some((key, repeat)) = key {
+            input.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        let out = ctx.run(input, |ctx| app.render(ctx));
+        out.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .iter()
+            .find_map(|cmd| {
+                if let egui::ViewportCommand::Fullscreen(v) = cmd {
+                    Some(*v)
+                } else {
+                    None
+                }
+            })
+    };
+    assert_eq!(run(false, None), Some(true));
+    // The host can decline or externally leave fullscreen.
+    assert_eq!(run(false, Some((egui::Key::F11, false))), Some(true));
+    assert_eq!(run(true, Some((egui::Key::F11, true))), None);
+    assert_eq!(run(true, Some((egui::Key::Escape, false))), Some(false));
 }
 
 fn sample(t: f64, x: f64) -> Observation {
@@ -90,7 +137,7 @@ async fn four_feeds_reach_referee_without_rendering_and_dialogs_draw() {
     let (tx, rx) = tokio::sync::mpsc::channel(256);
     let ctx = egui::Context::default();
     let mut app = Dashboard::new(&ctx, server, rx, None);
-    assert!(app.focus);
+    assert!(app.fullscreen);
     for i in 1..=4 {
         tx.try_send(NativeEvent::Peer {
             id: i.to_string(),

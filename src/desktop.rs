@@ -33,7 +33,7 @@ mod dialogs;
 mod live;
 #[cfg(test)]
 mod tests;
-mod theme;
+pub(crate) mod theme;
 mod view;
 use live::{Action, Marker, Snapshot, Worker};
 use theme::*;
@@ -59,10 +59,18 @@ fn now_ms() -> f64 {
         * 1000.
 }
 
+// egui subtracts the predicted frame interval from a repaint request.
+// Without vsync, asking for 16 ms can therefore become a busy render loop.
+pub(crate) fn animate(ctx: &egui::Context) {
+    let predicted = ctx.input(|i| i.predicted_dt);
+    ctx.request_repaint_after(Duration::from_secs_f32(predicted + 1. / 60.));
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct Settings {
     team: bool,
+    auto_tracking: bool,
     muted: bool,
     speaker: String,
     hand: String,
@@ -73,6 +81,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             team: true,
+            auto_tracking: false,
             muted: false,
             speaker: String::new(),
             hand: HAND[0].0.into(),
@@ -143,7 +152,8 @@ struct Dashboard {
     qr: Option<egui::TextureHandle>,
     message: Option<String>,
     phone_error: Option<String>,
-    focus: bool,
+    fullscreen: bool,
+    first_frame: bool,
 }
 
 impl Dashboard {
@@ -183,7 +193,8 @@ impl Dashboard {
             dialog: None,
             qr: None,
             message: None,
-            focus: true,
+            fullscreen: true,
+            first_frame: true,
         }
     }
 
@@ -208,23 +219,30 @@ impl Dashboard {
         }
         self.feeds
             .retain(|id, _| self.board.cameras.contains_key(id));
-        for (id, p) in images {
-            let image = egui::ColorImage::from_rgba_unmultiplied(p.size, &p.rgba);
-            if let Some(feed) = self.feeds.get_mut(&id) {
-                feed.texture.set(image, egui::TextureOptions::LINEAR);
-                feed.mark = p.mark;
-                feed.at = now;
-            } else {
-                let texture =
-                    ctx.load_texture(format!("preview-{id}"), image, egui::TextureOptions::LINEAR);
-                self.feeds.insert(
-                    id,
-                    Feed {
-                        texture,
-                        mark: p.mark,
-                        at: now,
-                    },
-                );
+        // JPEG previews and the DirectShow RGBA stream are opaque. Skip
+        // conversion and GPU uploads entirely while the replay covers them.
+        if self.dialog != Some(Dialog::Replay) {
+            for (id, p) in images {
+                let image = egui::ColorImage::from_rgba_premultiplied(p.size, &p.rgba);
+                if let Some(feed) = self.feeds.get_mut(&id) {
+                    feed.texture.set(image, egui::TextureOptions::LINEAR);
+                    feed.mark = p.mark;
+                    feed.at = now;
+                } else {
+                    let texture = ctx.load_texture(
+                        format!("preview-{id}"),
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.feeds.insert(
+                        id,
+                        Feed {
+                            texture,
+                            mark: p.mark,
+                            at: now,
+                        },
+                    );
+                }
             }
         }
         for (id, name, obs) in packets {
@@ -282,12 +300,36 @@ impl Dashboard {
     fn act(&self, a: Action, now: f64) {
         self.worker.live.lock().unwrap().action(a, now);
     }
-    fn fullscreen(&mut self, ctx: &egui::Context) {
-        self.focus = !self.focus;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.focus));
+    fn set_fullscreen(&mut self, ctx: &egui::Context, enabled: bool) {
+        self.fullscreen = enabled;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(enabled));
+        if !enabled {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+        }
+        ctx.request_repaint();
     }
     fn shortcuts(&mut self, ctx: &egui::Context, now: f64) {
         use egui::Key;
+        let toggle = ctx.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key {
+                        key: Key::F11,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    }
+                )
+            })
+        });
+        if toggle
+            || (self.dialog.is_none()
+                && self.fullscreen
+                && ctx.input(|i| i.key_pressed(Key::Escape)))
+        {
+            self.set_fullscreen(ctx, !self.fullscreen);
+        }
         if self.dialog.is_some() || ctx.wants_keyboard_input() {
             return;
         }
@@ -312,19 +354,45 @@ impl Dashboard {
         if key(Key::Space) {
             self.act(Action::Pause, now);
         }
-        if key(Key::F11) || self.focus && key(Key::Escape) {
-            self.fullscreen(ctx);
-        }
     }
     fn render(&mut self, ctx: &egui::Context) {
         let now = now_ms();
+        if ctx.input(|i| i.viewport().minimized == Some(true)) {
+            ctx.request_repaint_after(Duration::from_millis(250));
+            return;
+        }
+        // Enter borderless mode once the actual window exists. Windows can
+        // override the startup show state. Use its answer for every toggle.
+        if self.first_frame {
+            self.first_frame = false;
+            self.set_fullscreen(ctx, true);
+        } else if let Some(full) = ctx.input(|i| i.viewport().fullscreen) {
+            self.fullscreen = full;
+        }
         let old = self.settings.clone();
+        if let Some(path) = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.as_ref())
+                .find(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|s| s.ends_with(".zip") || s.ends_with(".tracking.jsonl"))
+                })
+                .cloned()
+        }) {
+            self.replay.open_recording(path);
+            self.dialog = Some(Dialog::Replay);
+        }
         self.receive(ctx, now);
         self.shortcuts(ctx, now);
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(BG))
             .show(ctx, |ui| {
-                self.page(ui, now);
+                if self.dialog != Some(Dialog::Replay) {
+                    self.page(ui, now);
+                }
             });
         self.dialogs(ctx, now);
         if old != self.settings {
@@ -343,8 +411,11 @@ impl Dashboard {
                 self.message = Some(format!("Unable to save settings. {e}"));
             }
         }
-        let idle = self.board.cameras.is_empty() && self.dialog != Some(Dialog::Replay);
-        ctx.request_repaint_after(Duration::from_millis(if idle { 140 } else { 30 }));
+        if self.board.cameras.is_empty() || self.dialog == Some(Dialog::Replay) {
+            ctx.request_repaint_after(Duration::from_millis(140));
+        } else {
+            animate(ctx);
+        }
     }
 }
 
@@ -365,7 +436,7 @@ pub fn run(
     error: Option<String>,
 ) -> crate::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
-        .with_fullscreen(true)
+        .with_maximized(true)
         .with_inner_size([1250., 810.])
         .with_min_inner_size([880., 590.]);
     if let Some(icon) = theme::window_icon() {
@@ -373,6 +444,9 @@ pub fn run(
     }
     let options = eframe::NativeOptions {
         viewport,
+        // Avoid blocking the input thread in Windows fullscreen SwapBuffers.
+        // The dashboard and playback timers set their own repaint cadence.
+        vsync: !cfg!(windows),
         ..Default::default()
     };
     eframe::run_native(

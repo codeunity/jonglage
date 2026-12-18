@@ -3,14 +3,19 @@
 //     laptop send − phone receive <= offset <= laptop receive − phone send.
 // Intersect recent bounds so a slow probe cannot displace faster evidence
 // from an earlier burst. A small allowance covers clock drift and rounding.
-function bounds(samples, now) {
+function bounds(samples, now, prior) {
   let low = -Infinity, high = Infinity
   for (const sample of samples) {
     const slack = 0.75 + (now - sample.at) * 0.00015
     low = Math.max(low, sample.low - slack)
     high = Math.min(high, sample.high + slack)
   }
-  return low <= high ? (low + high) / 2 : undefined
+  if (low > high) return
+  // After the last clean probe expires, one-sided Wi-Fi congestion can
+  // shift the midpoint by more than a frame. Keep the known offset while
+  // it is still compatible with a broad interval. Narrow probes refine it.
+  if (prior != null && high - low > 24 && prior >= low && prior <= high) return prior
+  return (low + high) / 2
 }
 
 export class PhoneClock {
@@ -33,7 +38,7 @@ export class PhoneClock {
     const sample = {low:repliedAt - now, high:receivedAt - sentAt, at:now}
     let recent = this.#samples.filter(s => now - s.at < 14_000)
     recent.push(sample)
-    let target = bounds(recent,now)
+    let target = bounds(recent,now,this.#target)
     // A laptop clock step or sleep can invalidate the whole window. Require
     // a second agreeing reply before throwing away a good anchor.
     if (target == null) {

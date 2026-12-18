@@ -346,10 +346,10 @@ async function jpegBytes(canvas, fallback) {
   return blob && new Uint8Array(await blob.arrayBuffer())
 }
 
-async function sharePreview(input, result, now, capturedAt) {
+async function sharePreview(input, result, now, capturedAt, startedPose) {
   preview.check(now)
   const channel = preview.socket
-  if (now < nextPreview || channel?.readyState !== WebSocket.OPEN) return
+  if (!workload.previewDue(now,nextPreview,startedPose) || channel?.readyState !== WebSocket.OPEN) return
   if (channel.bufferedAmount > 4096 || socket.bufferedAmount > 2048) {
     lightPreviewUntil = now + 5000
     return
@@ -414,15 +414,18 @@ function processFrame(frame, now, capture) {
   const result = tracker.update(input, captured)
   workload.observe(now, tracker.frameMs, pose)
   const capturedAt = peerConnected ? clock.capture(captured) : undefined
+  let startedPose = false
   if (capturedAt != null) {
     if (result?.hitTime != null) result.hitTime = clock.lookup(result.hitTime) ?? null
     if (sendFrame('frame', capturedAt, { result, stats }, capture)) stats = undefined
-    pose.update(input, captured)
-    sharePreview(input, result, frameAt, capturedAt)
+    // The light scan is 416 px at most. Reuse this exposure's upright
+    // 480 px ball image to avoid a second full camera read under load.
+    startedPose = pose.update(pose.reducedLoad ? tracker.canvas : input, captured, performance.now()-captured) === true
+    sharePreview(input, result, frameAt, capturedAt, startedPose)
   }
   guide.observe(result,width/height,captured)
   // Give player detection priority over advisory obstruction checks.
-  if (workload.checkDue(now, encoding?.start === now)) {
+  if (workload.checkDue(now, startedPose || encoding?.start === now)) {
     // Both detectors use the same upright 480px image. Reuse the ball
     // canvas instead of reading and scaling the camera a second time.
     visibility.update(tracker.canvas, now, latestPose && now - latestPose.time < 600 ? latestPose.people : [])

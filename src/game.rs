@@ -25,6 +25,7 @@ struct Sample {
     x: f64,
     y: f64,
     r: f64,
+    confidence: f64,
 }
 impl Sample {
     fn distance(self, b: Self) -> f64 {
@@ -45,10 +46,16 @@ struct Contact {
     part: &'static str,
     distance: f64,
     raised: bool,
+    pose_time: f64,
+    raised_palm: bool,
     shirt: Option<[f64; 3]>,
 }
 
 impl Contact {
+    fn palm_at(self, p: Sample) -> bool {
+        self.raised_palm && (self.pose_time - p.t).abs() <= 95. && p.confidence >= 0.62
+    }
+
     fn shirt_distance(self, other: Self) -> Option<f64> {
         let a = self.shirt?;
         let b = other.shirt?;
@@ -77,6 +84,8 @@ struct View {
     path: VecDeque<Sample>,
     poses: VecDeque<Pose>,
     last_report: Option<f64>,
+    track_start: f64,
+    last_top: Option<f64>,
 }
 #[derive(Default, Debug)]
 struct Arc {
@@ -163,6 +172,36 @@ mod flight;
 mod floor_tests;
 
 impl View {
+    // Compare relative brightness within a single exposure. A dark kit
+    // and a light kit can have the same normalized RGB, and two phones
+    // may use different exposure values. Require both extremes in frame.
+    fn light_shirt(&self, contact: Contact, point: Sample) -> Option<bool> {
+        if !contact.raised || contact.distance >= 1.65 || (point.t - contact.pose_time).abs() > 110.
+        {
+            return None;
+        }
+        let brightness = |rgb: [f64; 3]| rgb.iter().sum::<f64>() / 3.;
+        let own = brightness(contact.shirt?);
+        let pose = self.poses.iter().find(|p| p.t == contact.pose_time)?;
+        // A medium shade can be darker than a white shirt in one view
+        // and brighter than a black shirt in another. Leave it unassigned.
+        let light = own >= 130.;
+        if !light && own > 75. {
+            return None;
+        }
+        for teammate in pose.people.iter().filter(|p| p.id != contact.id) {
+            let Some(other) = teammate.shirt.map(brightness) else {
+                continue;
+            };
+            if (light && other <= 75. || !light && other >= 130.)
+                && own.max(other) > 3. * own.min(other)
+            {
+                return Some(light);
+            }
+        }
+        None
+    }
+
     fn point(&self, t: f64, limit: f64) -> Option<Sample> {
         self.path
             .iter()
@@ -267,6 +306,8 @@ impl View {
                             part: "groin",
                             distance: d,
                             raised: false,
+                            pose_time: pose.t,
+                            raised_palm: false,
                             shirt: player.shirt,
                         });
                     }
@@ -314,6 +355,14 @@ impl View {
                             part,
                             distance: d,
                             raised,
+                            pose_time: pose.t,
+                            // The segment from elbow to wrist is useful for
+                            // tracking a player but cannot prove a hand foul.
+                            raised_palm: part == "hand"
+                                && q.visibility >= 0.65
+                                && dx.hypot(dy) < 0.55 * (p.r + scale * reach)
+                                && p.y < hy - 0.22 * scale
+                                && (3.8..13.).contains(&ratio),
                             shirt: player.shirt,
                         });
                     }
@@ -331,6 +380,8 @@ impl View {
                         part: "player",
                         distance: 2.6,
                         raised: false,
+                        pose_time: pose.t,
+                        raised_palm: false,
                         shirt: player.shirt,
                     });
                 }
@@ -481,6 +532,50 @@ impl View {
             .then_some(first.t)
     }
 
+    // Trace an observed stop back to the end of the descent. A single
+    // reappearance after occlusion is not evidence that the ball stayed put.
+    fn settled(&self, now: f64) -> Option<&'static str> {
+        let p = *self.path.back()?;
+        if now - p.t > 180. {
+            return None;
+        }
+        let mut start = p;
+        let mut count = 1;
+        for &q in self.path.iter().rev().skip(1) {
+            if p.t - q.t > 900. || !start.connects(q) || p.distance(q) > 1.35 * p.r {
+                break;
+            }
+            count += 1;
+            start = q;
+        }
+        if count < 4 || p.t - start.t < 330. || !self.descended_to(start) {
+            return None;
+        }
+        let (contact, level) = self.contact(p);
+        if level.is_some_and(|l| (p.y - l).abs() < 1.7 * p.r) {
+            return Some("floor");
+        }
+        if let Some(c) = contact
+            && c.part == "hand"
+            && c.distance < 1.
+            && self.contact(start).0.is_some_and(|d| {
+                d.part == "hand"
+                    && d.id == c.id
+                    && d.distance < 1.1
+                    && c.pose_time - d.pose_time >= 140.
+            })
+        {
+            return Some("hand");
+        }
+        // Without shoe landmarks require a longer, low stop away from
+        // other body parts. A stationary blue object alone never qualifies.
+        (level.is_none()
+            && p.y >= 0.69
+            && p.t - start.t >= 500.
+            && contact.is_none_or(|c| c.distance > 1.))
+        .then_some("floor")
+    }
+
     // Require vertical travel over several connected samples. Alternating
     // detections of two blue objects travel far but make little progress.
     fn flying(&self, since: f64) -> bool {
@@ -521,7 +616,7 @@ impl View {
         for i in (2..n - 1).rev() {
             let bottom = self.path[i];
             let lag = now.t - bottom.t;
-            if lag > 260. {
+            if lag > 260. || bottom.t < self.track_start {
                 break;
             }
             if lag < 50. || bottom.y - now.y < 1.35 * bottom.r || self.path[i + 1].y >= bottom.y {
@@ -537,12 +632,15 @@ impl View {
             }
             let arrival = self.path[first];
             let prev = self.path[first - 1];
-            if arrival.y <= prev.y || !arrival.connects(prev) {
+            if arrival.y <= prev.y || !arrival.connects(prev) || prev.t < self.track_start {
                 continue;
             }
             let Some(approach) = self.point(arrival.t - 160., 100.) else {
                 continue;
             };
+            if approach.t < self.track_start {
+                continue;
+            }
             let fall = (bottom.y - approach.y) / bottom.r;
             let rise = (bottom.y - now.y) / bottom.r;
             if (first < i && (fall < 2. || rise < 2.))
@@ -566,13 +664,16 @@ impl View {
             x: b.x * self.aspect,
             y: b.y,
             r: b.r * self.aspect,
+            confidence: b.confidence,
         };
         let prev = self.path.back().copied();
         if let Some(last) = prev
             && t - last.t <= 210.
             && p.distance(last) > p.r.max(last.r) * (5. + 0.18 * (t - last.t))
         {
-            self.path.clear();
+            // A jump starts a new track. Retain the old samples until
+            // pending turns have been judged with the delayed poses.
+            self.track_start = t;
         }
         self.path.push_back(p);
         while self.path.len() > 180 || self.path[0].t < t - 1700. {
@@ -586,7 +687,7 @@ impl View {
                 self.path
                     .iter()
                     .rev()
-                    .take_while(|q| q.t > t - 275.)
+                    .take_while(|q| q.t > t - 275. && q.t >= self.track_start)
                     .max_by(|a, b| a.y.total_cmp(&b.y))
                     .map(|q| q.t)
             })
@@ -603,6 +704,7 @@ impl View {
             *h <= t
                 && *h >= t - 350.
                 && *h >= self.path[0].t - 1.
+                && *h >= self.track_start - 1.
                 && self.last_report.is_none_or(|last| *h > last + MERGE)
         });
         if hit.is_some() {
@@ -615,6 +717,7 @@ impl View {
 struct Pending {
     time: f64,
     votes: BTreeMap<u32, f64>,
+    upper: bool,
 }
 #[derive(Default)]
 pub struct Game {
@@ -631,7 +734,8 @@ pub struct Game {
     last_time: Option<f64>,
     motion: Option<f64>,
     earliest: f64,
-    tick: Option<f64>,
+    latest_frame: Option<f64>,
+    last_ceiling: Option<f64>,
     pub calls: Vec<Call>,
 }
 
@@ -687,6 +791,8 @@ impl Game {
         self.earliest = at;
         self.motion = None;
         self.last_time = None;
+        self.latest_frame = None;
+        self.last_ceiling = None;
         self.last.clear();
         self.locations.clear();
         self.reports.clear();
@@ -713,7 +819,14 @@ impl Game {
         );
     }
     pub fn adjust(&mut self, t: f64, amount: i32) {
+        let opening = self.score == 0;
         self.score = self.score.saturating_add_signed(amount);
+        if opening && self.score > 0 && !self.paused {
+            // A manually entered first point starts the same loss clock.
+            // Anchor it here even if the first camera connects much later.
+            self.motion = Some(t);
+            self.latest_frame = Some(t);
+        }
         self.can_undo = false;
         self.call(t, "correction", "Manual adjustment", 0, None);
     }
@@ -740,6 +853,7 @@ impl Game {
             }
             self.remove(id);
         }
+        let active = self.active_time();
         let view = self.views.entry(id).or_insert_with(|| View {
             geometry,
             aspect: stamp.width as f64 / stamp.height.max(1) as f64,
@@ -761,6 +875,14 @@ impl Game {
             return;
         }
         view.frame = t;
+        // Freeze the loss timer over camera outages, including a laptop
+        // sleep where the receiver itself had no ticks during the gap.
+        if let Some(last) = self.latest_frame
+            && t - last >= 500.
+        {
+            self.motion = active.map(|active| active + t - last);
+        }
+        self.latest_frame = Some(t.max(self.latest_frame.unwrap_or(t)));
         let Some(b) = ball.filter(|b| b.r > 0.001 && b.confidence >= 0.42) else {
             return;
         };
@@ -768,7 +890,8 @@ impl Game {
         if moving {
             self.motion = Some(t.max(self.motion.unwrap_or(0.)));
         }
-        let Some(time) = hit else {
+        let upper = hit.is_none();
+        let Some(time) = hit.or_else(|| view.upper_turn()) else {
             return;
         };
         if time < self.earliest || self.last_time.is_some_and(|last| time <= last + MERGE) {
@@ -777,15 +900,60 @@ impl Game {
         if let Some(group) = self
             .pending
             .iter_mut()
-            .find(|p| (p.time - time).abs() <= MERGE)
+            .find(|p| p.upper == upper && (p.time - time).abs() <= MERGE)
         {
             group.votes.entry(id).or_insert(time);
         } else {
             self.pending.push(Pending {
                 time,
                 votes: BTreeMap::from([(id, time)]),
+                upper,
             });
             self.pending.sort_by(|a, b| a.time.total_cmp(&b.time));
+        }
+    }
+
+    // Wait for the same delayed poses as a kick. A deflection at a raised
+    // palm is a hand call even if the ball reaches the top of the image.
+    fn decide_upper(&mut self, group: Pending) {
+        let t = group.time;
+        if self
+            .pending
+            .iter()
+            .any(|g| !g.upper && (g.time - t).abs() <= MERGE)
+        {
+            return;
+        }
+        let mut high = false;
+        let mut hand = false;
+        let mut nearby = false;
+        for (&id, view) in &self.views {
+            let vote = group.votes.get(&id).copied();
+            let Some(p) = view.point(vote.unwrap_or(t), 75.) else {
+                continue;
+            };
+            high |= vote.is_some() && view.above_head(p);
+            if let Some(c) = view.contact(p).0
+                && c.distance < 1.1
+            {
+                if c.part != "hand" {
+                    return;
+                }
+                nearby = true;
+                hand |= vote.is_some() && c.palm_at(p);
+            }
+        }
+        if hand {
+            self.reset(t, "hand", group.votes.len());
+        } else if high && !nearby && self.last_ceiling.is_none_or(|last| t > last + 550.) {
+            self.last_ceiling = Some(t);
+            self.call(
+                t,
+                "ceiling",
+                "Abrupt overhead reversal",
+                group.votes.len(),
+                None,
+            );
         }
     }
 
@@ -793,6 +961,10 @@ impl Game {
         let t = group.time;
         let n = group.votes.len();
         if self.last_time.is_some_and(|last| t <= last + MERGE) {
+            return;
+        }
+        if group.upper {
+            self.decide_upper(group);
             return;
         }
         let mut contacts = BTreeMap::new();
@@ -843,9 +1015,14 @@ impl Game {
             self.reset(t, "floor", n);
             return;
         }
-        let reliable = arcs
-            .iter()
-            .any(|a| a.steps >= 3 && a.fall > 1. && a.rise > 1. && (a.fall > 2.5 || a.rise > 2.5))
+        let header = contacts.iter().find_map(|(id, &c)| {
+            (group.votes.contains_key(id) && self.views[id].short_header(points[id], c))
+                .then_some(*id)
+        });
+        let reliable = header.is_some()
+            || arcs.iter().any(|a| {
+                a.steps >= 3 && a.fall > 1. && a.rise > 1. && (a.fall > 2.5 || a.rise > 2.5)
+            })
             || group
                 .votes
                 .iter()
@@ -873,6 +1050,20 @@ impl Game {
                 || self.last_time.is_some_and(|last| t - last < 325.) && arcs.len() == 1 && !kick)
         {
             self.call(t, "ignored", "Possible duplicate across cameras", n, None);
+            return;
+        }
+        // A passing ball often overlaps a bystander's wrist. A foul needs
+        // an observed deflection at a raised palm and no competing contact.
+        if reliable
+            && !kick
+            && contacts
+                .iter()
+                .any(|(id, c)| group.votes.contains_key(id) && c.palm_at(points[id]))
+            && !contacts
+                .values()
+                .any(|c| c.part != "hand" && c.distance <= 1.)
+        {
+            self.reset(t, "hand", n);
             return;
         }
         // A supporting view can lose the ball to a player a few frames
@@ -982,6 +1173,17 @@ impl Game {
                     && (visible_together || dx > 0.82 || distinct_size || different_shirt)
                 {
                     changed += weight;
+                } else if header == Some(*id)
+                    && old.id == c.id
+                    && old.distance > 1.
+                    && !self.reports.contains_key(id)
+                    && self.locations.iter().any(|(side, &from)| {
+                        side != id && self.views[side].crossed_to_receiver(from, t)
+                    })
+                {
+                    // This camera didn't witness the previous kick and
+                    // only projected it near the foreground player.
+                    changed += 1.;
                 } else if old.id == c.id || dx < 0.52 {
                     if direct && old.id == c.id {
                         clear_repeat = true;
@@ -1018,6 +1220,24 @@ impl Game {
             if shirts.reduce(f64::min).is_some_and(|d| d > 0.16) {
                 changed += 1.;
             }
+            // If each end is visible to a different camera, two raised
+            // legs with opposing shirt contrast can identify the pass.
+            if changed == 0.
+                && reliable
+                && contacts.len() == 1
+                && self.last.len() == 1
+                && let Some((&id, &c)) = contacts.first_key_value()
+                && let Some((&prev, &old)) = self.last.first_key_value()
+                && id != prev
+                && group.votes.contains_key(&id)
+                && self.reports.contains_key(&prev)
+                && c.distance.min(old.distance) < 1.
+                && (400.0..=1500.).contains(&(points[&id].t - self.locations[&prev].t))
+                && let Some(light) = self.views[&id].light_shirt(c, points[&id])
+                && self.views[&prev].light_shirt(old, self.locations[&prev]) == Some(!light)
+            {
+                changed += 1.;
+            }
         }
         let unresolved = self.team && self.score > 0 && changed <= same && self.last_time.is_some();
         if unresolved {
@@ -1029,9 +1249,19 @@ impl Game {
         } else {
             self.score += 1;
             self.can_undo = false;
-            let effect = best
-                .filter(|c| c.distance < 0.72 && matches!(c.part, "face" | "groin"))
-                .map(|c| c.part);
+            let effect = contacts
+                .iter()
+                .filter(|(id, _)| group.votes.contains_key(id))
+                .find(|(id, c)| {
+                    c.distance < 0.72
+                        && matches!(c.part, "face" | "groin")
+                        && (c.pose_time - points[id].t).abs() <= 110.
+                        && !(c.part == "groin" && kick)
+                        && !contacts
+                            .values()
+                            .any(|other| other.part != c.part && other.distance <= 1.)
+                })
+                .map(|(_, c)| c.part);
             self.call(
                 t,
                 "count",
@@ -1067,16 +1297,27 @@ impl Game {
         self.reports = group.votes;
     }
 
-    pub fn loss_remaining(&self, now: f64) -> Option<f64> {
-        if self.score == 0 || self.paused || !self.views.values().any(|v| now - v.frame < 500.) {
-            return None;
-        }
-        let last = self
-            .motion
+    fn active_time(&self) -> Option<f64> {
+        // An unscored repeat still demonstrates that the rally is live.
+        self.motion
             .into_iter()
             .chain(self.last_time)
-            .reduce(f64::max)?;
-        let left = LOST - (now - last);
+            .reduce(f64::max)
+    }
+
+    fn fresh_frame(&self, now: f64) -> Option<f64> {
+        self.views
+            .values()
+            .map(|v| v.frame)
+            .filter(|&t| t > 0. && now - t < 500.)
+            .reduce(f64::max)
+    }
+
+    pub fn loss_remaining(&self, now: f64) -> Option<f64> {
+        if self.score == 0 || self.paused {
+            return None;
+        }
+        let left = LOST - (self.fresh_frame(now)? - self.active_time()?);
         (0.0..=2000.).contains(&left).then_some(left)
     }
 
@@ -1095,7 +1336,6 @@ impl Game {
     }
 
     pub fn advance(&mut self, now: f64) {
-        let prev = self.tick.replace(now).unwrap_or(now);
         if self.paused {
             return;
         }
@@ -1106,19 +1346,10 @@ impl Game {
         if self.score == 0 {
             return;
         }
-        // An unscored repeat still demonstrates that the rally is live.
-        let active = match (self.motion, self.last_time) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
+        let Some(frame) = self.fresh_frame(now) else {
+            return;
         };
-        if !self.views.values().any(|v| now - v.frame < 500.) {
-            self.motion = active.map(|t| t + now - prev);
-            return;
-        }
-        if active.is_some_and(|t| now - t >= LOST) {
-            self.reset(now, "lost", 0);
-            return;
-        }
+        let active = self.active_time();
         if let Some(at) = self.views.values().find_map(|v| v.rollout(now))
             && self.last_time.is_none_or(|t| at > t + MERGE)
             && !self.views.values().any(|v| v.flying(at))
@@ -1126,47 +1357,13 @@ impl Game {
             self.reset(at, "floor", 1);
             return;
         }
-        if active.is_none_or(|t| now - t < 330.) {
+        if active.is_none_or(|t| frame - t < 330.) {
             return;
         }
-        let mut end = None;
-        for v in self.views.values() {
-            let Some(p) = v.path.back() else {
-                continue;
-            };
-            if now - p.t > 180. || v.path.len() < 5 {
-                continue;
-            }
-            let Some(q) = v.point(p.t - 330., 80.) else {
-                continue;
-            };
-            if v.path
-                .iter()
-                .filter(|s| s.t >= q.t)
-                .any(|s| s.distance(*p) > 1.35 * p.r)
-            {
-                continue;
-            }
-            if !v.descended_to(q) {
-                continue;
-            }
-            let (contact, level) = v.contact(*p);
-            if level.is_some_and(|l| (p.y - l).abs() < 1.7 * p.r) || p.y > 0.87 {
-                end = Some("floor");
-                break;
-            }
-            if let Some(c) = contact
-                && c.part == "hand"
-                && c.distance < 1.
-                && v.contact(q)
-                    .0
-                    .is_some_and(|d| d.part == "hand" && d.id == c.id && d.distance < 1.1)
-            {
-                end = Some("hand");
-            }
-        }
-        if let Some(reason) = end {
-            self.reset(now, reason, 1);
+        if let Some(reason) = self.views.values().find_map(|v| v.settled(now)) {
+            self.reset(frame, reason, 1);
+        } else if active.is_some_and(|t| frame - t >= LOST) {
+            self.reset(frame, "lost", 0);
         }
     }
 }
@@ -1180,6 +1377,19 @@ pub fn analyze(path: &std::path::Path) -> crate::Result<()> {
     let mut cameras = BTreeMap::new();
     let mut start = 0.;
     let mut now = 0.;
+    let report = |game: &mut Game, now: f64, start: f64| {
+        game.advance(now);
+        for c in game.calls.drain(..) {
+            println!(
+                "{:7.2} {:2} {:8} {} {}",
+                (c.time - start) / 1000.,
+                c.score,
+                c.kind,
+                c.views,
+                c.evidence
+            );
+        }
+    };
     for line in BufReader::new(std::fs::File::open(path)?).lines() {
         let v: Value = serde_json::from_str(&line?)?;
         let id = v["camera"].as_u64().unwrap_or_default() as u32;
@@ -1223,19 +1433,9 @@ pub fn analyze(path: &std::path::Path) -> crate::Result<()> {
             }
             _ => {}
         }
-        game.advance(now);
-        for c in game.calls.drain(..) {
-            println!(
-                "{:7.2} {:2} {:8} {} {}",
-                (c.time - start) / 1000.,
-                c.score,
-                c.kind,
-                c.views,
-                c.evidence
-            );
-        }
+        report(&mut game, now, start);
     }
-    game.advance(now + 500.);
+    report(&mut game, now + 500., start);
     if game.score > 0 {
         game.history.push(game.score);
     }

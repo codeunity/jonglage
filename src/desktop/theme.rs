@@ -263,6 +263,27 @@ impl<'a> Control<'a> {
         self.tip = tip;
         self
     }
+    pub fn selected(mut self, yes: bool) -> Self {
+        if yes {
+            self.kind = Kind::Selected;
+        }
+        self
+    }
+    // Flow-layout counterpart of draw, with the same typography, focus,
+    // pressed state, hit target and keyboard behaviour as the dashboard.
+    pub fn button(self, ui: &mut Ui, assets: &Assets, id: &str) -> bool {
+        let label = ui
+            .painter()
+            .layout_no_wrap(self.label.into(), bold(self.size), WHITE);
+        let extra = if self.icon.is_empty() {
+            0.
+        } else {
+            self.size * 1.8
+        };
+        let size = vec2((label.size().x + extra + 25.).ceil().max(36.), 36.);
+        let (r, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        self.draw(ui, assets, r, id)
+    }
     pub fn draw(self, ui: &Ui, assets: &Assets, r: Rect, id: &str) -> bool {
         let resp = ui.interact(
             r,

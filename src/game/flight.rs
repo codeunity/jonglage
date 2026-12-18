@@ -6,6 +6,147 @@ use super::{Sample, View};
 const GRAVITY: f64 = 0.00014;
 
 impl View {
+    // At the top edge of the frame a header may only show a few ball
+    // radii of travel. Check two measured flight legs next to a fresh
+    // face landmark instead of lowering the general reversal threshold.
+    pub(super) fn short_header(&self, p: Sample, contact: super::Contact) -> bool {
+        if contact.part != "face"
+            || contact.distance > 0.72
+            || (p.t - contact.pose_time).abs() > 110.
+            || p.confidence < 0.65
+            || p.y > 0.4
+        {
+            return false;
+        }
+        let Some(i) = self.path.iter().position(|q| q.t == p.t) else {
+            return false;
+        };
+        let leg = |j: usize| {
+            let q = self.path[j];
+            let elapsed = (q.t - p.t).abs();
+            (50.0..=140.).contains(&elapsed)
+                && p.y - q.y > p.r * (0.014 * elapsed).max(1.)
+                && self.flight_leg(i.min(j), i.max(j), p.r)
+        };
+        (0..i)
+            .rev()
+            .take_while(|&j| p.t - self.path[j].t <= 140.)
+            .any(leg)
+            && (i + 1..self.path.len())
+                .take_while(|&j| self.path[j].t - p.t <= 140.)
+                .any(leg)
+    }
+
+    // A side camera can witness a pass even when it loses the ball
+    // behind the receiver. Require sustained lateral motion before the
+    // gap and two matching observations as the ball emerges. Never let
+    // a lone reappearance, an unrelated patch or a vertical toss vote.
+    pub(super) fn crossed_to_receiver(&self, from: Sample, t: f64) -> bool {
+        let dt = t - from.t;
+        if !(500.0..=1500.).contains(&dt) || from.confidence < 0.6 {
+            return false;
+        }
+        let mut after = self.path.iter().filter(|q| q.t >= t && q.t - t < 300.);
+        let (Some(a), Some(b)) = (after.next(), after.next()) else {
+            return false;
+        };
+        let radius = from.r.max(a.r).max(b.r);
+        let dx = a.x - from.x;
+        if a.t - t > 200.
+            || a.confidence.min(b.confidence) < 0.6
+            || from.r.min(a.r).min(b.r) < radius * 0.68
+            || !a.connects(*b)
+            || dx.abs() < 16. * radius
+            || (b.x - a.x) * dx <= 0.
+        {
+            return false;
+        }
+        let mut measured = 0;
+        let mut last = from;
+        for &q in self.path.iter().filter(|q| q.t > from.t && q.t < t) {
+            if !last.connects(q) || (q.x - last.x) * dx.signum() < -1.5 * radius {
+                return false;
+            }
+            if (q.x - last.x) * dx.signum() > 0.5 * radius {
+                measured += 1;
+            }
+            last = q;
+        }
+        measured >= 3
+            && last.t - from.t >= dt * 0.5
+            && (last.x - from.x) * dx.signum() > 8. * radius
+            && (last.x - from.x).abs() <= dx.abs() + radius
+    }
+
+    // A normal apex also changes direction. Compare the incoming and
+    // outgoing slopes to the change expected from gravity alone, and
+    // demand several connected positions on each leg of the reversal.
+    pub(super) fn upper_turn(&mut self) -> Option<f64> {
+        let last = *self.path.back()?;
+        let n = self.path.len();
+        if n < 5 || self.last_top.is_some_and(|t| last.t - t < 550.) {
+            return None;
+        }
+        for i in (2..n - 2).rev() {
+            let top = self.path[i];
+            let lag = last.t - top.t;
+            if lag > 180. || top.t < self.track_start {
+                break;
+            }
+            if lag < 55.
+                || top.y > 0.6
+                || top.confidence < 0.62
+                || top.y >= self.path[i - 1].y
+                || top.y > self.path[i + 1].y
+            {
+                continue;
+            }
+            let Some(j) = (0..i - 1).rev().find(|&j| top.t - self.path[j].t >= 95.) else {
+                continue;
+            };
+            let first = self.path[j];
+            let lead = top.t - first.t;
+            let r = (first.r + 2. * top.r + last.r) / 4.;
+            let up = (first.y - top.y) / (r * lead);
+            let down = (last.y - top.y) / (r * lag);
+            if lead > 180.
+                || first.t < self.track_start
+                || up.min(down) < 0.011
+                || up + down - GRAVITY * (lead + lag) * 0.5 < 0.015
+                || !self.flight_leg(j, i, r)
+                || !self.flight_leg(i, n - 1, r)
+            {
+                continue;
+            }
+            self.last_top = Some(top.t);
+            return Some(top.t);
+        }
+        None
+    }
+
+    // Some views include a lot of ceiling. A nearby player of
+    // comparable depth can establish the overhead region there.
+    pub(super) fn above_head(&self, top: Sample) -> bool {
+        top.y < 5. * top.r
+            || self.poses.iter().any(|pose| {
+                (pose.t - top.t).abs() <= 200.
+                    && pose.people.iter().any(|player| {
+                        let pts = &player.landmarks;
+                        if pts.len() != 33
+                            || [11, 12, 23, 24].iter().any(|&i| pts[i].visibility < 0.5)
+                        {
+                            return false;
+                        }
+                        let x = (pts[11].x + pts[12].x) * 0.5 * self.aspect;
+                        let y = (pts[11].y + pts[12].y) * 0.5;
+                        let scale = (pts[23].y + pts[24].y) * 0.5 - y;
+                        (3.8..13.).contains(&(scale / top.r))
+                            && (x - top.x).abs() < 3. * scale
+                            && top.y < y - 0.9 * scale
+                    })
+            })
+    }
+
     // A weak camera can switch between two blue targets at the top
     // of a pass. Another camera following the same flight continuously
     // across the candidate provides a strong negative witness.
@@ -96,7 +237,7 @@ impl View {
         for i in (2..n - 2).rev() {
             let p = self.path[i];
             let lag = now.t - p.t;
-            if lag > 195. {
+            if lag > 195. || self.path[i - 2].t < self.track_start {
                 break;
             }
             if lag < 68. {
@@ -179,6 +320,7 @@ impl View {
                 x: b.x + dx * t,
                 y: b.y + t * (down + 0.5 * g * t),
                 r,
+                confidence: b.confidence.min(c.confidence),
             }
         } else {
             c
@@ -240,7 +382,30 @@ mod tests {
     use crate::packets::{Player, Point};
 
     fn at(t: f64, x: f64, y: f64) -> Sample {
-        Sample { t, x, y, r: 0.02 }
+        Sample {
+            t,
+            x,
+            y,
+            r: 0.02,
+            confidence: 1.,
+        }
+    }
+
+    #[test]
+    fn a_gap_alone_cannot_prove_a_cross_camera_pass() {
+        let mut view = View::default();
+        let from = at(0., 0.8, 0.3);
+        for dt in [0., 100., 200., 300., 400., 500., 600., 1100., 1180.] {
+            view.path.push_back(at(dt, 0.8 - 0.0004 * dt, 0.3));
+        }
+        assert!(view.crossed_to_receiver(from, 1000.));
+        view.path.back_mut().unwrap().x = 0.38;
+        assert!(!view.crossed_to_receiver(from, 1000.));
+        view.path.pop_back();
+        assert!(!view.crossed_to_receiver(from, 1000.));
+        view.path.push_back(at(1180., 0.32, 0.3));
+        view.path[3].x = 0.1;
+        assert!(!view.crossed_to_receiver(from, 1000.));
     }
 
     #[test]

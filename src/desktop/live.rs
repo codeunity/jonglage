@@ -261,6 +261,7 @@ pub(super) struct Snapshot {
     pub last: Option<u32>,
     pub last_call: Option<Call>,
     pub recording: Option<f64>,
+    pub tracking: bool,
     pub saving: bool,
     pub recording_error: Option<String>,
     pub loss_remaining: Option<f64>,
@@ -274,6 +275,57 @@ pub(super) enum Action {
 
 type Saving = thread::JoinHandle<Result<PathBuf, String>>;
 type Packet = (u32, String, Observation);
+
+/// Explicit opt-in. The video recorder already includes all observations,
+/// so never run both writers for the same frames. Finish segments off the
+/// capture path and join any remaining ones on shutdown.
+#[derive(Default)]
+struct Tracking {
+    current: Option<Recording>,
+    since: f64,
+    pending: Vec<Saving>,
+    failed: bool,
+}
+
+impl Tracking {
+    fn start_if_needed(&mut self, now: f64, team: bool, score: u32) {
+        if self.failed {
+            return;
+        }
+        if now - self.since >= 900_000. {
+            self.stop();
+        }
+        if self.current.is_none() {
+            self.since = now;
+            self.current = Some(Recording::tracking(now, team, score));
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(recording) = self.current.take() {
+            self.pending.push(recording.stop());
+        }
+    }
+
+    fn finish(&mut self) -> Option<String> {
+        let mut error = self.current.as_ref().and_then(Recording::error);
+        while let Some(i) = self.pending.iter().position(Saving::is_finished) {
+            if let Err(e) = self
+                .pending
+                .swap_remove(i)
+                .join()
+                .unwrap_or_else(|_| Err("Tracking writer stopped".into()))
+            {
+                error = Some(e);
+            }
+        }
+        if error.is_some() {
+            self.failed = true;
+            self.stop();
+        }
+        error
+    }
+}
 
 pub(super) struct Live {
     pub wake: Arc<Notify>,
@@ -290,8 +342,8 @@ pub(super) struct Live {
     next_id: u32,
     replay: VecDeque<Packet>,
     clock: RoundClock,
-    last_floor: f64,
     recording: Option<Recording>,
+    tracking: Tracking,
     started: f64,
     saving: Option<Saving>,
     log_tx: mpsc::SyncSender<LogItem>,
@@ -369,10 +421,10 @@ impl Worker {
             log: VecDeque::new(),
             clock: RoundClock::default(),
             recording: None,
+            tracking: Tracking::default(),
             started: 0.,
             saving: None,
             message: None,
-            last_floor: 0.,
             log_tx,
             last_report: now_ms(),
         }));
@@ -388,15 +440,23 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         self.task.abort();
-        let (camera, saving) = {
+        let (camera, saving, tracking) = {
             let mut s = self.live.lock().unwrap();
             s.stop_recording();
             // Disconnect even if a decode hasn't returned yet.
             s.log_tx = mpsc::sync_channel(1).0;
-            (s.capture.take(), s.saving.take())
+            s.tracking.stop();
+            (
+                s.capture.take(),
+                s.saving.take(),
+                std::mem::take(&mut s.tracking.pending),
+            )
         };
         drop(camera);
         if let Some(handle) = saving {
+            let _ = handle.join();
+        }
+        for handle in tracking {
             let _ = handle.join();
         }
         if let Some(writer) = self.writer.take() {
@@ -520,10 +580,17 @@ impl Live {
             return;
         };
         let now = now_ms();
+        if self.settings.auto_tracking
+            && self.recording.is_none()
+            && matches!(data, Observation::Frame { .. } | Observation::Pose { .. })
+        {
+            self.tracking
+                .start_if_needed(now, self.game.team, self.game.score);
+        }
         self.game.input(id, &data);
         source.observe(&data, arrival, now, &self.relay);
         let name = &source.camera.name;
-        if let Some(rec) = &self.recording {
+        if let Some(rec) = self.recording.as_ref().or(self.tracking.current.as_ref()) {
             rec.observe(now, id, name, &data);
         }
         if self.replay.len() >= 512 {
@@ -546,8 +613,11 @@ impl Live {
     fn remove(&mut self, id: u32) {
         self.sources.remove(&id);
         self.game.remove(id);
-        if let Some(rec) = &self.recording {
+        if let Some(rec) = self.recording.as_ref().or(self.tracking.current.as_ref()) {
             rec.remove(id);
+        }
+        if self.sources.is_empty() {
+            self.tracking.stop();
         }
     }
     pub fn camera(&mut self, next: Option<Capture>) -> Option<Capture> {
@@ -598,7 +668,10 @@ impl Live {
                 "frameAgeMs": t.age.round(), "p95AgeMs": t.p95, "processorDelayMs": t.queued,
                 "controlRttMs": t.rtt, "sendAgeMs": t.before_send, "estimatedTransitMs": t.transit,
                 "captureTimeAvailable": t.exposure_stamp, "detectorMs": t.detect,
-                "poseMs": t.poses, "poseFps": t.pose_fps, "warning": c.warning(now)
+                "poseMs": t.poses, "poseFps": t.pose_fps, "warning": c.warning(now),
+                "poseAgeMs": (c.pose > 0.).then(|| (now - c.pose).max(0.).round()),
+                "players": c.players,
+                "poseState": c.pose_state.split(" · ").next().unwrap_or_default()
             })
         }).collect();
         let _ = self.log_tx.try_send(LogItem::Health(
@@ -615,9 +688,13 @@ impl Live {
         self.calls(now);
     }
     pub fn configure(&mut self, settings: &Settings, now: f64) {
+        if !settings.auto_tracking {
+            self.tracking.stop();
+            self.tracking.failed = false;
+        }
         if self.settings.team != settings.team {
             self.game.team = settings.team;
-            if let Some(rec) = &self.recording {
+            if let Some(rec) = self.recording.as_ref().or(self.tracking.current.as_ref()) {
                 rec.mode(now, settings.team);
             }
         }
@@ -647,6 +724,7 @@ impl Live {
             last: history.last().copied(),
             last_call: self.log.iter().find(|c| c.kind != "ignored").copied(),
             recording: self.recording.as_ref().map(|_| self.started),
+            tracking: self.tracking.current.is_some(),
             saving: self.saving.is_some(),
             recording_error: self.recording.as_ref().and_then(Recording::error),
             loss_remaining: self.game.loss_remaining(now),
@@ -654,6 +732,9 @@ impl Live {
         (board, images, std::mem::take(&mut self.replay))
     }
     pub fn finish_save(&mut self) {
+        if let Some(error) = self.tracking.finish() {
+            self.message = Some(format!("Auto-save stopped. {error}"));
+        }
         if self.saving.as_ref().is_some_and(|s| s.is_finished()) {
             self.message = Some(match self.saving.take().unwrap().join() {
                 Ok(Ok(path)) => format!("Saved {}", path.display()),
@@ -669,6 +750,7 @@ impl Live {
         }
     }
     pub fn start_recording(&mut self, rec: Recording, now: f64) {
+        self.tracking.stop();
         let _ = self.relay.command(Command::Recording { active: true });
         self.recording = Some(rec);
         self.started = now;
@@ -698,7 +780,7 @@ impl Live {
             {
                 self.message = Some("The local decision log is falling behind.".into());
             }
-            if let Some(rec) = &mut self.recording {
+            if let Some(rec) = self.recording.as_ref().or(self.tracking.current.as_ref()) {
                 rec.call(now, &c);
             }
             if matches!(
@@ -708,14 +790,14 @@ impl Live {
                 self.sound.stop_count();
                 let _ = self.relay.command(Command::Reset { id: None });
                 self.epoch.fetch_add(1, Ordering::Release);
+            } else if c.kind == "correction" {
+                self.sound.stop_count();
             }
             if !self.settings.muted {
                 match c.kind {
                     "count" | "correction" | "undo" if c.score > 0 => self.sound.count(c.score),
-                    "floor" if c.views == 0 || (c.score > 0 && now - self.last_floor > 5000.) => {
-                        self.last_floor = now;
-                        self.sound.effect("floor");
-                    }
+                    "floor" if c.views == 0 => self.sound.preview("floor"),
+                    "floor" if c.score > 0 => self.sound.effect("floor"),
                     "hand" => self.sound.effect(&self.settings.hand),
                     "ceiling" => self.sound.effect("ceiling"),
                     _ => {}

@@ -62,6 +62,7 @@ type Pixels = Arc<Vec<u8>>;
 
 struct Frame {
     stamp: Stamp,
+    captured: Instant,
     pixels: Pixels,
 }
 
@@ -93,7 +94,7 @@ impl State {
                 Observation::Pose { stamp, .. } => (stamp, 800.),
                 _ => return Some(event),
             };
-            if stamp.epoch == epoch && now - stamp.captured_at <= deadline {
+            if stamp.epoch == epoch && (-180.0..=deadline).contains(&(now - stamp.captured_at)) {
                 return Some(event);
             }
         }
@@ -230,21 +231,23 @@ impl Drop for Capture {
 }
 #[derive(Default)]
 struct Rate {
-    last: Option<Instant>,
-    fps: f64,
+    captures: VecDeque<Instant>,
 }
 
 impl Rate {
     fn sample(&mut self, now: Instant) -> f64 {
-        if let Some(previous) = self.last.replace(now) {
-            let recent = 1. / now.duration_since(previous).as_secs_f64().max(0.01);
-            self.fps = if self.fps == 0. {
-                recent
-            } else {
-                self.fps * 0.9 + recent * 0.1
-            };
+        // Raw pipe deliveries often arrive in pairs. Averaging inverse
+        // frame intervals overstates the camera rate during those bursts.
+        self.captures.push_back(now);
+        while now.duration_since(self.captures[0]) > Duration::from_secs(1) {
+            self.captures.pop_front();
         }
-        self.fps
+        let span = now.duration_since(self.captures[0]).as_secs_f64();
+        if span < 0.2 {
+            0.
+        } else {
+            (self.captures.len() - 1) as f64 / span
+        }
     }
 }
 
@@ -259,9 +262,19 @@ fn read_frames(
     let mut previous = epoch.load(Ordering::Acquire);
     let mut rate = Rate::default();
     let mut last_pose = None;
+    // Keep room for the previous preview and an in-flight pose. The
+    // recorder can hold on to either indefinitely, so never overwrite a
+    // shared frame or wait on it before taking a new observation.
+    let mut buffers: [Pixels; 3] = std::array::from_fn(|_| Arc::default());
     loop {
-        let mut pixels = vec![0; FRAME_BYTES];
-        if input.read_exact(&mut pixels).is_err() {
+        let mut extra = None;
+        let slot = buffers
+            .iter_mut()
+            .find(|buffer| Arc::strong_count(buffer) == 1)
+            .unwrap_or_else(|| extra.insert(Arc::default()));
+        let pixels = Arc::make_mut(slot);
+        pixels.resize(FRAME_BYTES, 0);
+        if input.read_exact(pixels).is_err() {
             return;
         }
         let start = Instant::now();
@@ -276,7 +289,7 @@ fn read_frames(
             previous = stamp.epoch;
             last_pose = None;
         }
-        let result = detector.update(&pixels, stamp.captured_at).map(|p| Ball {
+        let result = detector.update(pixels, stamp.captured_at).map(|p| Ball {
             x: p.x,
             y: p.y,
             r: p.r,
@@ -284,11 +297,12 @@ fn read_frames(
             hit: p.hit_time.is_some(),
             hit_time: p.hit_time,
         });
-        let pixels = Arc::new(pixels);
+        let pixels = slot.clone();
         if last_pose.is_none_or(|last| start.duration_since(last) >= Duration::from_millis(80))
             && tx
                 .try_send(Frame {
                     stamp: stamp.clone(),
+                    captured: start,
                     pixels: pixels.clone(),
                 })
                 .is_ok()
@@ -307,6 +321,7 @@ fn read_frames(
         });
         state.preview = Some(Frame {
             stamp: stamp.clone(),
+            captured: start,
             pixels,
         });
         state.push(Observation::Frame {
@@ -324,9 +339,19 @@ fn pose_loop(rx: mpsc::Receiver<Frame>, state: &Shared, epoch: &AtomicU64) -> Re
         detail: String::new(),
     });
     let mut rate = Rate::default();
-    while let Ok(Frame { stamp, pixels }) = rx.recv() {
+    while let Ok(Frame {
+        stamp,
+        captured,
+        pixels,
+    }) = rx.recv()
+    {
+        if stamp.epoch != epoch.load(Ordering::Acquire) {
+            continue;
+        }
+        // A round reset invalidates scoring observations in flight, but
+        // the same people stay visible. A new camera gets its own Pose.
         let started = Instant::now();
-        let people = pose.detect(&pixels, WIDTH, HEIGHT)?;
+        let people = pose.detect_at(&pixels, WIDTH, HEIGHT, captured)?;
         if stamp.epoch != epoch.load(Ordering::Acquire) {
             continue;
         }
@@ -334,7 +359,7 @@ fn pose_loop(rx: mpsc::Receiver<Frame>, state: &Shared, epoch: &AtomicU64) -> Re
             .into_iter()
             .map(|p| Player {
                 id: p.id,
-                shirt: None,
+                shirt: p.shirt,
                 appearance: None,
                 landmarks: p
                     .landmarks
@@ -350,7 +375,7 @@ fn pose_loop(rx: mpsc::Receiver<Frame>, state: &Shared, epoch: &AtomicU64) -> Re
             .collect();
         let mut state = state.lock().unwrap();
         state.pose_ms = started.elapsed().as_secs_f64() * 1000.;
-        state.pose_fps = rate.sample(started);
+        state.pose_fps = rate.sample(captured);
         state.push(Observation::Pose { stamp, players });
     }
     Ok(())
@@ -360,6 +385,77 @@ fn pose_loop(rx: mpsc::Receiver<Frame>, state: &Shared, epoch: &AtomicU64) -> Re
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn fps_counts_deliveries_without_overweighting_short_intervals() {
+        let mut rate = Rate::default();
+        let start = Instant::now();
+        for i in 0..30 {
+            // Alternating 8 ms and 59 ms gaps average to 30 FPS.
+            let us = i * 1_000_000 / 30 + if i % 2 == 0 { 0 } else { 25_000 };
+            rate.sample(start + Duration::from_micros(us));
+        }
+        assert_eq!(rate.sample(start + Duration::from_secs(1)), 30.);
+        assert_eq!(rate.sample(start + Duration::from_secs(3)), 0.);
+    }
+
+    #[test]
+    fn a_slow_recorder_can_hold_more_images_than_the_camera_pool() {
+        struct Video {
+            state: Shared,
+            held: Vec<Pixels>,
+            next: u8,
+        }
+        impl Read for Video {
+            fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+                if self.next > 8 {
+                    return Ok(0);
+                }
+                if self.next > 1 {
+                    let frame = self.state.lock().unwrap().preview.take().unwrap();
+                    if self.next <= 5 {
+                        self.held.push(frame.pixels);
+                    }
+                }
+                output.fill(self.next);
+                self.next += 1;
+                Ok(output.len())
+            }
+        }
+        let state = Shared::default();
+        let mut video = Video {
+            state: state.clone(),
+            held: Vec::new(),
+            next: 1,
+        };
+        let (tx, _rx) = mpsc::sync_channel(0);
+        read_frames(&mut video, tx, &state, &AtomicU64::new(1));
+        assert_eq!(video.held.len(), 4);
+        for (i, pixels) in video.held.iter().enumerate() {
+            assert!(pixels.iter().all(|&p| p == (i + 1) as u8));
+        }
+        assert_eq!(state.lock().unwrap().preview.take().unwrap().pixels[0], 8);
+    }
+
+    #[test]
+    fn laptop_uses_the_same_age_windows_as_remote_cameras() {
+        let mut state = State::default();
+        for captured_at in [1200., 199., 450.] {
+            state.push(Observation::Pose {
+                stamp: Stamp {
+                    width: WIDTH as u16,
+                    height: HEIGHT as u16,
+                    captured_at,
+                    epoch: 1,
+                },
+                players: vec![],
+            });
+        }
+        let Some((Observation::Pose { stamp, .. }, _)) = state.next(1, 1000.) else {
+            panic!("camera dropped the delayed pose")
+        };
+        assert_eq!(stamp.captured_at, 450.);
+    }
 
     #[test]
     fn only_directshow_video_devices_are_listed() {

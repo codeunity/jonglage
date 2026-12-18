@@ -71,6 +71,26 @@ test('corrections preserve motion, an earlier hit and delayed pose timestamps', 
   assert.equal(clock.lookup(200), undefined)
 })
 
+test('one-sided congestion after clean probes expire preserves the shared clock and pending poses', () => {
+  const phones = [0,5000,17000,400000].map(local=>({local,clock:new PhoneClock()}))
+  for (let at=100;at<=32100;at+=1600) {
+    const stamps = phones.map(({local,clock},i)=>{
+      const time = at+local
+      const pending = at>100 && clock.capture(time-100)
+      const up = at>100 && i===1 ? 140 : 2
+      const down = at>100 && i===2 ? 140 : 2
+      assert.equal(probe(clock,time,{offset:origin-local,up,down}),false)
+      if (pending) assert.equal(clock.lookup(time-100),pending)
+      return clock.capture(time+200)
+    })
+    assert.ok(Math.max(...stamps)-Math.min(...stamps)<2)
+  }
+  // Narrow evidence can still correct drift.
+  const {clock,local} = phones[1]
+  assert.equal(probe(clock,local+32500,{offset:origin-local+3}),false)
+  assert.ok(Math.abs(clock.capture(local+32800)-(origin+32803))<2)
+})
+
 test('an isolated outlier, stale and impossible echoes cannot reset or move the clock', () => {
   const clock = new PhoneClock()
   probe(clock, 100)
