@@ -825,8 +825,20 @@ impl Game {
         }
         let best = contacts
             .values()
-            .min_by(|a, b| a.distance.total_cmp(&b.distance));
+            .min_by(|a, b| a.distance.total_cmp(&b.distance))
+            .copied();
         let kick = contacts.values().any(|c| c.raised && c.distance < 1.28);
+        if n == 1
+            && !kick
+            && best.is_none_or(|c| c.distance > 1.1)
+            && self
+                .views
+                .iter()
+                .any(|(id, view)| !group.votes.contains_key(id) && view.passing_over(t))
+        {
+            self.call(t, "ignored", "Uninterrupted pass in another view", n, None);
+            return;
+        }
         if Arc::landing(&arcs) {
             self.reset(t, "floor", n);
             return;
@@ -863,6 +875,37 @@ impl Game {
             self.call(t, "ignored", "Possible duplicate across cameras", n, None);
             return;
         }
+        // A supporting view can lose the ball to a player a few frames
+        // before impact. Its last measured position may help identify
+        // the receiver, but must never trigger or veto a touch or drop.
+        if self.team && n == 1 && self.score > 0 {
+            for (&id, view) in &self.views {
+                if group.votes.contains_key(&id) || points.contains_key(&id) {
+                    continue;
+                }
+                let Some(p) = view.point(t, 165.) else {
+                    continue;
+                };
+                if (p.t - t).abs() <= 85. || view.alternating(t) {
+                    continue;
+                }
+                let (Some(c), level) = view.contact(p) else {
+                    continue;
+                };
+                if c.part != "hand" && c.distance < 1.65 && view.arc(p, level).steps >= 2 {
+                    points.insert(id, p);
+                    contacts.insert(id, c);
+                }
+            }
+        }
+        let witnessed_both = |id: &u32| {
+            group.votes.contains_key(id)
+                && self.reports.get(id).is_some_and(|old| {
+                    self.locations
+                        .get(id)
+                        .is_some_and(|p| (p.t - old).abs() <= 85.)
+                })
+        };
         let mut same = 0.;
         let mut changed = 0.;
         let mut clear_repeat = false;
@@ -870,6 +913,7 @@ impl Game {
         let mut longest = 0.0_f64;
         let mut depth_change = false;
         let mut beyond_reach = false;
+        let mut passed_in_depth = false;
         for (id, p) in &points {
             let Some(q) = self.locations.get(id) else {
                 continue;
@@ -877,39 +921,61 @@ impl Game {
             if !(350.0..=2100.).contains(&(p.t - q.t)) {
                 continue;
             }
+            if n >= 2
+                && self.reports.len() >= 2
+                && witnessed_both(id)
+                && contacts
+                    .get(id)
+                    .into_iter()
+                    .chain(self.last.get(id))
+                    .any(|c| c.distance < 1.1 && c.part != "hand")
+                && self.views[id].depth_pass(*q, *p)
+            {
+                passed_in_depth = true;
+            }
             let r = p.r.max(q.r);
             let separation = (p.x - q.x).abs() / r;
             longest = longest.max(separation);
             let ratio = p.r.min(q.r) / r;
             if separation > 8. {
                 wide += 1;
-            }
-            if ratio < 0.56 && (contacts.contains_key(id) || self.last.contains_key(id)) {
-                depth_change = true;
-            }
-            if separation > 6.
-                && (contacts
+                beyond_reach |= contacts
                     .get(id)
                     .is_some_and(|c| (c.x - q.x).abs() > 1.55 * c.scale)
                     || self
                         .last
                         .get(id)
-                        .is_some_and(|c| (c.x - p.x).abs() > 1.55 * c.scale))
-            {
-                beyond_reach = true;
+                        .is_some_and(|c| (c.x - p.x).abs() > 1.55 * c.scale);
+            }
+            if ratio < 0.56 && (contacts.contains_key(id) || self.last.contains_key(id)) {
+                depth_change = true;
             }
         }
         for (id, c) in &contacts {
             if let Some(old) = self.last.get(id)
-                && self.locations.get(id).is_some_and(|p| t - p.t < 2300.)
+                && self.locations.get(id).is_some_and(|p| t - p.t < LOST)
             {
                 let direct = c.distance < 1.35 && old.distance < 1.65;
-                let weight = if direct { 2. } else { 1. };
+                // A camera seeing both reversals outweighs a projection
+                // through a bystander. A raised shoe on each reversal
+                // breaks a tie with an overlapping torso.
+                let weight = if !direct || !witnessed_both(id) {
+                    1.
+                } else if c.part == "foot" && c.raised && old.part == "foot" && old.raised {
+                    2.5
+                } else {
+                    2.
+                };
                 let dx = (old.x - c.x).abs() / old.scale.max(c.scale);
                 let visible_together = self.views[id].poses.iter().any(|pose| {
                     pose.people.iter().any(|p| p.id == old.id)
                         && pose.people.iter().any(|p| p.id == c.id)
                 });
+                // After a longer occlusion, IDs alone can be stale.
+                // Require a close contact and a recent pose of both players.
+                if t - self.locations[id].t >= 2300. && (!visible_together || c.distance > 1.1) {
+                    continue;
+                }
                 let distinct_size = old.scale.min(c.scale) < 0.7 * old.scale.max(c.scale);
                 let different_shirt = c.shirt_distance(*old).is_some_and(|d| d > 0.16);
                 if old.id != c.id
@@ -931,6 +997,7 @@ impl Game {
             && (wide >= 2
                 || wide > 0 && depth_change
                 || beyond_reach
+                || passed_in_depth
                 || longest > 14.
                     && reliable
                     && (n > 1 || !self.last.is_empty() || !contacts.is_empty()))
@@ -938,9 +1005,16 @@ impl Game {
             changed += 1.25;
         }
         if same == 0. && changed == 0. && self.last_time.is_some_and(|time| t - time > 400.) {
+            // Avoid comparing bystander clothing across disjoint views.
             let shirts = contacts
                 .values()
-                .flat_map(|c| self.last.values().filter_map(|old| c.shirt_distance(*old)));
+                .filter(|c| c.distance < 1.35)
+                .flat_map(|c| {
+                    self.last
+                        .values()
+                        .filter(|old| old.distance < 1.65)
+                        .filter_map(|old| c.shirt_distance(*old))
+                });
             if shirts.reduce(f64::min).is_some_and(|d| d > 0.16) {
                 changed += 1.;
             }
@@ -978,6 +1052,10 @@ impl Game {
         if !unresolved
             || same > 0.
             || self.last.is_empty()
+            || reliable
+                && arcs
+                    .iter()
+                    .any(|a| a.fall > 3. && a.rise > 3. && !a.depth_change)
             || self.locations.values().all(|p| t - p.t > 1800.)
             || contacts
                 .values()

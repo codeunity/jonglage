@@ -163,6 +163,31 @@ button {
 button:disabled { opacity: .6; }
 button.running { color: white; border-color: #ffffff38; background: #ffffff0f; }
 small { color: #aaa; font-size: 13px; }
+#paired { font-size: 14px; color: #babec4; }
+#paired summary { cursor: pointer; padding: 10px 0; }
+#paired small { display: block; font-size: inherit; }
+#forget {
+  display: block;
+  min-height: 44px;
+  padding: 0;
+  background: transparent;
+  color: #ffb59b;
+  font: inherit;
+}
+#unpair {
+  width: min(390px, 92vw);
+  padding: 22px;
+  background: #151b23;
+  color: #d7dce2;
+  border: 1px solid #ffffff24;
+  border-radius: 20px;
+}
+#unpair::backdrop { background: #000a; }
+#unpair h2 { margin: 0 0 10px; font-size: 22px; color: white; }
+#unpairError { margin-top: 10px; color: #ffb59b; }
+#unpair .actions { margin-top: 20px; }
+#unpair button { flex: 1; background: #ffffff10; color: white; border-color: #ffffff24; }
+#unpair #confirmForget { background: #572522; color: #ffdbd3; border-color: #aa5044; }
 @media (orientation: landscape), (min-width: 760px) {
   section { grid-template-columns: minmax(0, 1fr) minmax(235px, 32%); gap: 24px; align-items: center; }
   .controls { display: grid; grid-column: 2; grid-row: 1; }

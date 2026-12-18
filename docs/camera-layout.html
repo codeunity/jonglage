@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Jonglage camera positions</title>
+<style>
+:root {color-scheme:light dark}
+body{margin:0;color:var(--foreground,CanvasText);font:14px/1.45 var(--font-sans,system-ui)}
+main{max-width:860px;margin:auto}
+header{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+h2{font-size:18px;letter-spacing:-.4px;margin:0}
+nav{display:flex;border-radius:10px;padding:3px;background:var(--secondary,ButtonFace);border:1px solid var(--border,GrayText)}
+button{cursor:pointer;font:inherit;font-weight:600;background:none;border:0;color:inherit;padding:5px 13px;border-radius:7px}
+button[aria-pressed=true]{background:var(--primary,Highlight);color:var(--primary-foreground,HighlightText)}
+.layout{display:grid;grid-template-columns:1.55fr 1fr;gap:18px;align-items:center}
+.map{background:#121c26;color:#e5edf6;padding:16px;border-radius:var(--radius,14px)}
+svg{width:100%;display:block;font:14px var(--font-sans,system-ui)}
+text{fill:currentColor} .fine{font-size:12px;fill:#9db1c3;font-weight:550;letter-spacing:.3px}
+.fixture{fill:#283948;stroke:#506071;stroke-width:1}
+.gaze{fill:none;stroke-width:2;stroke-dasharray:6 5}
+.cam {fill:currentColor;stroke:#121c26;stroke-width:3}
+.camtext{font-size:16px;fill:#121c26;font-weight:800;text-anchor:middle;dominant-baseline:central}
+.a{color:#61c7ff}.b{color:#f5c074}.c{color:#69dbaa}.d{color:#e3a9ff}
+.key{display:grid;grid-template-columns:26px 1fr;gap:10px;margin:0 0 15px}
+.key:last-child{margin:0}.key strong{font-size:15px}
+.num{display:grid;place-items:center;position:relative;width:25px;height:25px;font-weight:800}
+.num:before{content:"";position:absolute;inset:0;background:currentColor;border-radius:50%}
+.num b{position:relative;color:#121c26}
+p{margin:3px 0 0;color:var(--muted-foreground,inherit)}
+footer{margin-top:12px;font-size:13px;border-top:1px solid var(--border,GrayText);padding-top:10px}
+.four,[data-count="4"] .three {display:none}
+[data-count="4"] .four{display:initial}
+[data-count="4"] .key.four{display:grid}
+[data-count="4"] p.four{display:block}
+@media(max-width:600px){.layout{grid-template-columns:1fr;gap:14px}.key{margin-bottom:10px}.map{padding:10px}}
+</style></head>
+<body><main data-count="3">
+<header><h2>Camera positions</h2><nav aria-label="Camera count"><button aria-pressed="true" data-n="3">3 cameras</button><button aria-pressed="false" data-n="4">4 cameras</button></nav></header>
+<div class="layout"><div class="map">
+<svg viewBox="0 0 416 464" role="img" aria-labelledby="plan desc">
+<title id="plan">View from above with the clock wall at the top</title>
+<desc id="desc">The laptop and two mobile devices point to the centre of play. A fourth high camera replaces the tablet at the glass side and moves the tablet beside the laptop desk.</desc>
+<defs><pattern id="grid" patternUnits="userSpaceOnUse" width="29" height="29" x="220" y="100"><path d="M29 0H0V29" stroke="#293946" fill="none"/></pattern>
+<marker id="arrow" markerWidth="7" markerHeight="7" refX="5" refY="3" orient="auto"><path d="M0 0L6 3L0 6Z" fill="#abc0d0"/></marker></defs>
+<path d="M5 100H220V30H397V456H5Z" fill="url(#grid)"/>
+<path d="M5 100H220V30M397 30V456" stroke="#93a6b6" stroke-width="5" fill="none"/>
+<g class="fine"><text x="74" y="56">CLOCK WALL</text><text x="246" y="18">GLASS DOOR</text><text transform="translate(412 311) rotate(-90)">FRAMED PRINT</text></g>
+<path d="M220 30H255M319 30H397" stroke="#91cadc" stroke-width="4"/><path d="M255 30L314 30" stroke="#91cadc" stroke-dasharray="3 4"/>
+<rect x="57" y="90" width="83" height="10" rx="2" fill="#516b91"/><text x="60" y="81" class="fine">Forest print</text>
+<circle cx="189" cy="89" r="9" stroke="#d7e3e8" fill="#344351"/><path d="M189 83V89L193 92" fill="none" stroke="#fff"/>
+<path d="M397 239V288" stroke="#e9b88c" stroke-width="6"/>
+<g class="fixture"><rect x="85" y="224" width="73" height="48" rx="4"/><rect x="113" y="276" width="18" height="23" rx="2"/>
+<rect x="165" y="352" width="115" height="101" rx="5"/><rect x="283" y="352" width="114" height="101" rx="5"/></g>
+<path d="M90 228V267H153V228M165 405H397" fill="none" stroke="#658091" stroke-width="3"/>
+<text x="122" y="251" class="fine" text-anchor="middle">Alcove</text><text x="121" y="315" class="fine" text-anchor="middle">Post</text>
+<text x="223" y="434" text-anchor="middle" class="fine">Next desk</text><text x="340" y="434" text-anchor="middle" class="fine">Usual desk</text>
+<circle cx="264" cy="210" r="78" fill="#7fc5e710" stroke="#94b7ca" stroke-dasharray="3 6"/>
+<g stroke="currentColor" marker-end="url(#arrow)" class="gaze">
+<path class="a" d="M361 383L278 237"/><path class="b" d="M87 126L236 198"/>
+<path class="three c" d="M365 71L282 185"/><path class="four d" d="M365 71L282 185"/>
+<path class="four c" d="M182 364L250 237"/></g>
+<circle cx="264" cy="210" r="11" fill="none" stroke="#fefefe" stroke-width="2"/><circle cx="264" cy="210" r="4" fill="white"/>
+<text x="242" y="169" font-weight="650" text-anchor="middle">Play centre</text>
+<g class="a" transform="translate(361 383)"><circle class="cam" r="16"/><text class="camtext">1</text></g>
+<g class="b" transform="translate(87 126)"><circle class="cam" r="16"/><text class="camtext">2</text></g>
+<g class="three c" transform="translate(365 71)"><circle class="cam" r="16"/><text class="camtext">3</text></g>
+<g class="four c" transform="translate(182 364)"><circle class="cam" r="16"/><text class="camtext">3</text></g>
+<g class="four d" transform="translate(365 71)"><circle class="cam" r="16"/><text class="camtext">4</text></g>
+<path d="M13 436V444M13 440H71M71 436V444" stroke="#aac2d0" stroke-width="2"/><text x="42" y="430" class="fine" text-anchor="middle">1 m</text>
+</svg></div>
+<section aria-live="polite">
+<div class="key"><span class="num a"><b>1</b></span><div><strong>Laptop</strong><p>Keep its usual desk position facing the clock wall. Clear the view past the chair backs.</p></div></div>
+<div class="key"><span class="num b"><b>2</b></span><div><strong>Phone by the forest print</strong><p>Set the stand about 45 cm out from the wall. Aim across the group toward the framed print.</p></div></div>
+<div class="key"><span class="num c"><b>3</b></span><div><strong>Tablet</strong><p class="three">Use the glass-door side, about 40 cm from the framed-print wall. Stay clear of the doorway and aim toward the desks.</p><p class="four">Move to the front edge of the next desk, near the alcove end. Aim diagonally toward the group.</p></div></div>
+<div class="key four"><span class="num d"><b>4</b></span><div><strong>High diagonal phone</strong><p>Above the former tablet position, aim down 30–35° from horizontal. Use only a verified overhead support and independent safety tether.</p></div></div>
+</section></div>
+<footer>Point every camera at waist height over the crosshair, about 1.9 m out from the clock wall and 0.75 m toward the framed print from the glass corner. Positions are approximate. Keep the printed stands on stable, level surfaces outside play.</footer>
+</main><script>
+for(const button of document.querySelectorAll('button'))button.onclick=()=>{
+document.querySelector('main').dataset.count=button.dataset.n
+for(const item of document.querySelectorAll('button'))item.setAttribute('aria-pressed',String(item===button))
+}
+</script></body></html>

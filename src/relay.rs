@@ -361,18 +361,18 @@ impl Relay {
         endpoint: &Endpoint,
         tx: &mpsc::Sender<Message>,
         msg: Message,
-    ) -> Result<(), ()> {
+    ) -> Result<Option<Message>, ()> {
         match (endpoint, msg) {
             (Endpoint::Camera(id), Message::Binary(image)) if image.starts_with(&[0xff, 0xd8]) => {
                 let now = now_ms();
                 if let Some((_, captured)) = preview_stamp(&image)
                     && !(-180.0..=500.0).contains(&(now - captured))
                 {
-                    return Ok(());
+                    return Ok(None);
                 }
                 let hub = self.0.lock().unwrap();
                 if !hub.current(endpoint, tx) {
-                    return Ok(());
+                    return Ok(None);
                 }
                 if let Some(native) = &hub.native {
                     if pending(native) < PREVIEW_LIMIT {
@@ -400,16 +400,19 @@ impl Relay {
                     _ => return Err(()),
                 };
                 if let Observation::Clock { sent_at } = observation {
-                    let _ = tx.try_send(text(
-                        json!({"type":"clock","sentAt":sent_at,"receivedAt":now}),
-                    ));
-                    return Ok(());
+                    // Answer on this socket immediately. Including both
+                    // timestamps lets new phones exclude relay processing
+                    // from the round trip, while old phones use receivedAt.
+                    return Ok(Some(text(json!({
+                        "type": "clock", "sentAt": sent_at,
+                        "receivedAt": now, "repliedAt": now_ms()
+                    }))));
                 }
                 self.observe(id, tx, None, observation, now)?;
             }
             _ => return Err(()),
         }
-        Ok(())
+        Ok(None)
     }
 
     // Both paths share the camera's clock and epoch. Never accept a packet
@@ -524,9 +527,10 @@ impl Relay {
                     }
                     Some(Ok(Message::Ping(_)))=>continue,
                     Some(Ok(Message::Close(_)))|Some(Err(_))|None=>break,
-                    Some(Ok(packet))=>{
-                        if self.route(&endpoint,&tx,packet).is_ok() {continue;}
-                        Message::Close(Some(close(4400,"Invalid message")))
+                    Some(Ok(packet))=>match self.route(&endpoint,&tx,packet) {
+                        Ok(Some(reply))=>reply,
+                        Ok(None)=>continue,
+                        Err(())=>Message::Close(Some(close(4400,"Invalid message"))),
                     }
                 }
             };

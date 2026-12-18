@@ -45,6 +45,30 @@ fn preview(time: f64) -> Bytes {
 }
 
 #[test]
+fn clock_reports_receive_and_reply_times_directly_on_the_originating_socket() {
+    let relay = Relay::default();
+    let mut display = relay.native();
+    let phone = Endpoint::Phone(ID.into());
+    let (tx, mut rx) = attach(&relay, &phone);
+    display.try_recv().unwrap();
+    rx.try_recv().unwrap();
+    let start = now_ms();
+    let reply = relay
+        .route(&phone, &tx, text(json!({"type":"clock","sentAt":123.5})))
+        .unwrap()
+        .unwrap();
+    let end = now_ms();
+    let data = json_packet(reply);
+    assert_eq!(data["type"], "clock");
+    assert_eq!(data["sentAt"], 123.5);
+    let received = data["receivedAt"].as_f64().unwrap();
+    let replied = data["repliedAt"].as_f64().unwrap();
+    assert!((start..=end).contains(&received));
+    assert!((received..=end).contains(&replied));
+    assert!(rx.is_empty() && display.is_empty());
+}
+
+#[test]
 fn native_preview_age_and_queue_reserve_for_hits_and_control() {
     let relay = Relay::default();
     let mut display = relay.native();

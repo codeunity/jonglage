@@ -51,6 +51,41 @@ fn four_angles_and_retransmission_count_once() {
     assert_eq!(game.score, 1);
 }
 
+fn high_pass(game: &mut Game, id: u32, at: f64) {
+    for frame in -4..=4 {
+        let dt = f64::from(frame) * 40.;
+        game.input(
+            id,
+            &observation(at + dt, 0.5 + 0.0007 * dt, 0.16 + 0.000002 * dt * dt, None),
+        );
+    }
+}
+
+#[test]
+fn lone_reversal_during_uninterrupted_pass_cannot_change_score_or_block_next_hit() {
+    let mut game = Game::default();
+    touch(&mut game, 0, 1000., 0.5);
+    high_pass(&mut game, 1, 1000.);
+    game.advance(1400.);
+    assert_eq!(game.calls[0].kind, "ignored");
+    assert_eq!(game.score, 0);
+    assert!(game.last_time.is_none());
+    touch(&mut game, 1, 1600., 0.74);
+    game.advance(2050.);
+    assert_eq!(game.score, 1);
+}
+
+#[test]
+fn corroborated_touches_take_precedence_over_a_stray_high_track() {
+    let mut game = Game::default();
+    touch(&mut game, 0, 1000., 0.5);
+    touch(&mut game, 1, 1030., 0.3);
+    high_pass(&mut game, 2, 1000.);
+    game.advance(1500.);
+    assert_eq!(game.score, 1);
+    assert_eq!(game.calls[0].views, 2);
+}
+
 #[test]
 fn a_third_view_overlapping_the_second_vote_is_not_another_point() {
     let mut game = Game::default();

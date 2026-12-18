@@ -11,7 +11,7 @@ impl Dashboard {
         let w = page.width();
         let h = page.height();
         let pad = ((h - 500.) * 0.095).clamp(12., 44.);
-        let width = (w - 2. * ((w - 720.) * 0.1).clamp(15., 70.)).min(1340.);
+        let width = (w - 2. * (w * 0.025).clamp(14., 56.)).min(2300.);
         let x = page.center().x - width * 0.5;
         let nav = area(x, page.top(), width, (h * 0.097).clamp(56., 78.));
         let p = ui.painter();
@@ -25,16 +25,12 @@ impl Dashboard {
         let y = nav.bottom() + pad;
         let gap = (h * 0.026).clamp(13., 22.);
         let bottom = page.bottom() - pad;
-        if self.focus {
-            self.scoreboard(ui, area(x, y, width, bottom - y), now);
-        } else {
-            let summary = (h * 0.105).clamp(60., 96.);
-            let aside = (width * 0.308).clamp(285., 400.);
-            let height = bottom - y - summary - gap;
-            self.scoreboard(ui, area(x, y, width - gap - aside, height), now);
-            self.cameras(ui, area(x + width - aside, y, aside, height), now);
-            self.summary(ui, area(x, bottom - summary, width, summary));
-        }
+        let summary = (h * 0.095).clamp(56., 94.);
+        let height = bottom - y - summary - gap;
+        let left = ((width - gap) * 0.455).max(447.);
+        self.scoreboard(ui, area(x, y, left, height), now);
+        self.stage_panel(ui, area(x + left + gap, y, width - left - gap, height), now);
+        self.summary(ui, area(x, bottom - summary, width, summary));
         let error = self
             .phone_error
             .clone()
@@ -139,6 +135,31 @@ impl Dashboard {
         } else {
             110.
         };
+        let n = self
+            .board
+            .cameras
+            .values()
+            .filter(|camera| camera.fresh(now))
+            .count();
+        let cams = if n == 0 {
+            "Cameras".into()
+        } else {
+            format!("Cameras  {n}")
+        };
+        if Control::new(&cams)
+            .icon("video")
+            .size(15.)
+            .kind(Kind::Normal)
+            .tip("Cameras, pairing and timing")
+            .draw(
+                ui,
+                &self.assets,
+                centered(pos2(end - 212. - width - 77., y), 136., 40.),
+                "cameras",
+            )
+        {
+            self.dialog = Some(Dialog::Cameras);
+        }
         if Control::new(&label)
             .icon(if self.board.recording.is_some() {
                 "circle-stop"
@@ -192,7 +213,7 @@ impl Dashboard {
             pos2(r.left() + inset, top),
             LEFT,
             format!("Round {}", self.board.rounds + 1),
-            bold(20.),
+            bold(if w < 480. { 17. } else { 20. }),
             WHITE,
         );
         let timer = p.text(
@@ -231,7 +252,7 @@ impl Dashboard {
             }
         }
 
-        let compact = h < 505.;
+        let compact = h < 505. || w < 490.;
         let buttons_h = (h * 0.109).clamp(46., 66.);
         let small_h = if compact { 31. } else { 36. };
         let lower = r.bottom() - if compact { 13. } else { 23. } - small_h * 0.5;
@@ -320,7 +341,7 @@ impl Dashboard {
             Color::BLACK,
         );
         p.text(note, CENTER, hint, font, LIGHT);
-        let bw = ((w - 52.) * 0.5).min(222.);
+        let bw = ((w - 48.) * 0.5).min(222.);
         let muted = self.settings.muted;
         if Control::new(if muted { "Unmute" } else { "Mute" })
             .icon(if muted { "volume-x" } else { "volume-2" })
@@ -427,19 +448,213 @@ impl Dashboard {
 }
 
 impl Dashboard {
-    fn cameras(&mut self, ui: &Ui, r: Rect, now: f64) {
-        let p = ui.painter();
-        p.rect_filled(r, 20, TILE);
-        outline(p, r, 20, LINE);
-        let compact = r.height() < 500.;
-        let pad = if compact { 15. } else { 22. };
+    fn stage_panel(&mut self, ui: &mut Ui, r: Rect, now: f64) {
+        let pad = (r.width() * 0.03).clamp(12., 22.);
         let inner = r.shrink(pad);
+        let p = ui.painter().clone();
+        p.rect_filled(r, 20, TILE);
+        outline(&p, r, 20, LINE);
+        let short = inner.width() < 445.;
+        let y = inner.top() + 19.;
+        let label = if short { "3D" } else { "Live 3D" };
+        self.assets
+            .icon(&p, "box", pos2(inner.left() + 12., y), 23., ORANGE);
+        p.text(pos2(inner.left() + 33., y), LEFT, label, bold(21.), WHITE);
+        let replay = centered(pos2(inner.right() - 46., y), 92., 36.);
+        if Control::new("Replay")
+            .icon("history")
+            .size(14.)
+            .draw(ui, &self.assets, replay, "replay")
+        {
+            self.dialog = Some(Dialog::Replay);
+        }
+        let offset = if short { 77. } else { 131. };
+        let nav = area(
+            inner.left() + offset,
+            y - 19.,
+            inner.width() - offset - 97.,
+            38.,
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(nav)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
+                ui.spacing_mut().button_padding = vec2(8., 4.);
+                ui.spacing_mut().interact_size.y = 32.;
+                self.replay.live_controls(ui, now);
+            },
+        );
+        let count = self.board.cameras.len();
+        let foot = if count == 0 {
+            44.
+        } else {
+            (r.height() * 0.155).clamp(62., 112.)
+        };
+        let bar = area(inner.left(), inner.bottom() - foot, inner.width(), foot);
+        let scene = Rect::from_min_max(
+            pos2(inner.left(), y + 19. + pad * 0.68),
+            pos2(inner.right(), bar.top() - pad * 0.70),
+        );
+        self.replay.live_scene(ui, scene, now);
+        outline(&p, scene, 0, LINE);
+        if count == 0 {
+            let width = (bar.width() - 10.) * 0.5;
+            if Control::new(if short {
+                "Laptop"
+            } else {
+                "Enable laptop camera"
+            })
+            .icon("video")
+            .size(15.)
+            .draw(
+                ui,
+                &self.assets,
+                bar.with_max_x(bar.left() + width),
+                "start-laptop",
+            ) {
+                self.toggle_laptop();
+            }
+            if Control::new(if short {
+                "Add phone"
+            } else {
+                "Add phone camera"
+            })
+            .icon("smartphone")
+            .size(15.)
+            .kind(Kind::Primary)
+            .draw(
+                ui,
+                &self.assets,
+                bar.with_min_x(bar.right() - width),
+                "add-phone",
+            ) {
+                self.dialog = Some(Dialog::Pair);
+            }
+        } else {
+            let slots = count.min(4);
+            let width = (bar.width() + 8.) / (slots as f32).max(2.) - 8.;
+            for (i, &id) in self.board.cameras.keys().take(slots).enumerate() {
+                let tile = area(bar.left() + (width + 8.) * i as f32, bar.top(), width, foot);
+                if self.camera_tile(ui, id, tile, now) {
+                    self.dialog = Some(Dialog::Camera(id));
+                }
+            }
+            if slots == 1 {
+                let b = bar.with_min_x(bar.left() + width + 8.);
+                if Control::new("Add phone").icon("smartphone").size(15.).draw(
+                    ui,
+                    &self.assets,
+                    centered(b.center(), b.width(), 42.),
+                    "add-phone",
+                ) {
+                    self.dialog = Some(Dialog::Pair);
+                }
+            }
+        }
+    }
+
+    fn camera_tile(&self, ui: &Ui, id: u32, r: Rect, now: f64) -> bool {
+        let p = ui.painter();
+        let cam = &self.board.cameras[&id];
+        let response = ui
+            .interact(r, ui.make_persistent_id(("view", id)), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let hovered = response.hovered() || response.has_focus();
+        self.preview(p, id, r, now);
+        let tile = p.with_clip_rect(r.shrink(1.));
+        let fresh = cam.fresh(now);
+        let warning = cam.warning(now);
+        let ink = if fresh && warning.is_none() {
+            GREEN
+        } else {
+            WARM
+        };
+        let narrow = r.width() < 120.;
+        let name = if narrow {
+            cam.name.replace("Phone ", "#")
+        } else {
+            cam.name.clone()
+        };
+        let label = area(
+            r.left() + 4.,
+            r.top() + 4.,
+            if narrow { r.width() - 8. } else { 84. },
+            21.,
+        );
+        tile.rect_filled(label, 6, Color::from_black_alpha(186));
+        tile.circle_filled(label.left_center() + vec2(10., 0.), 3.2, ink);
+        tile.text(
+            label.left_center() + vec2(19., 0.),
+            LEFT,
+            name,
+            bold(13.),
+            WHITE,
+        );
+        if r.width() > 120. {
+            self.assets.icon(
+                &tile,
+                "maximize",
+                r.right_top() + vec2(-15., 15.),
+                14.,
+                LIGHT,
+            );
+        }
+        let ms = if fresh {
+            format!("{:.0} ms", cam.timing.age)
+        } else {
+            "Idle".into()
+        };
+        let detail = if r.width() > 250. && fresh {
+            format!("{}   ·   {:.0} fps   ·   {ms}", cam.transport(), cam.fps)
+        } else if r.width() > 115. && fresh {
+            format!(
+                "{}   {ms}",
+                if cam.transport() == "WebSocket" {
+                    "WS"
+                } else {
+                    cam.transport()
+                }
+            )
+        } else {
+            ms
+        };
+        let info = tile.layout_no_wrap(detail, regular(13.), WHITE);
+        let badge = area(r.left() + 4., r.bottom() - 25., info.size().x + 14., 21.);
+        tile.rect_filled(badge, 6, Color::from_black_alpha(190));
+        tile.galley(badge.center() - info.size() * 0.5, info, WHITE);
+        outline(
+            p,
+            r,
+            10,
+            if hovered {
+                WARM
+            } else if warning.is_some() {
+                ORANGE
+            } else {
+                LINE
+            },
+        );
+        response
+            .on_hover_text(warning.unwrap_or("Open preview and frame timings"))
+            .clicked()
+    }
+    pub(super) fn cameras(&mut self, ui: &Ui, r: Rect, now: f64) {
+        let p = ui.painter();
+        let compact = r.height() < 500.;
+        let inner = r;
         let w = inner.width();
         let x = inner.left();
         let y = inner.top() + 12.;
         let count = self.board.cameras.len();
         let active = self.board.cameras.values().filter(|c| c.fresh(now)).count();
-        p.text(pos2(x, y), LEFT, "Cameras", bold(23.), WHITE);
+        p.text(
+            pos2(x, y),
+            LEFT,
+            "Select a preview for timing details",
+            regular(15.),
+            LIGHT,
+        );
         let state = p.text(
             pos2(inner.right(), y),
             RIGHT,
@@ -457,8 +672,7 @@ impl Dashboard {
         let bh = if compact { 38. } else { 46. };
         let help_h = if r.height() < 460. { 0. } else { 48. };
         let pair = area(x, inner.bottom() - help_h - 57., w, 57.);
-        let replay = area(x, pair.top() - gap - bh, w, bh);
-        let laptop = area(x, replay.top() - gap - bh, w, bh);
+        let laptop = area(x, pair.top() - gap - bh, w, bh);
         let top = y + 13. + gap;
         let views = area(x, top, w, laptop.top() - gap - top);
         if count == 0 {
@@ -490,93 +704,12 @@ impl Dashboard {
             };
             let rows = count.div_ceil(columns);
             let step = (views.size() + Vec2::splat(6.)) / vec2(columns as f32, rows as f32);
-            for (i, (&id, cam)) in self.board.cameras.iter().enumerate() {
+            for (i, &id) in self.board.cameras.keys().enumerate() {
                 let r = Rect::from_min_size(
                     views.min + step * vec2((i % columns) as f32, (i / columns) as f32),
                     step - Vec2::splat(6.),
                 );
-                let response = ui
-                    .interact(r, ui.make_persistent_id(("view", id)), egui::Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                let hovered = response.hovered() || response.has_focus();
-                self.preview(p, id, r, now);
-                let tile = p.with_clip_rect(r.shrink(1.));
-                let fresh = cam.fresh(now);
-                let warning = cam.warning(now);
-                let ink = if fresh && warning.is_none() {
-                    GREEN
-                } else {
-                    WARM
-                };
-                let narrow = r.width() < 120.;
-                let name = if narrow {
-                    cam.name.replace("Phone ", "#")
-                } else {
-                    cam.name.clone()
-                };
-                let label = area(
-                    r.left() + 4.,
-                    r.top() + 4.,
-                    if narrow { 42. } else { 84. },
-                    21.,
-                );
-                tile.rect_filled(label, 6, Color::from_black_alpha(186));
-                tile.circle_filled(label.left_center() + vec2(10., 0.), 3.2, ink);
-                tile.text(
-                    label.left_center() + vec2(19., 0.),
-                    LEFT,
-                    name,
-                    bold(13.),
-                    WHITE,
-                );
-                if r.width() > 110. {
-                    self.assets.icon(
-                        &tile,
-                        "maximize",
-                        r.right_top() + vec2(-15., 15.),
-                        14.,
-                        LIGHT,
-                    );
-                }
-                let ms = if fresh {
-                    format!("{:.0} ms", cam.timing.age)
-                } else {
-                    "Idle".into()
-                };
-                let detail = if r.width() > 250. && fresh {
-                    format!("{}   ·   {:.0} fps   ·   {ms}", cam.transport(), cam.fps)
-                } else if r.width() > 115. && fresh {
-                    format!(
-                        "{}   {ms}",
-                        if cam.transport() == "WebSocket" {
-                            "WS"
-                        } else {
-                            cam.transport()
-                        }
-                    )
-                } else {
-                    ms
-                };
-                let info = tile.layout_no_wrap(detail, regular(13.), WHITE);
-                let badge = area(r.left() + 4., r.bottom() - 25., info.size().x + 14., 21.);
-                tile.rect_filled(badge, 6, Color::from_black_alpha(190));
-                tile.galley(badge.center() - info.size() * 0.5, info, WHITE);
-                outline(
-                    p,
-                    r,
-                    10,
-                    if hovered {
-                        WARM
-                    } else if warning.is_some() {
-                        ORANGE
-                    } else {
-                        LINE
-                    },
-                );
-                if response
-                    .on_hover_text(warning.unwrap_or("Open preview and frame timings"))
-                    .clicked()
-                {
+                if self.camera_tile(ui, id, r, now) {
                     self.dialog = Some(Dialog::Camera(id));
                 }
             }
@@ -610,12 +743,6 @@ impl Dashboard {
             self.refresh_devices();
             self.dialog = Some(Dialog::Device);
         }
-        if Control::new("3D view & replay")
-            .icon("box")
-            .draw(ui, &self.assets, replay, "replay")
-        {
-            self.dialog = Some(Dialog::Replay);
-        }
         let resp = ui
             .interact(pair, ui.make_persistent_id("pair"), egui::Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -643,14 +770,15 @@ impl Dashboard {
             self.dialog = Some(Dialog::Pair);
         }
         if help_h > 0. {
-            let hint =
-                if let Some(warning) = self.board.cameras.values().find_map(|c| c.warning(now)) {
-                    warning
-                } else if count > 0 {
-                    "Select a camera for a larger view and a breakdown of frame timing."
-                } else {
-                    "Keep hands and feet in view. Add a side angle to cover blind spots."
-                };
+            let hint = if let Some(warning) =
+                self.board.cameras.values().find_map(|c| c.warning(now))
+            {
+                warning
+            } else if count > 0 {
+                "Aim each camera at the same group from a different angle. Keep hands and feet visible."
+            } else {
+                "Keep hands and feet in view. Add a side angle to cover blind spots."
+            };
             let text = p.layout(
                 hint.into(),
                 regular(if w < 280. { 14. } else { 15. }),

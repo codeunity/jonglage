@@ -4,6 +4,36 @@
 const validTime = (time,now) => Number.isFinite(time) && time > 0 && time <= now
 const sameTime = (a,b) => Math.abs(a-b) <= 1
 
+// Shed only auxiliary work. At 30 fps a detector using over half the
+// frame budget leaves little time for canvas copies, JPEG and UI work.
+export class PhoneWorkload {
+  #limitedUntil = -Infinity
+  #lastCheck = -Infinity
+
+  observe(now,frameMs,pose) {
+    if (frameMs >= 18 || pose.ms >= 210 || pose.lateResults || pose.reducedLoad) {
+      this.#limitedUntil = now + 3000
+    }
+  }
+
+  preview(now,recording,congested) {
+    const limited = now < this.#limitedUntil
+    // Keep recording detail unless the actual preview connection is busy.
+    const lite = congested || (limited && !recording)
+    return {lite, fps:lite ? 5 : recording && !limited ? 14 : 8}
+  }
+
+  checkDue(now,startedPreview) {
+    // Separate the two extra reads. Keep enough samples for a three-frame
+    // obstruction warning within ViewCheck's 3.2-second history.
+    const interval = now < this.#limitedUntil ? 1200 : 520
+    const elapsed = now - this.#lastCheck
+    if (elapsed < interval || (startedPreview && elapsed < interval + 150)) return false
+    this.#lastCheck = now
+    return true
+  }
+}
+
 // Some browsers expose captureTime only on requestVideoFrameCallback.
 // During startup, match a few tiny pixel samples from both views of the same
 // track. Keep just the samples, never a queue of live camera buffers.

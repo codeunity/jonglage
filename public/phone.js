@@ -3,7 +3,8 @@ import { FramingGuide, telemetry } from './framing.js'
 import { Tracker } from './vision.js'
 import { Preview, previewFrame } from './preview.js'
 import { TrackingLink } from './tracking-wire.js'
-import { cameraFrames } from './phone-frames.js'
+import { cameraFrames, PhoneWorkload } from './phone-frames.js'
+import { PhoneClock } from './phone-clock.js'
 import { PoseTracker } from './pose.js'
 import { Visibility } from './visibility.js'
 
@@ -54,6 +55,10 @@ function cameraId() {
 const id = cameraId()
 const paired = document.querySelector('#paired')
 const forget = document.querySelector('#forget')
+const unpair = document.querySelector('#unpair')
+const keepPaired = document.querySelector('#keepPaired')
+const confirmForget = document.querySelector('#confirmForget')
+const unpairError = document.querySelector('#unpairError')
 
 function deviceRequest({ invite, remove } = {}) {
   // The page defaults to no-referrer. Allow the same-origin POST to carry
@@ -73,21 +78,33 @@ async function pairDevice() {
     if ((await deviceRequest()).status !== 204) return false
     if (location.hash || location.search) history.replaceState(null, '', location.pathname)
     token = ''
-    paired.hidden = forget.hidden = false
+    paired.hidden = false
     return true
   } catch {
     return false
   }
 }
 
-forget.onclick = async () => {
+forget.onclick = () => {
+  unpairError.hidden = true
+  unpair.showModal()
+}
+
+confirmForget.onclick = async () => {
+  if (!unpair.open || confirmForget.disabled) return
+  confirmForget.disabled = true
+  keepPaired.disabled = true
   try {
     const response = await deviceRequest({ remove:true })
     if (response.status !== 204) throw Error()
+    unpair.close()
     stop('Scan the code on the laptop to pair again.')
-    paired.hidden = forget.hidden = toggle.disabled = true
+    paired.hidden = toggle.disabled = true
   } catch {
-    tip.textContent = 'Could not forget this laptop. Reconnect to Wi-Fi and try again.'
+    unpairError.hidden = false
+  } finally {
+    confirmForget.disabled = false
+    keepPaired.disabled = false
   }
 }
 let stream, socket, reconnectTimer, wakeLock, cancelFrames, watchdog
@@ -96,8 +113,7 @@ const trackingLink = new TrackingLink()
 let frameAt = 0
 let frameCount = 0
 let fpsStart = 0
-let clockTimer, clockOffset
-let bestLatency = Infinity
+let clockTimer, clock = new PhoneClock()
 let lastReplyAt = 0
 let epoch = 0
 let epochStart = 0
@@ -110,7 +126,7 @@ let lightPreviewUntil = 0
 let poseStatus = { type: 'poseStatus', state: 'loading', detail: '' }
 let guide = new FramingGuide(), stats
 let visibility, latestPose
-let lastCheck = -Infinity
+let workload = new PhoneWorkload()
 
 function warn(message) {
   if (warning.textContent === message) return
@@ -130,9 +146,10 @@ function sendFrame(type, capturedAt, data, capture) {
 
 const pose = new PoseTracker({
   onResult({ time, players: people }) {
-    if (!peerConnected || clockOffset == null || time < epochStart + clockOffset) return
-    latestPose = { time:time - clockOffset, people }
-    sendFrame('pose', time, { players: people })
+    const capturedAt = clock.lookup(time)
+    if (!peerConnected || capturedAt == null || time < epochStart) return
+    latestPose = { time, people }
+    sendFrame('pose', capturedAt, { players: people })
     const hint = guide.update(people,width/height,time)
     const count = people.length === 1 ? '1 player in view' : people.length + ' players in view'
     const label = hint || count
@@ -166,6 +183,7 @@ function resetMotion(keepTarget = false) {
 
 function resetView() {
   epoch++
+  clock.clearFrames()
   epochStart = fpsStart = performance.now()
   frameCount = nextPreview = lastPreview = 0
   if (encoding) previewCanvas = null
@@ -173,7 +191,7 @@ function resetView() {
   guide = new FramingGuide()
   stats = null
   latestPose = null
-  lastCheck = -Infinity
+  workload = new PhoneWorkload()
   visibility?.reset()
   warn('')
   resetMotion()
@@ -182,12 +200,11 @@ function resetView() {
   if (poseStatus.state === 'ready') players.textContent = 'Looking for players'
 }
 
-// Compare camera captures in the laptop's clock even when the phone's clock
-// is wrong. Take the quickest of three probes to reduce Wi-Fi queueing error.
+// Take three quick startup measurements, then space the probes out so one
+// busy spell cannot affect an entire burst.
 function syncClock(probe = 0) {
-  if (probe === 0) bestLatency = Infinity
   send({ type: 'clock', sentAt: performance.now() })
-  clockTimer = setTimeout(() => syncClock((probe + 1) % 3), probe === 2 ? 5000 : 160)
+  clockTimer = setTimeout(() => syncClock(probe + 1), probe < 2 ? 140 : 1600)
 }
 
 function disconnect() {
@@ -212,7 +229,7 @@ function connect() {
   const client = new WebSocket(url)
   socket = client
   lastReplyAt = performance.now()
-  clockOffset = null
+  clock = new PhoneClock()
   client.onopen = () => {
     if (client !== socket) return
     syncClock()
@@ -225,11 +242,7 @@ function connect() {
     trackingLink.handle(message)
     if (message.type === 'clock') {
       lastReplyAt = now
-      const delay = now - message.sentAt
-      if (delay < bestLatency && delay < (clockOffset == null ? 1000 : 150)) {
-        bestLatency = delay
-        clockOffset = message.receivedAt - (now + message.sentAt) / 2
-      }
+      if (clock.reply(message, now)) resetView()
     }
     if (message.type === 'peer') {
       cameraName.textContent = message.name
@@ -252,7 +265,8 @@ function connect() {
     trackingLink.close()
     preview.close()
     if (event.code === 4401) {
-      paired.hidden = forget.hidden = true
+      if (unpair.open) unpair.close()
+      paired.hidden = toggle.disabled = true
       stop('This link expired. Scan the current code on your laptop.')
     } else if (event.code === 4409) {
       stop('This camera is connected in another tab.')
@@ -349,19 +363,24 @@ async function sharePreview(input, result, now, capturedAt) {
   }
   const job = encoding = {start:now,channel}
   const fallback = litePreview
-  const light = fallback || now < lightPreviewUntil
-  const interval = 1000 / (light ? 5 : recording.hidden || pose.reducedLoad ? 8 : 14)
+  const { lite, fps } = workload.preview(now,!recording.hidden,fallback || now < lightPreviewUntil)
+  const interval = 1000 / fps
   nextPreview = Math.max(now + interval / 2, nextPreview + interval)
   try {
-    const edge = light ? 480 : recording.hidden ? 640 : PREVIEW_EDGE
-    const scale = Math.min(1, edge / Math.max(width,height))
-    const w = Math.round(width*scale), h = Math.round(height*scale)
-    const canvas = previewCanvas ??= document.createElement('canvas')
-    if (canvas.width !== w || canvas.height !== h) {
-      canvas.width = w
-      canvas.height = h
+    // The tracker already has an upright 480px image from this exposure.
+    // toBlob snapshots it before the tracker draws the next frame.
+    let canvas = tracker.canvas
+    if (!lite) {
+      const edge = recording.hidden ? 640 : PREVIEW_EDGE
+      const scale = Math.min(1, edge / Math.max(width,height))
+      const w = Math.round(width*scale), h = Math.round(height*scale)
+      canvas = previewCanvas ??= document.createElement('canvas')
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w
+        canvas.height = h
+      }
+      canvas.getContext('2d').drawImage(input,0,0,w,h)
     }
-    canvas.getContext('2d').drawImage(input,0,0,w,h)
     const bytes = await jpegBytes(canvas,fallback)
     if (encoding !== job || channel !== preview.socket || channel.readyState !== WebSocket.OPEN) return
     if (!bytes || bytes[0] !== 255 || bytes[1] !== 216 || bytes.length+26 > 192*1024 ||
@@ -393,19 +412,17 @@ function processFrame(frame, now, capture) {
   frameAt = now
   const input = source(frame)
   const result = tracker.update(input, captured)
-  if (peerConnected && clockOffset != null) {
-    // Bind both observations to the same timestamp before asynchronous
-    // pose inference, even if a clock correction arrives in the meantime.
-    const capturedAt = captured + clockOffset
-    if (result?.hitTime != null) result.hitTime += clockOffset
+  workload.observe(now, tracker.frameMs, pose)
+  const capturedAt = peerConnected ? clock.capture(captured) : undefined
+  if (capturedAt != null) {
+    if (result?.hitTime != null) result.hitTime = clock.lookup(result.hitTime) ?? null
     if (sendFrame('frame', capturedAt, { result, stats }, capture)) stats = undefined
-    pose.update(input, capturedAt)
+    pose.update(input, captured)
     sharePreview(input, result, frameAt, capturedAt)
   }
-  guide.observe(result,width/height,captured+(clockOffset ?? 0))
+  guide.observe(result,width/height,captured)
   // Give player detection priority over advisory obstruction checks.
-  if (now - lastCheck >= (pose.reducedLoad ? 2000 : 200)) {
-    lastCheck = now
+  if (workload.checkDue(now, encoding?.start === now)) {
     // Both detectors use the same upright 480px image. Reuse the ball
     // canvas instead of reading and scaling the camera a second time.
     visibility.update(tracker.canvas, now, latestPose && now - latestPose.time < 600 ? latestPose.people : [])
@@ -416,8 +433,9 @@ function processFrame(frame, now, capture) {
     updateDiagnostics(Math.round(stats.fps))
     if (peerConnected) {
       diagnostics.textContent += trackingLink.datagrams ? ' · QUIC' : ' · WebSocket'
+      const { lite } = workload.preview(now,!recording.hidden,litePreview || now < lightPreviewUntil)
       diagnostics.textContent += !lastPreview || now-lastPreview>1800 ? ' · Preview retrying' :
-        litePreview || now < lightPreviewUntil ? ' · Preview lite' : ' · Preview live'
+        lite ? ' · Preview lite' : ' · Preview live'
     }
     if (peerConnected && pose.reducedLoad && pose.state === 'ready') {
       diagnostics.textContent += ' · Lighter player scans'

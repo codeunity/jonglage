@@ -90,6 +90,7 @@ async fn four_feeds_reach_referee_without_rendering_and_dialogs_draw() {
     let (tx, rx) = tokio::sync::mpsc::channel(256);
     let ctx = egui::Context::default();
     let mut app = Dashboard::new(&ctx, server, rx, None);
+    assert!(app.focus);
     for i in 1..=4 {
         tx.try_send(NativeEvent::Peer {
             id: i.to_string(),
@@ -127,6 +128,7 @@ async fn four_feeds_reach_referee_without_rendering_and_dialogs_draw() {
     .unwrap();
     for dialog in [
         None,
+        Some(Dialog::Cameras),
         Some(Dialog::Pair),
         Some(Dialog::Camera(1)),
         Some(Dialog::Audio),

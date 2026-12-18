@@ -112,6 +112,7 @@ fn append_log(name: &str, data: &serde_json::Value) -> io::Result<()> {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Dialog {
+    Cameras,
     Pair,
     Audio,
     History,
@@ -164,6 +165,9 @@ impl Dashboard {
             settings.clone(),
             sound.clone(),
         );
+        let assets = Assets::new(ctx);
+        let mut replay = Replay::default();
+        replay.set_forest(assets.forest.id());
         Self {
             server,
             worker,
@@ -174,12 +178,12 @@ impl Dashboard {
             devices: vec![],
             speakers: vec![],
             feeds: BTreeMap::new(),
-            replay: Replay::default(),
-            assets: Assets::new(ctx),
+            replay,
+            assets,
             dialog: None,
             qr: None,
             message: None,
-            focus: false,
+            focus: true,
         }
     }
 
@@ -345,6 +349,11 @@ impl Dashboard {
 }
 
 impl eframe::App for Dashboard {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let Some(gl) = gl {
+            self.replay.release_gl(gl);
+        }
+    }
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.render(ctx);
     }
@@ -356,6 +365,7 @@ pub fn run(
     error: Option<String>,
 ) -> crate::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
+        .with_fullscreen(true)
         .with_inner_size([1250., 810.])
         .with_min_inner_size([880., 590.]);
     if let Some(icon) = theme::window_icon() {
@@ -368,7 +378,13 @@ pub fn run(
     eframe::run_native(
         "Jonglage",
         options,
-        Box::new(move |cc| Ok(Box::new(Dashboard::new(&cc.egui_ctx, server, rx, error)))),
+        Box::new(move |cc| {
+            let mut app = Dashboard::new(&cc.egui_ctx, server, rx, error);
+            if let Some(gl) = cc.gl.as_deref() {
+                app.replay.initialize_gl(gl);
+            }
+            Ok(Box::new(app))
+        }),
     )?;
     Ok(())
 }

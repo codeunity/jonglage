@@ -1,9 +1,14 @@
 //! Camera-local depth estimates for review only. The scorer sees the original
 //! observations. Combined views are used only when saved with a calibration.
-use crate::packets::{Ball, Observation, Player, Stamp};
+use crate::packets::{Appearance, Ball, Observation, Player, Stamp};
+mod ball_shader;
+mod office;
+mod people;
+mod stage;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use eframe::egui::{self, Align2, Color32, FontId, Painter, Pos2, Rect, Sense, Ui, vec2};
+use eframe::egui::{self, Color32, Sense, Ui, vec2};
 use serde::Deserialize;
+use stage::{Graphics, LiveView, Orbit, RoomPose, Stage};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     fs,
@@ -27,6 +32,8 @@ struct Skeleton {
     faded: bool,
     #[serde(skip)]
     color: Option<Color32>,
+    #[serde(default)]
+    appearance: Option<Appearance>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -56,6 +63,8 @@ struct Clip {
     rallies: Vec<Rally>,
     geometry: (u16, u16, u64),
     horizon: Option<f32>,
+    room: Option<RoomPose>,
+    pose_lag: Option<f64>,
     depth: Option<(f64, f32)>,
 }
 
@@ -70,6 +79,7 @@ impl Clip {
         if geometry != self.geometry {
             *self = Self {
                 geometry,
+                room: self.room,
                 name: std::mem::take(&mut self.name),
                 ..Self::default()
             };
@@ -80,6 +90,13 @@ impl Clip {
             Observation::Pose { players, .. } => {
                 if self.poses.back().is_some_and(|(last, _)| *last >= t) {
                     return;
+                }
+                if let Some(frame) = self.frames.back().filter(|_| !players.is_empty()) {
+                    let lag = (frame.t - t).clamp(0., 550.);
+                    self.pose_lag = Some(
+                        self.pose_lag
+                            .map_or(lag, |previous| previous * 0.85 + lag * 0.15),
+                    );
                 }
                 let poses = players
                     .iter()
@@ -171,6 +188,7 @@ impl Clip {
             k,
             faded: false,
             color,
+            appearance: p.appearance.clone(),
         })
     }
 
@@ -227,6 +245,8 @@ pub struct Replay {
     time: f64,
     last: f64,
     orbit: Orbit,
+    view: LiveView,
+    graphics: Graphics,
 }
 
 impl Default for Replay {
@@ -246,6 +266,8 @@ impl Default for Replay {
             time: 0.,
             last: 0.,
             orbit: Orbit::default(),
+            view: LiveView::default(),
+            graphics: Graphics::default(),
         }
     }
 }
@@ -271,6 +293,7 @@ impl Replay {
             .entry(id)
             .or_insert_with(|| Clip {
                 name: format!("Live · {name}"),
+                room: (id == 0).then(RoomPose::default),
                 ..Clip::default()
             })
             .observe(stamp, obs, true);
@@ -422,6 +445,7 @@ impl Replay {
                     zoom: 0.68,
                 };
             }
+            ui.checkbox(&mut self.graphics.office, "Office");
             if ui.button("Reset view").clicked() {
                 self.orbit = Orbit::default();
             }
@@ -446,7 +470,7 @@ impl Replay {
         let dt = (now - self.last).clamp(0., 125.);
         self.last = now;
         if self.follow {
-            self.time = (end - 135.).max(start);
+            self.time = c.display_time(now).clamp(start, end);
         } else if self.playing {
             self.time += dt * self.rate;
             if self.time >= end {
@@ -562,7 +586,10 @@ impl Replay {
             .frames
             .partition_point(|f| f.t <= self.time)
             .saturating_sub(1);
-        self.orbit.draw(ui, c, i);
+        let (rect, _) =
+            ui.allocate_exact_size(ui.available_size().max(vec2(180., 150.)), Sense::hover());
+        self.orbit
+            .draw(ui, rect, Some((c, i, self.time)), &self.graphics);
         if self.follow {
             self.frozen = None;
         } else if live && self.frozen.is_none() {
@@ -583,6 +610,31 @@ fn shirt([r, g, b]: [u8; 3]) -> Color32 {
     Color32::from_rgb(r.max(75), g.max(90), b.max(105))
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Outfits {
+    Series(Vec<Look>),
+    Fixed(Appearance),
+}
+#[derive(Deserialize)]
+struct Look {
+    from: f64,
+    #[serde(flatten)]
+    kit: Appearance,
+}
+impl Outfits {
+    fn at(&self, t: f64) -> Option<&Appearance> {
+        match self {
+            Self::Fixed(a) => Some(a),
+            Self::Series(s) => s
+                .iter()
+                .rev()
+                .find(|look| look.from <= t)
+                .map(|look| &look.kit),
+        }
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Saved {
@@ -591,10 +643,13 @@ struct Saved {
     angles: Vec<Saved>,
     archive: Vec<Saved>,
     combined: Option<Box<Saved>>,
+    #[serde(rename = "roomPose")]
+    room: Option<RoomPose>,
+    outfits: HashMap<String, Outfits>,
 }
 
 impl Saved {
-    fn add(self, clips: &mut Vec<Clip>) {
+    fn add(mut self, clips: &mut Vec<Clip>) {
         if let Some(combined) = self.combined {
             combined.add(clips);
         }
@@ -602,7 +657,23 @@ impl Saved {
             && self.frames.iter().all(|f| f.t.is_finite())
             && self.frames.iter().is_sorted_by(|a, b| a.t <= b.t)
         {
+            for frame in &mut self.frames {
+                for person in &mut frame.players {
+                    if person.appearance.is_none() && !self.outfits.is_empty() {
+                        person.appearance = self
+                            .outfits
+                            .get(&person.id.to_string())
+                            .and_then(|a| a.at(frame.t))
+                            .cloned();
+                    }
+                }
+            }
+            let phone = self.name.to_lowercase().contains("phone");
             clips.push(Clip {
+                room: self
+                    .room
+                    .filter(RoomPose::valid)
+                    .or_else(|| (!phone).then(RoomPose::default)),
                 name: self.name,
                 frames: self.frames,
                 ..Clip::default()
@@ -739,6 +810,7 @@ fn read_log(reader: impl Read) -> Result<Vec<Clip>, Box<dyn std::error::Error>> 
                 tracks.insert(*camera, (stamp, key));
                 clips.push(Clip {
                     name: format!("Recording · {name} · {}", key + 1),
+                    room: (name.eq_ignore_ascii_case("laptop")).then(RoomPose::default),
                     ..Clip::default()
                 });
                 continue;
@@ -815,6 +887,7 @@ fn read_four(html: &str) -> Result<Vec<Clip>, String> {
         let mut clip = Clip {
             name: format!("Four cameras · Session {}", n + 1),
             rallies: take.rallies,
+            room: Some(RoomPose::default()),
             ..Clip::default()
         };
         let mut prev = HashMap::<i64, [[i32; 3]; 17]>::new();
@@ -858,13 +931,28 @@ fn read_four(html: &str) -> Result<Vec<Clip>, String> {
                 let faded = get()? < 0;
                 get()?; // Last seen offset.
                 if get()? != 0 {
-                    let rgb = [get()?, get()?, get()?];
-                    if rgb.iter().all(|v| (0..=255).contains(v)) {
-                        colors.insert(id, shirt(rgb.map(|v| v as u8)));
-                    }
-                    for _ in 0..9 {
-                        get()?;
-                    }
+                    let mut rgb = || -> Result<Option<[u8; 3]>, String> {
+                        let c = [get()?, get()?, get()?];
+                        Ok(c.iter()
+                            .all(|v| (0..=255).contains(v))
+                            .then(|| c.map(|v| v as u8)))
+                    };
+                    let (shirt, pants, shoes) = (rgb()?, rgb()?, rgb()?);
+                    let build = get()? as f64 / 100.;
+                    let height = get()? as f64 / 100.;
+                    let flags = get()?;
+                    colors.insert(
+                        id,
+                        Appearance {
+                            shirt,
+                            pants,
+                            shoes,
+                            build: (0.82..=1.2).contains(&build).then_some(build),
+                            height: (0.9..=1.1).contains(&height).then_some(height),
+                            long_pants: Some(flags & 1 != 0),
+                            long_sleeves: Some(flags & 2 != 0),
+                        },
+                    );
                 }
                 let mask = get()?;
                 let coords = prev.entry(id).or_default();
@@ -882,7 +970,8 @@ fn read_four(html: &str) -> Result<Vec<Clip>, String> {
                     id,
                     k,
                     faded,
-                    color: colors.get(&id).copied(),
+                    color: colors.get(&id).and_then(|a| a.shirt).map(shirt),
+                    appearance: colors.get(&id).cloned(),
                 });
             }
             clip.frames.push_back(f);
@@ -893,249 +982,6 @@ fn read_four(html: &str) -> Result<Vec<Clip>, String> {
         return Err("Unexpected replay length".into());
     }
     Ok(clips)
-}
-
-struct Orbit {
-    yaw: f32,
-    pitch: f32,
-    zoom: f32,
-}
-
-impl Default for Orbit {
-    fn default() -> Self {
-        Self {
-            yaw: 0.33,
-            pitch: 0.29,
-            zoom: 1.,
-        }
-    }
-}
-
-struct Stage<'a> {
-    painter: Painter,
-    rect: Rect,
-    view: &'a Orbit,
-}
-
-impl Orbit {
-    fn draw(&mut self, ui: &mut Ui, clip: &Clip, index: usize) {
-        let size = ui.available_size().max(vec2(180., 150.));
-        let (rect, response) = ui.allocate_exact_size(size, Sense::drag());
-        let drag = response.drag_delta();
-        self.yaw += drag.x * 0.009;
-        self.pitch = (self.pitch + drag.y * 0.007).clamp(0.03, 1.56);
-        if response.hovered() {
-            self.zoom =
-                (self.zoom * ui.input(|i| (i.smooth_scroll_delta.y * 0.003).exp())).clamp(0.45, 3.);
-        }
-        let stage = Stage {
-            painter: ui.painter_at(rect),
-            rect,
-            view: self,
-        };
-        stage.render(clip, index);
-    }
-}
-
-impl Stage<'_> {
-    fn screen(&self, [x, y, z]: Xyz) -> (Pos2, f32, f32) {
-        let (sy, cy) = self.view.yaw.sin_cos();
-        let (sp, cp) = self.view.pitch.sin_cos();
-        let (z, y) = (z - 3.6, y - 1.);
-        let forward = x * sy + z * cy;
-        let depth = forward * cp - y * sp;
-        let scale = self.rect.width().min(self.rect.height() * 2.) / 8.5 * self.view.zoom * 12.
-            / (12. + depth).max(4.);
-        let p = self.rect.center() + vec2(x * cy - z * sy, -(y * cp + forward * sp)) * scale;
-        (p, scale, depth)
-    }
-
-    fn line(&self, a: Xyz, b: Xyz, width: f32, color: Color32) {
-        self.painter
-            .line_segment([self.screen(a).0, self.screen(b).0], (width, color));
-    }
-
-    fn render(&self, clip: &Clip, index: usize) {
-        let p = &self.painter;
-        p.rect_filled(self.rect, 9, Color32::from_rgb(12, 26, 38));
-        let grid = Color32::from_rgb(37, 61, 75);
-        for i in -6..=6 {
-            self.line([i as f32, 0., 0.], [i as f32, 0., 10.], 1., grid);
-        }
-        for i in 0..=10 {
-            self.line([-6., 0., i as f32], [6., 0., i as f32], 1., grid);
-        }
-        self.line(
-            [-1., 0., 0.],
-            [1., 0., 0.],
-            2.,
-            Color32::from_rgb(64, 134, 144),
-        );
-        let f = &clip.frames[index];
-        let mut people: Vec<_> = clip
-            .players(index)
-            .iter()
-            .filter_map(|s| {
-                let pos =
-                    s.k.get(23)
-                        .copied()
-                        .flatten()
-                        .or_else(|| s.k.iter().flatten().next().copied())?;
-                Some((self.screen(pos).2, s))
-            })
-            .collect();
-        people.sort_by(|a, b| b.0.total_cmp(&a.0));
-        for (_, person) in &people {
-            self.person(person);
-        }
-        let amber = Color32::from_rgb(255, 168, 62);
-        for i in (1..=index).rev().take(120) {
-            let (a, b) = (&clip.frames[i - 1], &clip.frames[i]);
-            let age = (f.t - a.t) as f32;
-            if age > 850. || b.cut || b.t - a.t > 175. {
-                break;
-            }
-            if let (Some([x, y, z, _]), Some([u, v, w, _])) = (a.ball, b.ball) {
-                let fade = (1. - age / 850.).clamp(0., 1.);
-                self.line(
-                    [x, y, z],
-                    [u, v, w],
-                    1. + fade * 2.,
-                    amber.gamma_multiply(fade * 0.9),
-                );
-            }
-        }
-        if let Some([x, y, z, _]) = f.ball {
-            let (center, scale, _) = self.screen([x, y, z]);
-            let r = (scale * 0.082).max(4.);
-            let shadow = self.screen([x, 0., z]).0;
-            p.circle_filled(shadow, r * 1.1, Color32::from_black_alpha(85));
-            p.line_segment([center, shadow], (1., amber.gamma_multiply(0.34)));
-            if f.ball_estimated {
-                p.circle_stroke(center, r, (2., amber));
-            } else {
-                p.circle_filled(center, r + 1.5, Color32::from_rgb(101, 58, 27));
-                p.circle_filled(center, r, amber);
-                p.circle_filled(
-                    center - vec2(r * 0.3, r * 0.3),
-                    r * 0.34,
-                    Color32::from_rgb(255, 231, 173),
-                );
-            }
-        }
-        let status = if f.ball.is_none() {
-            "Ball out of view"
-        } else if f.ball_estimated {
-            "Predicted ball"
-        } else {
-            "Ball tracked"
-        };
-        let fg = Color32::from_rgb(201, 223, 236);
-        let pad = vec2(13., 12.);
-        p.text(
-            self.rect.left_top() + pad,
-            Align2::LEFT_TOP,
-            format!("{} players  ·  {status}", people.len()),
-            FontId::proportional(14.),
-            fg,
-        );
-        if let Some(r) = clip
-            .rallies
-            .iter()
-            .find(|r| (r.start..=r.stop).contains(&f.t))
-        {
-            p.text(
-                self.rect.right_top() + vec2(-13., 12.),
-                Align2::RIGHT_TOP,
-                format!("{} touches", r.points.partition_point(|t| *t <= f.t)),
-                FontId::proportional(17.),
-                amber,
-            );
-        }
-        p.text(
-            self.rect.left_bottom() + vec2(13., -11.),
-            Align2::LEFT_BOTTOM,
-            "Estimated 3D  ·  Drag to orbit  ·  Scroll to zoom",
-            FontId::proportional(12.),
-            fg,
-        );
-    }
-
-    fn person(&self, s: &Skeleton) {
-        let palette = [
-            Color32::from_rgb(90, 198, 233),
-            Color32::from_rgb(95, 222, 171),
-            Color32::from_rgb(205, 160, 249),
-            Color32::from_rgb(245, 124, 122),
-        ];
-        let tint = s.color.unwrap_or(palette[s.id.unsigned_abs() as usize % 4]);
-        let fade = if s.faded { 0.52 } else { 1. };
-        let joint = |i: usize| s.k.get(i).copied().flatten();
-        let draw = |a: Xyz, b: Xyz, r: f32, c: Color32| {
-            let (a, sa, _) = self.screen(a);
-            let (b, sb, _) = self.screen(b);
-            let width = ((sa + sb) * r).max(1.5);
-            let color = c.gamma_multiply(fade);
-            self.painter.line_segment([a, b], (width, color));
-            for p in [a, b] {
-                self.painter.circle_filled(p, width * 0.5, color);
-            }
-        };
-        let middle = |i: usize| {
-            let (a, b) = (joint(i)?, joint(i + 1)?);
-            Some(std::array::from_fn(|j| (a[j] + b[j]) * 0.5))
-        };
-        if let (Some(hips), Some(shoulders)) = (middle(23), middle(11)) {
-            let mut center = hips;
-            center[1] = 0.;
-            let (pos, k, _) = self.screen(center);
-            self.painter
-                .circle_filled(pos, 0.22 * k, Color32::from_black_alpha(62));
-            draw(hips, shoulders, 0.116, tint.gamma_multiply(0.74));
-            if let Some(head) = joint(0) {
-                draw(shoulders, head, 0.04, tint);
-            }
-        }
-        for (u, v, r) in [
-            (23, 25, 0.052),
-            (25, 27, 0.038),
-            (27, 31, 0.037),
-            (11, 23, 0.032),
-            (11, 13, 0.04),
-            (13, 15, 0.031),
-            (15, 19, 0.026),
-        ] {
-            for side in [0, 1] {
-                if let (Some(a), Some(b)) = (joint(u + side), joint(v + side)) {
-                    let c = if u == 27 {
-                        Color32::from_rgb(222, 235, 240)
-                    } else if side == 0 {
-                        tint
-                    } else {
-                        tint.gamma_multiply(0.8)
-                    };
-                    draw(a, b, r, c);
-                }
-            }
-        }
-        for i in [11, 23] {
-            if let (Some(a), Some(b)) = (joint(i), joint(i + 1)) {
-                draw(a, b, 0.046, tint);
-            }
-        }
-        if let Some(head) = joint(0) {
-            let (pos, k, _) = self.screen(head);
-            self.painter
-                .circle_filled(pos, 0.109 * k, tint.gamma_multiply(fade));
-            self.painter.text(
-                pos - vec2(0., 0.15 * k + 2.),
-                Align2::CENTER_BOTTOM,
-                format!("#{}", s.id),
-                FontId::monospace(11.),
-                Color32::from_gray(215).gamma_multiply(fade),
-            );
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1247,5 +1093,24 @@ mod tests {
             ["Combined", "Laptop", "Other"]
         );
         assert!(read_four("const sessions=[]").is_err());
+    }
+
+    #[test]
+    fn archived_phone_uses_room_pose_and_clothes_from_the_selected_time() {
+        let saved: Saved = serde_json::from_str(
+            r#"{
+          "name":"Phone 2","roomPose":{"x":1.2,"yaw":0.45,"z":2.5,"scale":0.91},
+          "frames":[{"t":5,"players":[{"id":2,"k":[]}]},{"t":20,"players":[{"id":2,"k":[]}]}],
+          "outfits":{"2":[{"from":0,"pants":[90,110,30]},{"from":12,"longPants":true}]}
+        }"#,
+        )
+        .unwrap();
+        let mut clips = vec![];
+        saved.add(&mut clips);
+        assert_eq!(clips[0].room.unwrap().scale, 0.91);
+        let outfit = |i: usize| clips[0].frames[i].players[0].appearance.as_ref().unwrap();
+        assert_eq!(outfit(0).pants, Some([90, 110, 30]));
+        assert_eq!(outfit(1).long_pants, Some(true));
+        assert!(outfit(1).pants.is_none());
     }
 }

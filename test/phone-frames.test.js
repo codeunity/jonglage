@@ -1,6 +1,32 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { cameraFrames } from '../public/phone-frames.js'
+import { cameraFrames, PhoneWorkload } from '../public/phone-frames.js'
+
+test('slow detector or poses temporarily reduce optional work, keeping recording detail', () => {
+  for (const [frameMs, pose] of [[28, {ms:140}], [11, {ms:248}], [10, {lateResults:1}]]) {
+    const work = new PhoneWorkload()
+    assert.deepEqual(work.preview(10,false,false),{lite:false,fps:8})
+    work.observe(100,frameMs,pose)
+    assert.deepEqual(work.preview(100,false,false),{lite:true,fps:5})
+    assert.deepEqual(work.preview(100,true,false),{lite:false,fps:8})
+    work.observe(140,12,{ms:110})
+    assert.deepEqual(work.preview(2500,false,false),{lite:true,fps:5})
+    assert.deepEqual(work.preview(3200,false,false),{lite:false,fps:8})
+    assert.deepEqual(work.preview(3200,true,false),{lite:false,fps:14})
+    assert.deepEqual(work.preview(3200,true,true),{lite:true,fps:5})
+  }
+})
+
+test('spread advisory checks across frames while allowing repeated obstruction evidence', () => {
+  const work = new PhoneWorkload()
+  work.observe(0,20,{})
+  assert.ok(work.checkDue(0,false))
+  assert.equal(work.checkDue(600,false), false)
+  assert.equal(work.checkDue(1200,true), false)
+  assert.ok(work.checkDue(1233,false))
+  assert.ok(work.checkDue(2600,true))
+  assert.ok(work.checkDue(3200,false))
+})
 
 function fixture(t,{processor=true,videoCallback=true}={}) {
   const restore = []

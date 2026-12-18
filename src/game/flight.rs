@@ -6,6 +6,88 @@ use super::{Sample, View};
 const GRAVITY: f64 = 0.00014;
 
 impl View {
+    // A weak camera can switch between two blue targets at the top
+    // of a pass. Another camera following the same flight continuously
+    // across the candidate provides a strong negative witness.
+    pub(super) fn passing_over(&self, moment: f64) -> bool {
+        let Some(mid) = self.point(moment, 50.) else {
+            return false;
+        };
+        if mid.y > 0.40 {
+            return false;
+        }
+        let arc = self.path.iter().filter(|p| (p.t - moment).abs() <= 180.);
+        let Some(a) = arc.clone().next() else {
+            return false;
+        };
+        let Some(b) = arc.clone().next_back() else {
+            return false;
+        };
+        let sign = (b.x - a.x).signum();
+        if moment - a.t < 100.
+            || b.t - moment < 100.
+            || (mid.x - a.x) * sign < 1.5 * mid.r
+            || (b.x - mid.x) * sign < 1.5 * mid.r
+        {
+            return false;
+        }
+        let fraction = |t: f64| (t - a.t) / (b.t - a.t);
+        let chord = |t: f64| a.y + fraction(t) * (b.y - a.y);
+        if chord(mid.t) - mid.y < 0.5 * mid.r {
+            return false;
+        }
+        let mut last = *a;
+        let mut samples = 0;
+        for &p in arc {
+            if !last.connects(p)
+                || (p.x - last.x) * sign < -0.3 * mid.r
+                || (p.x - a.x - fraction(p.t) * (b.x - a.x)).abs() > 1.5 * mid.r
+                || p.y > chord(p.t) + 0.4 * mid.r
+                || p.r.min(mid.r) < 0.6 * p.r.max(mid.r)
+            {
+                return false;
+            }
+            samples += 1;
+            last = p;
+        }
+        samples >= 5
+    }
+
+    // A pass toward the camera can span only a few radii in x.
+    // Require a coherent change in apparent depth over the whole flight:
+    // one truncated or blurred detection next to a shoe is insufficient.
+    pub(super) fn depth_pass(&self, a: Sample, b: Sample) -> bool {
+        let span = b.t - a.t;
+        if !(450.0..=1500.).contains(&span)
+            || a.r.min(b.r) > 0.65 * a.r.max(b.r)
+            || (a.x - b.x).abs() < 4. * a.r.max(b.r)
+        {
+            return false;
+        }
+        let mut last = a;
+        let mut bands: [Vec<f64>; 3] = Default::default();
+        for &p in self.path.iter().filter(|p| p.t >= a.t && p.t <= b.t) {
+            if !last.connects(p) {
+                return false;
+            }
+            let bin = (((p.t - a.t) / span * 3.) as usize).min(2);
+            bands[bin].push(p.r);
+            last = p;
+        }
+        if bands.iter().any(|v| v.len() < 3) {
+            return false;
+        }
+        let [first, mid, end] = bands.map(|mut v| {
+            let at = v.len() / 2;
+            *v.select_nth_unstable_by(at, f64::total_cmp).1
+        });
+        let (small, large) = (first.min(end), first.max(end));
+        small < 0.66 * large
+            && mid > small * 1.1
+            && mid < large * 0.9
+            && (a.r - b.r) * (first - end) > 0.
+    }
+
     pub(super) fn recovered_turn(&self, now: Sample) -> Option<f64> {
         let n = self.path.len();
         if n < 5 || self.poses.is_empty() {
@@ -159,6 +241,48 @@ mod tests {
 
     fn at(t: f64, x: f64, y: f64) -> Sample {
         Sample { t, x, y, r: 0.02 }
+    }
+
+    #[test]
+    fn interrupted_or_stationary_tracks_cannot_veto_a_turn() {
+        let mut v = View::default();
+        for i in -4..=4 {
+            let dt = f64::from(i) * 40.;
+            v.path
+                .push_back(at(500. + dt, 0.5 + 0.0007 * dt, 0.2 + 0.000002 * dt * dt));
+        }
+        assert!(v.passing_over(500.));
+        v.path[4].y = 0.37;
+        assert!(!v.passing_over(500.));
+        v.path[4].y = 0.2;
+        v.path[4].x = 0.65;
+        assert!(!v.passing_over(500.));
+        for p in &mut v.path {
+            p.x = 0.2;
+        }
+        assert!(!v.passing_over(500.));
+    }
+
+    #[test]
+    fn depth_requires_a_sustained_scale_change_in_a_connected_flight() {
+        let mut v = View::default();
+        for i in 0..=18 {
+            let t = f64::from(i) * 50.;
+            v.path.push_back(Sample {
+                r: 0.018 + t * 0.000025,
+                ..at(t, 0.3 + 0.00025 * t, 0.52)
+            });
+        }
+        let (a, b) = (v.path[0], v.path[18]);
+        assert!(v.depth_pass(a, b));
+        let mut gap = v.path.clone();
+        gap.drain(6..12);
+        for p in v.path.iter_mut().take(18) {
+            p.r = a.r;
+        }
+        assert!(!v.depth_pass(a, b), "one blurred endpoint is insufficient");
+        v.path = gap;
+        assert!(!v.depth_pass(a, b), "never infer depth through a long gap");
     }
 
     fn view(t: f64) -> View {

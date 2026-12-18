@@ -12,6 +12,7 @@ impl Dashboard {
             return;
         };
         let (icon, title, width): (&str, &str, f32) = match dialog {
+            Dialog::Cameras => ("video", "Camera setup", 634.),
             Dialog::Pair => ("smartphone", "Add phone camera", 394.),
             Dialog::Help => ("circle-help", "How to play", 456.),
             Dialog::History => ("history", "Rounds & decisions", 570.),
@@ -70,7 +71,11 @@ impl Dashboard {
                     "close",
                 );
             ui.add_space(5.);
-            if dialog == Dialog::Replay {
+            if dialog == Dialog::Cameras {
+                let (r, _) =
+                    ui.allocate_exact_size(vec2(width, height.min(630.)), egui::Sense::hover());
+                self.cameras(ui, r, now);
+            } else if dialog == Dialog::Replay {
                 ui.allocate_ui(vec2(width, height.min(740.)), |ui| {
                     ui.set_height(height.min(740.));
                     self.replay.show(ui, now);
@@ -86,12 +91,12 @@ impl Dashboard {
                         Dialog::Help => self.help(ui),
                         Dialog::History => self.history(ui),
                         Dialog::Camera(id) => self.camera_details(ui, id, now),
-                        Dialog::Replay => unreachable!(),
+                        Dialog::Replay | Dialog::Cameras => unreachable!(),
                     });
             }
             close
         });
-        if result.inner || result.should_close() {
+        if self.dialog == Some(dialog) && (result.inner || result.should_close()) {
             self.dialog = None;
         }
     }
@@ -221,11 +226,11 @@ impl Dashboard {
             ),
             (
                 "During play",
-                "Space pauses or resumes. M toggles sound. F11 expands the scoreboard. Select a camera for timing details.",
+                "Space pauses or resumes. M toggles sound. F11 switches fullscreen on or off. Select a camera for timing details.",
             ),
             (
                 "Review a session",
-                "Select the results below the score to see past decisions. Record saves video and tracking together. 3D view & replay also shows the last 30 seconds live.",
+                "Select the results below the score to see past decisions. Record saves video and tracking together. Replay also shows the last 30 seconds live.",
             ),
         ] {
             ui.label(egui::RichText::new(title).font(bold(17.)).color(WHITE));
