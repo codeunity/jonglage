@@ -6,7 +6,7 @@ use crate::{
     identity::{home, save},
     packets::{Command, Observation, Status},
     record::{
-        Recording,
+        Arrival, PreviewTiming, Recording, Start,
         microphone::{self, Mic},
     },
     relay::{self, NativeEvent},
@@ -36,6 +36,8 @@ mod dialogs;
 mod live;
 mod recording;
 mod room;
+mod sampling;
+mod teaching;
 #[cfg(test)]
 mod tests;
 pub(crate) mod theme;
@@ -137,6 +139,7 @@ enum Dialog {
     Audio,
     History,
     Replay,
+    Teaching,
     Camera(u32),
     Help,
 }
@@ -222,6 +225,7 @@ struct Dashboard {
     dialog: Option<Dialog>,
     qr: Option<egui::TextureHandle>,
     message: Option<String>,
+    teaching_message: Option<Result<String, String>>,
     phone_error: Option<String>,
     fullscreen: bool,
     first_frame: bool,
@@ -270,6 +274,7 @@ impl Dashboard {
             dialog: None,
             qr: None,
             message: None,
+            teaching_message: None,
             fullscreen: true,
             first_frame: true,
         }

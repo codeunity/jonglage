@@ -635,11 +635,14 @@ fn flight_can_outweigh_overlapping_players_but_one_weak_id_switch_cannot() {
             }
             game.last.insert(id, old);
         }
-        game.decide(Pending {
-            time: 1900.,
-            votes: game.views.keys().map(|&id| (id, 1900.)).collect(),
-            upper: false,
-        });
+        game.decide(
+            Pending {
+                time: 1900.,
+                votes: game.views.keys().map(|&id| (id, 1900.)).collect(),
+                upper: false,
+            },
+            2240.,
+        );
         game.calls[0]
     };
     let pass = trial(&[0.4, 0.3, 0.01], false);

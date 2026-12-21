@@ -131,7 +131,11 @@ impl Dashboard {
             .enabled(ready)
             .button(ui, &self.assets, "start-recording")
         {
-            match Recording::start(now, self.settings.team, self.board.score, mic) {
+            let initial = {
+                let live = self.worker.live.lock().unwrap();
+                Start::from_game(now, &live.game)
+            };
+            match Recording::start(initial, mic) {
                 Ok(rec) => self.worker.live.lock().unwrap().start_recording(rec, now),
                 Err(err) => self.message = Some(err),
             }

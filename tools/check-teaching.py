@@ -41,8 +41,14 @@ def check(revision, names):
             raise SystemExit("Unexpected file in teaching patch. Review the allowlist before publishing.")
         data = git("show", f"{revision}:{name}")
         mode = (git("ls-tree", revision, "--", name) if revision else git("ls-files", "-s", "--", name))
+        # Existing public referee tests contain inline JSONL examples. Scan all
+        # added lines of each commit while checking the entire blob's type.
+        pair = [revision + "^", revision] if revision else ["--cached", "HEAD"]
+        diff = git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--text",
+                   "--unified=0", *pair, "--", name)
+        additions = b"\n".join(line[1:] for line in diff.splitlines() if line.startswith(b"+"))
         if (not mode.startswith(b"100644 ") or b"\0" in data or len(data) > 512_000
-                or PRIVATE.search(data)):
+                or PRIVATE.search(additions)):
             raise SystemExit(f"Review flagged source or file type in {name}")
         data.decode("utf-8")
         count += 1

@@ -10,9 +10,11 @@ pub(super) struct Pixels {
     pub(super) size: [usize; 2],
     pub(super) rgba: Arc<Vec<u8>>,
     pub(super) mark: Marker,
+    pub(super) timing: Option<PreviewTiming>,
 }
 fn decode(image: axum::body::Bytes) -> Option<Pixels> {
-    let mark = relay::preview_stamp(&image).and_then(|_| {
+    let stamp = relay::preview_stamp(&image);
+    let mark = stamp.and_then(|_| {
         let get = |i: usize| u16::from_be_bytes([image[i], image[i + 1]]) as f32 / 65535.;
         (get(26) > 0.).then(|| [get(22), get(24), get(26)])
     });
@@ -28,6 +30,11 @@ fn decode(image: axum::body::Bytes) -> Option<Pixels> {
         size: [buf.width() as usize, buf.height() as usize],
         rgba: Arc::new(buf.into_raw()),
         mark,
+        timing: stamp.map(|(epoch, captured_at)| PreviewTiming {
+            epoch: epoch.into(),
+            captured_at,
+            ready_at: now_ms(),
+        }),
     })
 }
 
@@ -43,6 +50,7 @@ pub(super) struct Timing {
     pub before_send: Option<f64>,
     pub transit: Option<f64>,
     pub exposure_stamp: Option<bool>,
+    pub preview: Option<PreviewTiming>,
     pub poses: Option<f64>,
     pub pose_fps: f64,
     pub p95: Option<u16>,
@@ -280,6 +288,7 @@ pub(super) struct Snapshot {
     pub recording: Option<f64>,
     pub microphone: Mic,
     pub tracking: bool,
+    pub samples: sampling::Report,
     pub saving: bool,
     pub recording_error: Option<String>,
     pub loss_remaining: Option<f64>,
@@ -306,7 +315,7 @@ struct Tracking {
 }
 
 impl Tracking {
-    fn start_if_needed(&mut self, now: f64, team: bool, score: u32) {
+    fn start_if_needed(&mut self, now: f64, game: &Game) {
         if self.failed {
             return;
         }
@@ -315,7 +324,7 @@ impl Tracking {
         }
         if self.current.is_none() {
             self.since = now;
-            self.current = Some(Recording::tracking(now, team, score));
+            self.current = Some(Recording::tracking(Start::from_game(now, game)));
         }
     }
 
@@ -355,6 +364,7 @@ pub(super) struct Live {
     pub capture: Option<Capture>,
     pub epoch: Arc<AtomicU64>,
     pub game: Game,
+    sampling: sampling::Sampling,
     pub settings: Settings,
     pub sound: Arc<Sound>,
     pub log: VecDeque<Call>,
@@ -408,6 +418,7 @@ fn archive(rx: mpsc::Receiver<LogItem>, errors: mpsc::Sender<String>) {
 /// exit flushes pending round changes before the process disappears.
 pub(super) struct Worker {
     pub live: Shared,
+    pub model: String,
     task: tokio::task::JoinHandle<()>,
     writer: Option<thread::JoinHandle<()>>,
     pub errors: mpsc::Receiver<String>,
@@ -423,6 +434,7 @@ impl Worker {
         let mut game = Game::default();
         game.team = settings.team;
         game.history = read("rounds.json");
+        let model = game.load_personal();
         let (log_tx, log_rx) = mpsc::sync_channel(256);
         let (errors_tx, errors) = mpsc::channel();
         let writer = Some(thread::spawn(move || archive(log_rx, errors_tx)));
@@ -435,6 +447,7 @@ impl Worker {
             ctx,
             relay,
             game,
+            sampling: sampling::Sampling::default(),
             settings,
             sound,
             epoch: Arc::new(AtomicU64::new(1)),
@@ -455,6 +468,7 @@ impl Worker {
         let task = tokio::spawn(pump(Arc::downgrade(&live), wake, rx));
         Self {
             live,
+            model,
             task,
             writer,
             errors,
@@ -464,7 +478,7 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         self.task.abort();
-        let (camera, saving, tracking) = {
+        let (camera, saving, tracking, samples) = {
             let mut s = self.live.lock().unwrap();
             s.stop_recording();
             // Disconnect even if a decode hasn't returned yet.
@@ -474,9 +488,11 @@ impl Drop for Worker {
                 s.capture.take(),
                 s.saving.take(),
                 std::mem::take(&mut s.tracking.pending),
+                std::mem::take(&mut s.sampling),
             )
         };
         drop(camera);
+        drop(samples);
         if let Some(handle) = saving {
             let _ = handle.join();
         }
@@ -516,6 +532,12 @@ async fn pump(state: Weak<Mutex<Live>>, wake: Arc<Notify>, mut rx: Receiver<Nati
             s.laptop();
             let now = now_ms();
             s.game.advance(now);
+            // Preserve batch boundaries and idle timer advances. The caller
+            // must drain shadow results even while logging is disabled.
+            let shadow = s.game.learning.take_shadow();
+            if let Some(rec) = s.recording.as_ref().or(s.tracking.current.as_ref()) {
+                rec.tick(now, shadow);
+            }
             let repaint = before != s.sources.len() || !s.game.calls.is_empty();
             s.calls(now);
             if now - s.last_report > 5000. {
@@ -616,8 +638,7 @@ impl Live {
             && self.recording.is_none()
             && matches!(data, Observation::Frame { .. } | Observation::Pose { .. })
         {
-            self.tracking
-                .start_if_needed(now, self.game.team, self.game.score);
+            self.tracking.start_if_needed(now, &self.game);
         }
         self.game.input(id, &data);
         source.observe(&data, arrival, now, &self.relay);
@@ -660,7 +681,17 @@ impl Live {
             .cloned();
         let name = &source.camera.name;
         if let Some(rec) = self.recording.as_ref().or(self.tracking.current.as_ref()) {
-            rec.observation(now, id, name, &data, lens.clone(), arrival);
+            rec.observation(
+                now,
+                id,
+                name,
+                &data,
+                lens.clone(),
+                Arrival {
+                    received_at: arrival,
+                    preview: camera.timing.preview,
+                },
+            );
         }
         if self.replay.len() >= 512 {
             self.replay.pop_front();
@@ -673,8 +704,15 @@ impl Live {
         };
         source.decoding = false;
         if let Some(p) = frame {
+            source.camera.timing.preview = p.timing.filter(|t| t.epoch == source.camera.epoch);
             if let Some(rec) = &self.recording {
-                rec.preview(id, p.size[0], p.size[1], p.rgba.clone());
+                rec.preview(
+                    id,
+                    p.size[0],
+                    p.size[1],
+                    p.rgba.clone(),
+                    p.timing.map(|t| t.captured_at),
+                );
             }
             source.preview = Some(p);
         }
@@ -683,13 +721,28 @@ impl Live {
         self.sources.remove(&id);
         self.game.remove(id);
         if let Some(rec) = self.recording.as_ref().or(self.tracking.current.as_ref()) {
-            rec.remove(id);
+            rec.remove(now_ms(), id);
         }
         if self.sources.is_empty() {
             self.tracking.stop();
         }
     }
+    pub fn set_sampling(&mut self, enabled: bool) {
+        let Some(camera) = &self.capture else { return };
+        if enabled {
+            if !camera.setup && self.sampling.start(sampling::directory(), now_ms()) {
+                camera.sampling(true);
+            }
+        } else {
+            camera.sampling(false);
+            self.sampling.stop();
+        }
+    }
+
     pub fn camera(&mut self, next: Option<Capture>) -> Option<Capture> {
+        // Consent is bound to this one live laptop camera. Calibration
+        // replaces it with an HD stream and must also end the session.
+        self.set_sampling(false);
         self.setup_still = None;
         self.remove(0);
         if let Some(c) = &next {
@@ -708,10 +761,18 @@ impl Live {
         std::mem::replace(&mut self.capture, next)
     }
     fn laptop(&mut self) {
-        while let Some((obs, arrived)) = self.capture.as_ref().and_then(Capture::try_recv) {
+        if self.sampling.poll()
+            && let Some(camera) = &self.capture
+        {
+            camera.sampling(false);
+        }
+        while let Some((obs, arrived, image)) = self.capture.as_ref().and_then(Capture::try_recv) {
+            if let Some(image) = image {
+                self.sampling.observe(&obs, image, arrived, now_ms());
+            }
             self.input(0, obs, arrived);
         }
-        if let Some(rgba) = self.capture.as_ref().and_then(Capture::preview) {
+        if let Some((stamp, rgba)) = self.capture.as_ref().and_then(Capture::preview) {
             if self.capture.as_ref().is_some_and(|c| c.setup) {
                 let now = now_ms();
                 self.setup_still = Some((now, rgba.clone()));
@@ -721,6 +782,7 @@ impl Live {
                         size: [1280, 720],
                         rgba,
                         mark: None,
+                        timing: None,
                     });
                 }
                 return;
@@ -732,6 +794,11 @@ impl Live {
                     size: [capture::WIDTH, capture::HEIGHT],
                     rgba,
                     mark,
+                    timing: Some(PreviewTiming {
+                        epoch: stamp.epoch,
+                        captured_at: stamp.captured_at,
+                        ready_at: now_ms(),
+                    }),
                 }),
             );
         }
@@ -752,6 +819,7 @@ impl Live {
                 "width": t.width, "height": t.height, "detectorEngine": t.engine,
                 "readbackMs": t.readback, "computeMs": compute,
                 "frameAgeMs": t.age.round(), "p95AgeMs": t.p95, "processorDelayMs": t.queued,
+                "previewAgeMs": t.preview.map(|p| (now - p.captured_at).max(0.).round()),
                 "controlRttMs": t.rtt, "sendAgeMs": t.before_send, "estimatedTransitMs": t.transit,
                 "captureTimeAvailable": t.exposure_stamp, "detectorMs": t.detect,
                 "poseMs": t.poses, "poseFps": t.pose_fps, "warning": c.warning(now),
@@ -816,6 +884,7 @@ impl Live {
                 .map(Recording::microphone)
                 .unwrap_or_default(),
             tracking: self.tracking.current.is_some(),
+            samples: self.sampling.report(),
             saving: self.saving.is_some(),
             recording_error: self.recording.as_ref().and_then(Recording::error),
             loss_remaining: self.game.loss_remaining(now),

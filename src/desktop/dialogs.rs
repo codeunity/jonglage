@@ -14,6 +14,7 @@ impl Dashboard {
             Dialog::History => ("history", "Rounds & decisions", 570.),
             Dialog::Audio => ("audio-lines", "Game sounds", 500.),
             Dialog::Replay => ("box", "Replay", 1380.),
+            Dialog::Teaching => ("chart-no-axes-column", "Teaching", 590.),
             Dialog::Camera(id) => (
                 "video",
                 self.board
@@ -66,6 +67,9 @@ impl Dashboard {
                     centered(header.right_center() - vec2(15., 0.), 34., 34.),
                     "close",
                 );
+            if replay {
+                self.teaching_button(ui, centered(header.right_center() - vec2(520., 0.), 122., 36.));
+            }
             if replay && Control::new("Calibrate room")
                 .size(14.)
                 .icon("box")
@@ -103,6 +107,7 @@ impl Dashboard {
                     .auto_shrink([false, true])
                     .show(ui, |ui| match dialog {
                         Dialog::Room => self.room_setup(ui, now),
+                        Dialog::Teaching => self.teaching(ui, now),
                         Dialog::Recording => self.record_session(ui, now),
                         Dialog::Pair => self.pair(ui, ctx, now),
                         Dialog::Audio => self.audio(ui, now),
@@ -446,6 +451,10 @@ impl Dashboard {
             stats.insert(3, ("On phone", ms(t.before_send)));
             stats.insert(4, ("Estimated transit", ms(t.transit)));
             stats.insert(5, ("Control RTT", ms(t.rtt)));
+            stats.push((
+                "Preview age",
+                ms(t.preview.map(|p| (now - p.captured_at).max(0.))),
+            ));
         }
         let width = (ui.available_width() - ui.spacing().item_spacing.x * 2.) / 3.;
         for row in stats.chunks(3) {

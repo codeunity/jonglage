@@ -101,12 +101,6 @@ impl Dashboard {
         let y = r.center().y;
         let x = r.left();
         self.assets.icon(p, "logo", pos2(x + 77., y), 154., WHITE);
-        p.vline(
-            x + 176.,
-            y - 13.0..=y + 13.,
-            Stroke::new(1_f32, white_overlay(55)),
-        );
-        p.text(pos2(x + 196., y), LEFT, "Jonglage", bold(22.), WHITE);
         let end = r.right();
         if Control::new("")
             .icon(if self.fullscreen {
@@ -174,6 +168,16 @@ impl Dashboard {
         } else {
             110.
         };
+        let teaching = centered(pos2(end - 212. - width - 216., y), 122., 40.);
+        if teaching.left() >= x + 312. {
+            p.vline(
+                x + 176.,
+                y - 13.0..=y + 13.,
+                Stroke::new(1_f32, white_overlay(55)),
+            );
+            p.text(pos2(x + 196., y), LEFT, "Jonglage", bold(22.), WHITE);
+        }
+        self.teaching_button(ui, teaching);
         let n = self
             .board
             .cameras

@@ -249,6 +249,79 @@ fn click(pos: Pos2, pressed: bool) -> Vec<egui::Event> {
 }
 
 #[tokio::test]
+async fn teaching_is_visible_at_minimum_width_and_opening_it_never_enables_capture() {
+    let server = site::State::laptop(4173, "test".into()).unwrap();
+    let (_tx, rx) = tokio::sync::mpsc::channel(10);
+    let ctx = egui::Context::default();
+    let mut app = Dashboard::new(&ctx, server, rx, None);
+    let screen = area(0., 0., 880., 590.);
+    let draw = |app: &mut Dashboard, events| {
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    if app.dialog != Some(Dialog::Replay) {
+                        app.page(ui, now_ms());
+                    }
+                });
+            app.dialogs(ctx, now_ms());
+        })
+    };
+    app.board.recording = Some(now_ms());
+    app.board.microphone = Mic::Live;
+    app.board.samples.remaining = Some(Duration::from_secs(30));
+    let active = draw(&mut app, vec![]);
+    let indicator = label(&active, "Samples on");
+    assert!(indicator.left() > 176.);
+    assert!(indicator.right() < label(&active, "Cameras").left());
+    app.dialog = Some(Dialog::Replay);
+    for _ in 0..3 {
+        draw(&mut app, vec![]);
+    }
+    let replay = draw(&mut app, vec![]);
+    let indicator = label(&replay, "Samples on");
+    assert!(indicator.left() > label(&replay, "Replay").right());
+    assert!(indicator.right() < label(&replay, "Calibrate room").left());
+    app.dialog = None;
+    app.board = Snapshot::default();
+    draw(&mut app, vec![]);
+    let dashboard = draw(&mut app, vec![]);
+    let open = label(&dashboard, "Teaching").center();
+    for pressed in [true, false] {
+        draw(&mut app, click(open, pressed));
+    }
+    assert!(app.dialog == Some(Dialog::Teaching));
+    for _ in 0..3 {
+        draw(&mut app, vec![]);
+    }
+    let panel = draw(&mut app, vec![]);
+    for item in [
+        "Allow image samples",
+        "Review",
+        "Pilot",
+        "Train",
+        "Models",
+        "Vision",
+        "Current referee",
+    ] {
+        assert!(screen.contains_rect(label(&panel, item)));
+    }
+    let consent = label(&panel, "Allow image samples").center();
+    // No laptop running. Clicking the disabled button cannot open one.
+    for pressed in [true, false] {
+        draw(&mut app, click(consent, pressed));
+    }
+    let mut live = app.worker.live.lock().unwrap();
+    assert!(live.capture.is_none());
+    assert!(live.snapshot(now_ms()).0.samples.remaining.is_none());
+}
+
+#[tokio::test]
 async fn laptop_start_stays_available_with_phones_and_cancel_ignores_late_results() {
     let server = site::State::laptop(4173, "test".into()).unwrap();
     let (_tx, rx) = tokio::sync::mpsc::channel(10);
@@ -505,6 +578,7 @@ async fn four_feeds_reach_referee_without_rendering_and_dialogs_draw() {
         Some(Dialog::Camera(1)),
         Some(Dialog::Audio),
         Some(Dialog::Recording),
+        Some(Dialog::Teaching),
         Some(Dialog::Replay),
         Some(Dialog::History),
         Some(Dialog::Help),

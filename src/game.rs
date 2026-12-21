@@ -721,6 +721,7 @@ struct Pending {
 }
 #[derive(Default)]
 pub struct Game {
+    pub learning: crate::learning::Learning,
     pub score: u32,
     pub history: Vec<u32>,
     pub team: bool,
@@ -957,7 +958,7 @@ impl Game {
         }
     }
 
-    fn decide(&mut self, group: Pending) {
+    fn decide(&mut self, group: Pending, now: f64) {
         let t = group.time;
         let n = group.votes.len();
         if self.last_time.is_some_and(|last| t <= last + MERGE) {
@@ -1263,12 +1264,76 @@ impl Game {
         // Conversely, a single weak change of player ID is inconclusive
         // if at least three cameras saw both turns in the same small area.
         let compact = stable_views >= 3 && longest < 4. && same == 0. && changed == 1.;
-        let unresolved = self.team
-            && self.score > 0
-            && self.last_time.is_some()
-            && (compact || (changed <= same && !measured_pass));
+        let eligible = self.team && self.score > 0 && self.last_time.is_some();
+        let mut unresolved = eligible && (compact || (changed <= same && !measured_pass));
+        let mut personalized = false;
+        if eligible && self.learning.enabled() {
+            let started = std::time::Instant::now();
+            let flag = |x: bool| f64::from(u8::from(x));
+            let mut x = [0.; crate::learning::N];
+            // Only observations already consumed at the live decision boundary.
+            x[..24].copy_from_slice(&[
+                n as f64,
+                same,
+                changed,
+                flag(clear_repeat),
+                pass_width,
+                tracked_passes as f64,
+                stable_views as f64,
+                longest,
+                wide as f64,
+                flag(beyond_reach),
+                flag(passed_in_depth),
+                flag(reliable),
+                flag(compact),
+                flag(kick),
+                flag(header.is_some()),
+                best.map_or(0., |c| c.distance),
+                flag(best.is_none()),
+                best.map_or(0., |c| (c.pose_time - t).abs()),
+                t - self.last_time.unwrap_or(t),
+                arcs.iter().map(|a| a.fall).fold(0., f64::max),
+                arcs.iter().map(|a| a.rise).fold(0., f64::max),
+                arcs.iter().map(|a| a.steps).max().unwrap_or(0) as f64,
+                flag(measured_pass),
+                flag(best.is_some_and(|c| c.part == "hand")),
+            ]);
+            // Short measured trajectory, in ball radii. No replay interpolation.
+            for (pair, offset) in x[24..]
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip([-180., -90., 90., 180.])
+            {
+                let mut count = 0.;
+                for id in group.votes.keys() {
+                    if let Some(p) = points.get(id)
+                        && let Some(q) = self.views[id].point(p.t + offset, 55.)
+                        && p.r > 0.
+                    {
+                        pair[0] += (q.x - p.x).abs() / p.r;
+                        pair[1] += (q.y - p.y) / p.r;
+                        count += 1.;
+                    }
+                }
+                if count > 0. {
+                    pair[0] /= count;
+                    pair[1] /= count;
+                }
+            }
+            let fresh = self
+                .views
+                .values()
+                .filter(|v| v.frame > 0. && (-180.0..=500.).contains(&(now - v.frame)))
+                .count();
+            let count = self.learning.count(t, fresh, !unresolved, x, started);
+            personalized = count == unresolved;
+            unresolved = !count;
+        }
         if unresolved {
-            if compact {
+            if personalized {
+                self.call(t, "unknown", "Personal model withheld pass", n, None);
+            } else if compact {
                 self.call(t, "repeat", "Same position across cameras", n, None);
             } else if same > 0. {
                 self.call(t, "repeat", "Same player", n, None);
@@ -1294,7 +1359,9 @@ impl Game {
             self.call(
                 t,
                 "count",
-                if measured_pass && changed <= same {
+                if personalized {
+                    "Personal model confirmed pass"
+                } else if measured_pass && changed <= same {
                     "Pass confirmed by ball flight"
                 } else {
                     best.map_or("Reversal", |c| {
@@ -1374,7 +1441,7 @@ impl Game {
         }
         while self.decision_due().is_some_and(|deadline| now >= deadline) {
             let group = self.pending.remove(0);
-            self.decide(group);
+            self.decide(group, now);
         }
         if self.score == 0 {
             return;
