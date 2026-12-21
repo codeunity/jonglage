@@ -135,6 +135,33 @@ pub(super) fn cloth(rgb: [u8; 3]) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
+// Shared by the painter and the GL fragment shader, in egui gamma space.
+// The light rotates with the office, independently of the viewer's orbit.
+pub(super) fn daylight(room_yaw: f32) -> [Xyz; 5] {
+    let (s, c) = room_yaw.sin_cos();
+    let [x, y, z] = unit([-0.68, 0.72, 0.15], UP);
+    [
+        [x * c + z * s, y, z * c - x * s],
+        [0.755, 0.74, 0.73],   // ambient
+        [0.075, 0.095, 0.115], // cool from above, warm from below
+        [0.25, 0.24, 0.225],   // diffuse window light
+        [0.054, 0.066, 0.079], // soft edge on dark fabrics
+    ]
+}
+
+fn shade(color: Color32, normal: Xyz, view: Xyz, light: &[Xyz; 5]) -> Color32 {
+    let [direction, ambient, sky, window, edge] = light;
+    let diffuse = (0.5 + 0.5 * dot(normal, *direction)).powi(2);
+    let rim = (1. - dot(normal, view).abs().min(1.)).powi(3);
+    let channel = |i: usize| {
+        let value = color[i] as f32;
+        let light = ambient[i] + normal[1] * sky[i] + diffuse * window[i];
+        let fill = edge[i] * (0.12 + 0.88 * diffuse + rim);
+        (value * light + (255. - value) * fill).round() as u8
+    };
+    Color32::from_rgb(channel(0), channel(1), channel(2))
+}
+
 // The displayed shoe runs from heel to toe, with a fixed instep length.
 // Keep planted soles level and allow either end to rise during a kick.
 struct Shoe {
@@ -193,26 +220,12 @@ struct Geometry<'a, 'v> {
     mesh: Mesh,
     faces: Vec<(f32, [u32; 4])>,
     view_dir: Xyz,
+    daylight: [Xyz; 5],
     labels: Labels,
     gpu: Option<&'a mut Surface>,
 }
 pub(super) type Labels = Vec<(Pos2, i64, bool)>;
 impl Geometry<'_, '_> {
-    fn shade(&self, color: Color32, normal: Xyz, faded: bool) -> Color32 {
-        // Warm window light and a cool edge light help distinguish dark
-        // clothing on the shaded side of the room and in profile.
-        let key = dot(normal, [-0.51, 0.77, -0.38]).max(0.);
-        let rim = (1. - dot(normal, self.view_dir).abs().min(1.)).powi(3);
-        let value = 0.69 + key * 0.42;
-        let [r, g, b, _] = color.to_array();
-        let c = Color32::from_rgb(
-            (value * r as f32 + key * 14. + rim * 8.) as u8,
-            (value * g as f32 + key * 12. + rim * 12.) as u8,
-            (value * b as f32 + key * 10. + rim * 18.) as u8,
-        );
-        if faded { c.gamma_multiply(0.46) } else { c }
-    }
-
     fn ring(
         &mut self,
         prev: Option<&Ring>,
@@ -248,8 +261,9 @@ impl Geometry<'_, '_> {
         let depth = CIRCLE.map(|(c, s)| {
             let (world, normal) = vertex(c, s);
             let (p, _, d) = self.stage.screen(world);
+            let ink = shade(color, normal, self.view_dir, &self.daylight);
             self.mesh
-                .colored_vertex(p, self.shade(color, normal, faded));
+                .colored_vertex(p, if faded { ink.gamma_multiply(0.46) } else { ink });
             d
         });
         if let Some(a) = prev {
@@ -424,19 +438,8 @@ impl Geometry<'_, '_> {
             gpu.shadow(center, radius, radius * 0.8, alpha);
             return;
         }
-        let [x, _, z] = center;
-        let base = self.mesh.vertices.len() as u32;
-        let p = self.stage.screen([x, 0., z]).0;
-        self.mesh
-            .colored_vertex(p, Color32::from_black_alpha((alpha * 255.) as u8));
-        for (c, s) in CIRCLE {
-            let point = self.stage.screen([x + c * radius, 0., z + s * radius]).0;
-            self.mesh.colored_vertex(point, Color32::TRANSPARENT);
-        }
-        for i in 0..12 {
-            self.mesh
-                .add_triangle(base, base + 1 + i, base + 1 + (i + 1) % 12);
-        }
+        self.stage
+            .contact(&mut self.mesh, center, radius, radius * 0.8, alpha);
     }
 
     fn player(&mut self, person: &Skeleton) -> bool {
@@ -513,7 +516,7 @@ impl Geometry<'_, '_> {
                 )
             },
         );
-        self.shadow(hips, 0.56 * build, if faded { 0.12 } else { 0.35 });
+        self.shadow(hips, 0.52 * build, if faded { 0.055 } else { 0.16 });
         self.shirt(hips, shoulders, right, build, top, faded);
         self.limb(
             offset(shoulders, UP, 0.02),
@@ -679,7 +682,7 @@ impl Geometry<'_, '_> {
                 self.shadow(
                     between(pose.heel, pose.toe, 0.5),
                     0.18,
-                    0.81 * (1. - pose.gap / 0.34),
+                    0.44 * (1. - pose.gap / 0.34),
                 );
             }
             self.shoe(&pose, shoe, faded || toe.is_none() || q(27 + i).is_none());
@@ -770,6 +773,7 @@ pub(super) fn assemble(
         mesh: Mesh::default(),
         faces: Vec::new(),
         view_dir: [-sn * run, rise, -cs * run],
+        daylight: daylight(stage.room.yaw),
         labels: Vec::new(),
         gpu,
     };
@@ -784,6 +788,32 @@ mod tests {
     use super::*;
     use crate::replay::{Orbit, RoomPose};
     use eframe::egui;
+
+    #[test]
+    fn diffuse_light_follows_the_room_and_preserves_clothing_detail() {
+        let light = daylight(0.);
+        let key = light[0];
+        let back = key.map(|v| -v);
+        let dark = cloth([0; 3]);
+        let shaded = shade(dark, back, back, &light);
+        let lit = shade(dark, key, key, &light);
+        for i in 0..3 {
+            assert!(shaded[i] >= dark[i] / 2 && shaded[i] < lit[i]);
+        }
+        let rotated = daylight(std::f32::consts::FRAC_PI_2);
+        let side = [key[2], key[1], -key[0]];
+        assert_eq!(shade(dark, side, side, &rotated), lit);
+
+        // Check the highlight and silhouette as well as an upturned shoulder.
+        for normal in [key, UP, unit(offset(key, UP, 0.5), UP)] {
+            for view in [normal, unit(cross(normal, [1., 0., 0.]), UP)] {
+                for ink in [SKIN, cloth([255; 3])] {
+                    let color = shade(ink, normal, view, &light);
+                    assert!(color.r().max(color.g()).max(color.b()) < 255);
+                }
+            }
+        }
+    }
 
     #[test]
     fn dark_fabrics_keep_their_hue_in_older_recordings() {

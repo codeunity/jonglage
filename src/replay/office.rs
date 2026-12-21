@@ -11,8 +11,9 @@ const FRONT: f32 = -12.27;
 const BACK: f32 = 6.58;
 const GLASS: f32 = 1.205;
 const HIGH: f32 = 3.;
-const IVORY: [u32; 3] = [0xc9bfb0, 0xf4f0e7, 0xe4dfd5];
-const COOL: [u32; 3] = [0xa8aeb0, 0xe3e7e7, 0xcfd7db];
+const IVORY: [u32; 3] = [0xd4cbbc, 0xf4f0e7, 0xe9e5dc];
+const COOL: [u32; 3] = [0xb7bdbf, 0xe3e7e7, 0xd5dcdf];
+pub(super) const CONTACT: Color32 = Color32::from_rgb(0x30, 0x18, 0x08);
 
 #[derive(Clone, PartialEq)]
 struct Key {
@@ -198,12 +199,12 @@ impl Room<'_, '_> {
         if ez < z || ez > v {
             let end = if ez < z { z } else { v };
             let c = rgb(colors[0]);
-            self.panel([x, end, u, end], levels, mix(c, Color32::BLACK, 0.12), c);
+            self.panel([x, end, u, end], levels, mix(c, Color32::BLACK, 0.08), c);
         }
         if ex < x || ex > u {
             let end = if ex < x { x } else { u };
             let c = rgb(colors[1]);
-            self.panel([end, z, end, v], levels, mix(c, Color32::BLACK, 0.10), c);
+            self.panel([end, z, end, v], levels, mix(c, Color32::BLACK, 0.07), c);
         }
         if ey > levels[1] {
             self.top(base, levels[1], colors[2]);
@@ -240,7 +241,7 @@ impl Room<'_, '_> {
             self.at([x, 0.001, z]),
             self.at([x + rx, 0.001, z]),
             self.at([x, 0.001, z + rz]),
-            [rgb(0x301808).gamma_multiply(strength), Color32::TRANSPARENT],
+            [CONTACT.gamma_multiply(strength), Color32::TRANSPARENT],
         );
     }
 
@@ -267,17 +268,17 @@ impl Room<'_, '_> {
                             } else {
                                 mix(rgb(0xe3b179), rgb(0xa9825d), z / BACK)
                             };
-                            let glow = (1. - (x - 1.35).hypot(z - 0.8) / 4.3).max(0.);
-                            c = mix(c, rgb(0xfff9e8), glow * 0.48);
+                            let glow = (1. - (x - 1.35).hypot(z - 0.8) / 5.2).max(0.);
+                            c = mix(c, rgb(0xfff9e8), glow * 0.42);
                             // Broad, slanted pools of daylight below the actual
                             // windows. Bake the shading once into each plank.
                             let window = (z + (RIGHT - x) * 0.46 + 2.8).abs();
                             let spill = ((2.5 - window) * 0.48).clamp(0., 1.)
                                 * ((x + 2.55) / 5.6).clamp(0., 1.);
-                            c = mix(c, rgb(0xffefcb), 0.32 * spill);
+                            c = mix(c, rgb(0xfff5df), 0.25 * spill);
                             let wall = if limit == 0. { (-z / 0.42).min(1.) } else { 1. };
                             let edge = wall.min((RIGHT - x) / 0.5).min((x - LEFT) / 0.5);
-                            c = mix(c, rgb(0x492608), 0.38 * (1. - edge));
+                            c = mix(c, rgb(0x492608), 0.26 * (1. - edge));
                             mix(
                                 c,
                                 if variation < 0.5 {
@@ -503,7 +504,7 @@ impl Room<'_, '_> {
     }
 
     fn plant(&mut self, x: f32, z: f32, h: f32) {
-        self.shadow(x, z, 0.44, 0.38, 0.55);
+        self.shadow(x, z, 0.44, 0.38, 0.34);
         self.block(
             [x - 0.17, z - 0.17, x + 0.17, z + 0.17],
             [0., 0.39],
@@ -540,7 +541,7 @@ impl Room<'_, '_> {
     }
 
     fn dining(&mut self, overhead: bool) {
-        self.shadow(1.6, 4.83, 1.32, 2.1, 0.43);
+        self.shadow(1.6, 4.83, 1.32, 2.1, 0.26);
         let near = if self.eye[0] > 1.6 { 1. } else { -1. };
         for side in [-near, near] {
             if side == near {
@@ -635,7 +636,7 @@ impl Room<'_, '_> {
     }
 
     fn chair(&mut self, x: f32, z: f32, side: f32) {
-        self.shadow(x, z, 0.46, 0.39, 0.4);
+        self.shadow(x, z, 0.46, 0.39, 0.25);
         for s in [-1., 1.] {
             for t in [-1., 1.] {
                 self.line(
@@ -664,7 +665,7 @@ impl Room<'_, '_> {
         let z = join + side * 0.45;
         let end = join + side * 1.17;
         let near = (self.eye[2] - z) * side > 0.;
-        self.shadow(x, z, width * 0.65, 0.74, 0.44);
+        self.shadow(x, z, width * 0.65, 0.74, 0.27);
         if !near {
             self.chair(x, end, side);
         }
@@ -770,7 +771,7 @@ impl Room<'_, '_> {
         if ez >= -3.04 {
             post(self, -3.44);
         }
-        self.shadow(-1.7, -2.55, 1.12, 0.84, 0.65);
+        self.shadow(-1.7, -2.55, 1.12, 0.84, 0.40);
         for x in [-2.26, -1.14] {
             for z in [-2.89, -2.21] {
                 self.line([x, 0., z], [x, 0.39, z], rgb(0x7a7770), 0.032);

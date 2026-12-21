@@ -87,7 +87,7 @@ impl Surface {
         let center = self.push(
             [x, 0.003, z],
             [0.; 3],
-            Color32::from_black_alpha((alpha * 255.) as u8),
+            super::office::CONTACT.gamma_multiply(alpha),
         );
         for i in 0..24 {
             let (s, c) = (i as f32 * std::f32::consts::TAU / 24.).sin_cos();
@@ -151,24 +151,29 @@ in vec3 eye;
 in vec4 ink;
 in vec2 uv;
 uniform sampler2D forest;
+uniform vec3 daylight[5];
 out vec4 color;
 void main(){
     if (uv.x >= 0.) { color = texture(forest,uv); return; }
     if (dot(n,n)<0.001) { color = ink; return; }
     vec3 N = normalize(n);
     vec3 V = normalize(eye);
-    vec3 L = normalize(vec3(-0.54,0.78,-0.36));
-    float ndl = max(dot(N,L),0.);
-    float rim = pow(1.-clamp(dot(N,V),0.,1.),3.);
-    float shine = max(dot(N,normalize(L+V)),0.);
     if (uv.x < -1.5) {
+        vec3 L = normalize(vec3(-0.54,0.78,-0.36));
+        float ndl = max(dot(N,L),0.);
+        float rim = pow(1.-clamp(dot(N,V),0.,1.),3.);
+        float shine = max(dot(N,normalize(L+V)),0.);
         vec3 blue = mix(vec3(0.01,0.16,0.61),vec3(0.10,0.88,1.),ndl);
         color = vec4(mix(blue,vec3(0.98,1.,1.),pow(shine,19.)) + 0.1*rim,1.);
     } else {
-        vec3 ambient = mix(vec3(0.63,0.57,0.54),vec3(0.75,0.79,0.85),N.y*0.5+0.5);
-        vec3 window = vec3(1.,0.96,0.88)*ndl*0.39;
-        vec3 detail = vec3(0.052,0.078,0.11)*rim + vec3(0.046)*pow(shine,12.);
-        color = vec4(ink.rgb*(ambient+window)+detail*ink.a,ink.a);
+        // Broad daylight, cool overhead fill and warm floor bounce. Match
+        // people::daylight in the painter. Only the ball gets a glossy highlight.
+        float wrap = 0.5 + 0.5*dot(N,daylight[0]);
+        float window = wrap*wrap;
+        float rim = pow(1.-min(abs(dot(N,V)),1.),3.);
+        vec3 light = daylight[1] + N.y*daylight[2] + window*daylight[3];
+        vec3 fill = daylight[4]*(0.12 + 0.88*window + rim);
+        color = vec4(ink.rgb*light+(ink.a-ink.rgb)*fill,ink.a);
     }
 }"#;
 
@@ -234,6 +239,7 @@ impl Viewport {
         let camera = Camera {
             orbit: [sy, cy, sp, cp],
             lens: [f / w, f / h],
+            daylight: super::people::daylight(stage.room.yaw),
         };
         let resource = self.0.clone();
         let forest = stage.forest;
@@ -278,6 +284,7 @@ impl Viewport {
 struct Camera {
     orbit: [f32; 4],
     lens: [f32; 2],
+    daylight: [Xyz; 5],
 }
 
 #[derive(Default)]
@@ -405,6 +412,7 @@ struct Renderer {
     multisampled: bool,
     orbit: gl::UniformLocation,
     lens: gl::UniformLocation,
+    daylight: gl::UniformLocation,
     budget: Budget,
     pending: bool,
 }
@@ -444,6 +452,7 @@ impl Renderer {
             };
             let orbit = uniform("orbit")?;
             let lens = uniform("lens")?;
+            let daylight = uniform("daylight[0]")?;
             objects.framebuffer = Some(gl.create_framebuffer()?);
             objects.attachments.push(gl.create_renderbuffer()?);
             objects.attachments.push(gl.create_renderbuffer()?);
@@ -465,6 +474,7 @@ impl Renderer {
                 actors,
                 orbit,
                 lens,
+                daylight,
                 previous_room: None,
                 size: [0, 0],
                 multisampled: false,
@@ -582,6 +592,7 @@ impl Renderer {
             gl.use_program(self.objects.program);
             gl.uniform_4_f32_slice(Some(&self.orbit), &camera.orbit);
             gl.uniform_2_f32_slice(Some(&self.lens), &camera.lens);
+            gl.uniform_3_f32_slice(Some(&self.daylight), camera.daylight.as_flattened());
             gl.bind_texture(gl::TEXTURE_2D, forest);
             let changed = self
                 .previous_room

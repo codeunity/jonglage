@@ -34,7 +34,7 @@ Select the results below the scoreboard, then **Open folder** for `%LOCALAPPDATA
 
 The line under **Combined** counts active cameras, views supporting the ball and players supported by two or more views. Two cameras can see different players. Even when a pair sees the same player, the app may estimate an obscured joint from one camera. A session with a room covering its start and end opens in Combined. Other multi-camera sessions open in Compare.
 
-Live and recorded players have plain faces with hair. The tracker estimates body motion and clothing, without inferring facial features.
+Live and recorded players have plain faces with hair. The tracker estimates body motion and clothing, without inferring facial features. The office uses diffuse light and soft contact shadows beneath players and the ball. The blue line shows the ball's height above the floor.
 
 **Calibrated room** uses the camera measurements saved at capture time. For a recovered recording, **Estimated room** uses camera positions fitted offline from shared ball motion. Distances and player positions can be off. Starting a new player track requires two matching views. A single view can carry it briefly. Some portions of a recording may have only separate angles. A previously combined browser import has no per-frame camera list.
 

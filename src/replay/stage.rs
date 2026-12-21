@@ -535,6 +535,26 @@ impl Stage<'_> {
         self.painter
             .line_segment([self.screen(a).0, self.screen(b).0], (width, color));
     }
+    // Painter equivalent of Surface::shadow. Project the whole footprint so
+    // it stays on the floor when orbiting or switching to the overhead view.
+    pub(super) fn contact(
+        &self,
+        mesh: &mut egui::Mesh,
+        [x, _, z]: Xyz,
+        rx: f32,
+        rz: f32,
+        alpha: f32,
+    ) {
+        let base = mesh.vertices.len() as u32;
+        let center = self.screen([x, 0.003, z]).0;
+        mesh.colored_vertex(center, office::CONTACT.gamma_multiply(alpha));
+        for i in 0..24 {
+            let (s, c) = (i as f32 * std::f32::consts::TAU / 24.).sin_cos();
+            let point = self.screen([x + c * rx, 0.003, z + s * rz]).0;
+            mesh.colored_vertex(point, Color32::TRANSPARENT);
+            mesh.add_triangle(base, base + 1 + i, base + 1 + (i + 1) % 24);
+        }
+    }
     fn background(&self, show_room: bool) {
         self.painter
             .rect_filled(self.rect, 0, Color32::from_rgb(12, 26, 38));
@@ -629,10 +649,11 @@ impl Stage<'_> {
             let (center, scale, _) = self.screen(xyz);
             let r = (scale * super::BALL_RADIUS).max(5.);
             let ground = [xyz[0], 0.004, xyz[2]];
+            let height = (xyz[1] - super::BALL_RADIUS).max(0.);
+            let radius = super::BALL_RADIUS * (1.4 + 0.65 * height);
+            let opacity = 0.44 / (1. + height);
             if viewport.is_some() {
-                let height = (xyz[1] - super::BALL_RADIUS).max(0.);
-                let radius = super::BALL_RADIUS * (1.4 + 0.65 * height);
-                mesh.shadow(ground, radius, radius, 0.68 / (1. + height));
+                mesh.shadow(ground, radius, radius, opacity);
                 if height > 0.01 {
                     mesh.line(
                         self.eye(),
@@ -647,13 +668,11 @@ impl Stage<'_> {
                 }
                 marker = Some((center, r));
             } else {
+                let mut patch = egui::Mesh::default();
+                self.contact(&mut patch, ground, radius, radius, opacity);
+                self.painter.add(patch);
                 let ground = self.screen(ground).0;
-                self.painter.add(egui::epaint::EllipseShape::filled(
-                    ground,
-                    vec2(r * 1.35, r * 0.56),
-                    Color32::from_black_alpha(97),
-                ));
-                if xyz[1] > super::BALL_RADIUS + 0.01 {
+                if height > 0.01 {
                     self.painter
                         .line_segment([center, ground], (1_f32, blue.gamma_multiply(0.6)));
                 }
@@ -722,6 +741,32 @@ impl Stage<'_> {
 mod tests {
     use super::*;
     use crate::replay::Frame;
+
+    #[test]
+    fn floor_contacts_fade_to_the_same_outline_in_both_renderers() {
+        let ctx = egui::Context::default();
+        let orbit = Orbit::default();
+        let stage = Stage {
+            painter: ctx.layer_painter(egui::LayerId::background()),
+            rect: Rect::from_min_size(Pos2::ZERO, vec2(960., 540.)),
+            forest: None,
+            room: RoomPose::default(),
+            view: &orbit,
+        };
+        let center = [1., 0.8, 3.];
+        let mut mesh = egui::Mesh::default();
+        let mut surface = viewport::Surface::default();
+        stage.contact(&mut mesh, center, 0.2, 0.16, 0.4);
+        surface.shadow(center, 0.2, 0.16, 0.4);
+        assert_eq!(surface.indices, mesh.indices);
+        assert_eq!(surface.vertices.len(), mesh.vertices.len());
+        assert!(mesh.vertices[0].color.a() > 0);
+        for (i, (v, p)) in surface.vertices.iter().zip(&mesh.vertices).enumerate() {
+            assert_eq!(v.color, p.color.to_array());
+            assert_eq!(stage.screen(v.position).0, p.pos);
+            assert!(i == 0 || p.color == Color32::TRANSPARENT);
+        }
+    }
 
     #[test]
     fn phone_view_inverts_the_office_transform() {
