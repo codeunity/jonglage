@@ -8,6 +8,20 @@ function landmark({ x, y, visibility }) {
   return { x: normalized(x), y: normalized(y), visibility: inside ? normalized(visibility) : 0 }
 }
 
+// A strip at a side edge can fit a horizontal torso with both legs
+// extrapolated straight out of the picture. A bent torso alone is normal.
+function sidewaysFragment(points, width, height, sx, sy, hx, hy, scale) {
+  if (Math.abs(hy-sy) > .35*scale) return false
+  const right = hx > sx
+  if ((right ? width-hx : hx) > .1*width) return false
+  for (const i of [25,26]) {
+    const knee = points[i]
+    if (knee.visibility >= .4 || Math.abs(knee.y*height-hy) > .5*scale ||
+        (right ? knee.x*width <= hx : knee.x*width >= hx)) return false
+  }
+  return points.slice(27,33).every(p => p.visibility < .3 && (right ? p.x >= .995 : p.x <= .005))
+}
+
 function detections(poses, ctx, world) {
   const { width, height } = ctx.canvas
   const people = []
@@ -30,6 +44,7 @@ function detections(poses, ctx, world) {
     // At a crop edge the detector sometimes fits an upside-down person
     // to half a body. Allow deep bends and high kicks on an upright camera.
     if (sy - hy > .5 * scale) continue
+    if (sidewaysFragment(landmarks,width,height,sx,sy,hx,hy,scale)) continue
     if (people.some(p => Math.hypot(p.x - x, p.y - y) < .28 * Math.min(scale, p.scale))) continue
     const shirt = [11,12,23,24].every(i => landmarks[i].visibility >= .55)
       ? patchColor(ctx, sx * .6 + hx * .4, sy * .6 + hy * .4, scale * .09) : null
@@ -129,9 +144,91 @@ export function mergeTiles(tiles,w) {
 const poseCanvas = () => document.createElement('canvas').getContext('2d', { willReadFrequently: true })
 const POSE_DEADLINE = 450
 
+function torsoCenters(poses) {
+  const centers = []
+  for (const pose of poses) {
+    const points = [11,12,23,24].map(i=>pose[i])
+    if (points.filter(p=>p?.visibility>=.45).length < 3) continue
+    centers.push(points.reduce(([x,y],p)=>[x+p.x/4,y+p.y/4],[0,0]))
+  }
+  return centers
+}
+
+// Run a short, one-shot comparison on identical frames. A worker can expose
+// WebGL but run slower in software, fail during setup, or miss a player.
+// Only the primary CPU worker publishes results during this trial.
+class GpuTrial {
+  constructor(cpuMs) {
+    this.cpuMs = cpuMs
+    this.compared = this.faster = this.people = 0
+    this.worker = new Worker(new URL('./pose-worker.js',import.meta.url),{name:'jonglage-pose-gpu'})
+    this.timer = setTimeout(()=>this.close(),12000)
+    this.worker.onmessageerror = this.worker.onerror = ()=>this.close()
+    this.worker.onmessage = ({data})=>{
+      if (data.error || data.ready && data.delegate!=='GPU') return this.close()
+      if (data.ready) this.ready = true
+      else this.sample('gpu',data)
+    }
+  }
+
+  close() {
+    clearTimeout(this.timer)
+    this.worker?.terminate()
+    this.worker = null
+  }
+
+  offer(packet) {
+    if (!this.worker || !this.ready || this.job || this.winner) return
+    this.job = {time:packet.time,generation:packet.generation,started:performance.now()}
+    // Structured clone first. The original buffer still goes to the CPU.
+    try { this.worker.postMessage(packet) } catch { this.close() }
+  }
+
+  sample(side,{time,generation,landmarks}) {
+    const job = this.job
+    if (!this.worker || job?.time!==time || job.generation!==generation) return
+    job[side] = {ms:performance.now()-job.started,centers:torsoCenters(landmarks)}
+    const {cpu,gpu} = job
+    if (!cpu || !gpu) return
+    this.job = null
+    // The full-size startup capture may still be compiling shaders.
+    if (!this.warmed) {
+      this.warmed = true
+      return
+    }
+    if (cpu.centers.length!==gpu.centers.length) return this.close()
+    for (const [x,y] of cpu.centers) {
+      const index = gpu.centers.findIndex(([a,b])=>Math.hypot(a-x,b-y)<.065)
+      if (index<0) return this.close()
+      gpu.centers.splice(index,1)
+    }
+    if (cpu.centers.length) this.people++
+    if (gpu.ms < .8*Math.min(this.cpuMs,cpu.ms)) this.faster++
+    if (++this.compared===5) {
+      if (this.faster>=4 && this.people>=2) this.winner = true
+      else this.close()
+    }
+  }
+
+  // Promote only an idle, already warmed worker at a frame boundary.
+  promote(lane) {
+    if (!this.winner || !this.worker) return false
+    clearTimeout(this.timer)
+    const cpu = lane.workers[0]
+    this.worker.onmessage = cpu.onmessage
+    this.worker.onerror = this.worker.onmessageerror = cpu.onerror
+    cpu.terminate()
+    lane.workers[0] = this.worker
+    this.worker = null
+    return true
+  }
+}
+
 export class PoseTracker {
-  constructor({ onStatus = () => {}, onResult = () => {}, parallel = false } = {}) {
+  constructor({ onStatus = () => {}, onResult = () => {}, parallel = false, phone = false } = {}) {
     this.parallel = parallel
+    this.phone = phone && !parallel
+    this.delegate = 'CPU'
     this.lanes = []
     this.onStatus = onStatus
     this.onResult = onResult
@@ -145,6 +242,8 @@ export class PoseTracker {
   }
 
   reset() {
+    this.trial?.close()
+    this.trial = null
     this.generation++
     this.tracks = []
     this.lateResults = 0
@@ -155,6 +254,8 @@ export class PoseTracker {
   stop() {
     this.reset()
     this.reducedLoad = this.retried = false
+    this.probed = this.limited = false
+    this.slowSeconds = this.fastSeconds = 0
     this.closeWorkers()
     this.loading = null
     this.model?.close()
@@ -173,6 +274,9 @@ export class PoseTracker {
   }
 
   closeWorkers() {
+    this.trial?.close()
+    this.trial = null
+    this.delegate = 'CPU'
     for (const lane of this.lanes) lane.workers.forEach(worker => worker.terminate())
     this.lanes = []
   }
@@ -186,6 +290,46 @@ export class PoseTracker {
     this.addLane(count,this.ctx)
   }
 
+  // Called at the phone's one-second telemetry cadence. Restrict additional
+  // reads if the ball loop is struggling and recover after stable intervals.
+  observeCamera({fps,frameMs}) {
+    if (!this.phone) return
+    if (fps<24 || frameMs>=19) {
+      this.fastSeconds = 0
+      this.slowSeconds = (this.slowSeconds || 0)+1
+      if (this.slowSeconds>=2) this.limited = true
+    } else {
+      this.slowSeconds = 0
+      this.fastSeconds = (this.fastSeconds || 0)+1
+      if (this.fastSeconds>=3) this.limited = false
+    }
+    if (this.delegate==='GPU') {
+      // Protect the higher-priority detector when both compete for a GPU.
+      const worse = fps<this.cpuFps*.8 || this.ms>this.cpuMs*1.1 || this.lateResults>=3
+      this.regressions = worse ? this.regressions+1 : 0
+      if (this.regressions>=3) this.restoreCpu()
+      return
+    }
+    // Three late scans trigger a one-time input resize. If no CPU result
+    // ever arrives in budget, probe after that resize so it cannot cancel
+    // the trial halfway through worker startup.
+    const saturated = this.reducedLoad && this.lateResults>=2 && Math.max(this.width,this.height)<=416
+    if (this.probed || !this.lanes[0]?.ready || fps<12 ||
+        !(this.ms>=55 && this.tracks.length || saturated) ||
+        navigator.deviceMemory<3 || typeof WebGL2RenderingContext==='undefined') return
+    this.probed = true
+    this.cpuMs = this.ms || POSE_DEADLINE
+    this.cpuFps = fps
+    try { this.trial = new GpuTrial(this.cpuMs) } catch { /* CPU stays live. */ }
+  }
+
+  restoreCpu() {
+    this.closeWorkers()
+    this.ms = this.fps = 0
+    this.nextFrame = -Infinity
+    this.start()
+  }
+
   // One complete capture per lane. Tiled workers must sample the same shirt
   // pixels as their own landmarks, even if a newer frame finishes first.
   addLane(count,ctx) {
@@ -193,6 +337,7 @@ export class PoseTracker {
     this.lanes.push(lane)
     const fail = () => {
       if (!this.lanes.includes(lane)) return
+      if (this.delegate==='GPU') return this.restoreCpu()
       if (lane === this.lanes[0]) return this.fallback()
       // An optional worker failing to allocate must not take down tracking.
       lane.workers.forEach(worker => worker.terminate())
@@ -213,6 +358,7 @@ export class PoseTracker {
             return
           }
           const {parts,started,age} = lane.job
+          this.trial?.sample('cpu',data)
           if (parts[i].height) restoreBand(data.landmarks,parts[i],ctx.canvas.height)
           Object.assign(parts[i],data)
           if (parts.some(tile => !tile.landmarks)) return
@@ -283,6 +429,12 @@ export class PoseTracker {
       return
     }
     const ctx = lane?.ctx ?? this.ctx
+    if (this.trial?.promote(lane)) {
+      this.trial = null
+      this.delegate = 'GPU'
+      this.regressions = this.ms = this.fps = 0
+      this.status('ready','GPU')
+    }
     const { canvas } = ctx
     if (canvas.width !== w || canvas.height !== h) {
       canvas.width = w
@@ -291,7 +443,8 @@ export class PoseTracker {
     // Pace from capture timestamps. Carry sub-frame rounding forward so a
     // 30 Hz source can actually deliver 15 Hz poses. Back off under load.
     const period = !lane ? Math.max(160,this.ms*2) : this.parallel ?
-      Math.max(50,this.ms*.68) : Math.max(65,this.ms*1.17)
+      Math.max(50,this.ms*.68) : this.limited ? Math.max(100,this.ms*1.24) :
+      Math.max(65,this.ms*(this.phone ? 1.04 : 1.17))
     this.nextFrame = Math.max(time + period*.55, this.nextFrame + period)
     const started = performance.now()
     let poses
@@ -311,7 +464,9 @@ export class PoseTracker {
         lane.job = {started,parts,age}
         parts.forEach(({left,width,top=0,height=h},i) => {
           const frame = ctx.getImageData(left,top,width,height)
-          lane.workers[i].postMessage({ frame, time, generation: this.generation }, [frame.data.buffer])
+          const packet = { frame, time, generation: this.generation }
+          this.trial?.offer(packet)
+          lane.workers[i].postMessage(packet,[frame.data.buffer])
         })
         return true
       }
@@ -319,6 +474,7 @@ export class PoseTracker {
     } catch (error) {
       // A stream can lose its current frame during a camera switch.
       if (!lane?.job && error.name === 'InvalidStateError') return
+      if (this.delegate==='GPU') return this.restoreCpu()
       if (lane) return this.fallback()
       return this.status('error', error.message || String(error))
     }

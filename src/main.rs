@@ -1,4 +1,6 @@
 #[cfg(feature = "desktop")]
+mod audit;
+#[cfg(feature = "desktop")]
 mod capture;
 #[cfg(feature = "desktop")]
 mod desktop;
@@ -116,7 +118,9 @@ async fn start_phone(state: &mut site::State, port: u16, forget: bool) -> Result
     state.pairing.url = Some(url);
     state.pairing.qr = Some(format!("data:image/svg+xml;base64,{}", STANDARD.encode(qr)));
     tokio::spawn(async move {
-        if let Err(e) = server.serve(site::router(phones).into_make_service()).await {
+        let service =
+            site::router(phones).into_make_service_with_connect_info::<std::net::SocketAddr>();
+        if let Err(e) = server.serve(service).await {
             eprintln!("Phone connection stopped. {e}");
         }
     });
@@ -147,6 +151,10 @@ async fn main() -> Result<()> {
     let port = configured_port("PORT", 4173)?;
     let phone_port = configured_port("PHONE_PORT", port.saturating_add(1))?;
     let web = !cfg!(feature = "desktop") || env::args().any(|a| a == "--web");
+    #[cfg(feature = "desktop")]
+    if let Some(path) = env::args_os().skip_while(|a| a != "--audit").nth(1) {
+        return audit::run(&std::path::PathBuf::from(path));
+    }
     #[cfg(feature = "desktop")]
     if let Some(path) = env::args_os().skip_while(|a| a != "--analyze").nth(1) {
         return game::analyze(&std::path::PathBuf::from(path));

@@ -62,6 +62,9 @@ export class FramingGuide {
 
 export function telemetry(tracker,pose,fps) {
   const ms = n => Math.round(Math.min(10000,Math.max(0,n || 0))*10)/10
-  return {wasm:tracker.engine === 'Rust/Wasm',frameMs:ms(tracker.frameMs),
+  const stats = {wasm:tracker.engine === 'Rust/Wasm',frameMs:ms(tracker.frameMs),
     poseMs:ms(pose.ms),poseFps:ms(pose.fps),fps:ms(fps)}
+  // Both moving averages cover the same exposures with identical weights.
+  if (Number.isFinite(tracker.computeMs)) stats.readbackMs = ms(tracker.frameMs-tracker.computeMs)
+  return stats
 }

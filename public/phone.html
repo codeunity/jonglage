@@ -7,7 +7,6 @@
   <title>Jonglage · Phone camera</title>
   <link rel="icon" href="/ball.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/phone.css">
-  <script type="module" src="/phone.js"></script>
 </head>
 <body>
   <main>
@@ -18,11 +17,13 @@
     <section>
       <div class="controls">
         <h1 id="cameraName">Phone camera</h1>
-        <p id="connection" role="status">Camera off</p>
-        <p id="tip" aria-live="polite">Aim across the room from a different angle. Keep the floor, feet and heads in view.</p>
-        <p id="viewWarning" role="status" hidden></p>
+        <div class="feedback">
+          <p id="connection" role="status">Loading camera…</p>
+          <p id="tip" aria-live="polite">Aim across the room from a different angle. Keep the floor, feet and heads in view.</p>
+          <p id="viewWarning" role="status" hidden></p>
+        </div>
         <div class="actions">
-          <button id="toggle" type="button">Start camera</button>
+          <button id="toggle" type="button" disabled>Loading…</button>
           <button id="rotate" type="button" aria-label="Rotate camera view 90 degrees clockwise" hidden>
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M21 3v6h-6M21 9a9 9 0 1 0 0 6"/>
@@ -31,12 +32,8 @@
           </button>
         </div>
         <button id="dim" type="button" hidden>Dim &amp; lock controls</button>
-        <details id="paired" hidden>
-          <summary>Paired with this laptop</summary>
-          <small>Bookmark this page or add it to your home screen. Next time, open it on the same Wi-Fi and tap Start camera.</small>
-          <button id="forget" type="button" aria-haspopup="dialog">Unpair this phone…</button>
-        </details>
-        <small>Live video, ball and player positions go to the paired laptop over Wi-Fi. The laptop can record locally without audio. Keep this page open.</small>
+        <button id="reload" type="button" hidden>Reload page</button>
+        <small>Video and tracking go to your laptop over Wi-Fi. Your phone’s microphone stays off. Recordings can include the laptop microphone. Keep this page open.</small>
       </div>
       <div id="preview">
         <video playsinline muted aria-label="Live phone camera preview"></video>
@@ -47,8 +44,10 @@
             <circle cx="24" cy="24" r="10"/>
           </svg>
         </div>
-        <span id="diagnostics" hidden></span>
-        <span id="recording" role="status" hidden>Recording on laptop</span>
+        <div class="badges">
+          <span id="diagnostics" hidden></span>
+          <span id="recording" role="status" hidden>Recording on laptop</span>
+        </div>
         <div id="status" hidden>
           <span id="tracking">Looking for the ball</span>
           <span id="players">Starting player detection</span>
@@ -56,15 +55,6 @@
       </div>
     </section>
   </main>
-  <dialog id="unpair" aria-labelledby="unpairTitle" aria-describedby="unpairHelp">
-    <h2 id="unpairTitle">Unpair this phone?</h2>
-    <p id="unpairHelp">This stops the camera and removes the saved connection on this phone. You’ll need to scan a QR code to reconnect. Other cameras stay paired.</p>
-    <p id="unpairError" role="alert" hidden>Couldn’t unpair. Reconnect to the laptop’s Wi-Fi and try again.</p>
-    <form method="dialog" class="actions">
-      <button id="keepPaired" autofocus>Cancel</button>
-      <button id="confirmForget" type="button">Unpair phone</button>
-    </form>
-  </dialog>
   <dialog id="guard" aria-labelledby="guardTitle" aria-describedby="guardHelp">
     <div>
       <strong id="guardTitle">Controls locked</strong>
@@ -75,5 +65,25 @@
       <button id="unlock" type="button">Unlock controls</button>
     </div>
   </dialog>
+  <script type="module">
+    // Slow or failed imports must never leave a working-looking Start button.
+    const reload = document.querySelector('#reload')
+    reload.onclick = () => location.reload()
+    function failed() {
+      document.querySelector('#connection').textContent = 'Camera page couldn’t load'
+      document.querySelector('#tip').textContent = 'Check the laptop’s Wi-Fi and reload this page.'
+      document.querySelector('#toggle').hidden = true
+      reload.hidden = false
+    }
+    const timer = setTimeout(failed,12000)
+    import('./phone.js').then(() => {
+      clearTimeout(timer)
+      reload.hidden = true
+      document.querySelector('#toggle').hidden = false
+    }, () => {
+      clearTimeout(timer)
+      failed()
+    })
+  </script>
 </body>
 </html>

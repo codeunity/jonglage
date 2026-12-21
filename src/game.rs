@@ -1102,6 +1102,9 @@ impl Game {
         let mut clear_repeat = false;
         let mut wide = 0;
         let mut longest = 0.0_f64;
+        let mut tracked_passes = 0;
+        let mut pass_width = 0.0_f64;
+        let mut stable_views = 0;
         let mut depth_change = false;
         let mut beyond_reach = false;
         let mut passed_in_depth = false;
@@ -1128,6 +1131,16 @@ impl Game {
             let separation = (p.x - q.x).abs() / r;
             longest = longest.max(separation);
             let ratio = p.r.min(q.r) / r;
+            if self.team && n >= 2 && reliable {
+                let width = self.views[id].pass_width(*q, *p);
+                if width > 0. {
+                    tracked_passes += 1;
+                    pass_width = pass_width.max(width);
+                }
+                if witnessed_both(id) && ratio > 0.6 && (450.0..=1450.).contains(&(p.t - q.t)) {
+                    stable_views += 1;
+                }
+            }
             if separation > 8. {
                 wide += 1;
                 beyond_reach |= contacts
@@ -1239,9 +1252,25 @@ impl Game {
                 changed += 1.;
             }
         }
-        let unresolved = self.team && self.score > 0 && changed <= same && self.last_time.is_some();
+        // A foreground player can overlap both ends of a pass. Overrule
+        // that projection only with measured travel and corroboration.
+        // Two direct same-player votes (weight 4) require a second angle
+        // showing the pass, even if three cameras saw the new contact.
+        let measured_pass = pass_width >= 9.
+            && (tracked_passes >= 2
+                || (same < 4. && (n >= 3 || changed >= 1.))
+                || (pass_width >= 14. && wide >= 2));
+        // Conversely, a single weak change of player ID is inconclusive
+        // if at least three cameras saw both turns in the same small area.
+        let compact = stable_views >= 3 && longest < 4. && same == 0. && changed == 1.;
+        let unresolved = self.team
+            && self.score > 0
+            && self.last_time.is_some()
+            && (compact || (changed <= same && !measured_pass));
         if unresolved {
-            if same > 0. {
+            if compact {
+                self.call(t, "repeat", "Same position across cameras", n, None);
+            } else if same > 0. {
                 self.call(t, "repeat", "Same player", n, None);
             } else {
                 self.call(t, "unknown", "Player change unclear", n, None);
@@ -1265,13 +1294,17 @@ impl Game {
             self.call(
                 t,
                 "count",
-                best.map_or("Reversal", |c| {
-                    if c.part == "hand" {
-                        "Player near wrist"
-                    } else {
-                        c.part
-                    }
-                }),
+                if measured_pass && changed <= same {
+                    "Pass confirmed by ball flight"
+                } else {
+                    best.map_or("Reversal", |c| {
+                        if c.part == "hand" {
+                            "Player near wrist"
+                        } else {
+                            c.part
+                        }
+                    })
+                },
                 n,
                 effect,
             );

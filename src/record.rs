@@ -1,4 +1,4 @@
-//! A version 1 tracking log and optional silent H.264 composite share a clock.
+//! A version 1 tracking log, H.264 composite and optional room audio share a clock.
 //! Input events go to a dedicated writer. The encoder reads the newest
 //! preview for each camera, so a slow video pipe cannot delay the referee.
 use crate::{
@@ -20,6 +20,8 @@ use std::{
     time::{Duration, Instant},
 };
 use zip::{ZipWriter, write::SimpleFileOptions};
+pub mod microphone;
+use microphone::Mic;
 
 const WIDTH: usize = 1280;
 const HEIGHT: usize = 720;
@@ -51,6 +53,8 @@ struct Scene {
     call: Option<(Instant, Call)>,
     stop: Option<Instant>,
     error: Option<String>,
+    mic: Mic,
+    warning: Option<String>,
 }
 
 type Shared = Arc<Mutex<Scene>>;
@@ -96,17 +100,39 @@ impl Recording {
         })
     }
 
-    pub fn start(now: f64, team: bool, score: u32) -> Result<Self, String> {
-        Self::start_in(identity::home().join("recordings"), now, team, score)
+    pub fn start(now: f64, team: bool, score: u32, mic: Option<String>) -> Result<Self, String> {
+        Self::start_in(identity::home().join("recordings"), now, team, score, mic)
     }
 
-    fn start_in(dir: PathBuf, now: f64, team: bool, score: u32) -> Result<Self, String> {
+    fn start_in(
+        dir: PathBuf,
+        now: f64,
+        team: bool,
+        score: u32,
+        mic: Option<String>,
+    ) -> Result<Self, String> {
         let start = Instant::now();
         let base = dir.join(format!("jonglage-{:.0}", now));
         fs::create_dir_all(&dir).map_err(|e| format!("Cannot create {}. {e}", dir.display()))?;
         let log = File::create_new(base.with_extension("tracking.jsonl"))
             .map_err(|e| format!("Cannot create the tracking log in {}. {e}", dir.display()))?;
         Ok(Self::spawn(score, true, move |shared, rx| {
+            let audio = mic.map(|name| {
+                let state = shared.clone();
+                let stem = base.clone();
+                state.lock().unwrap().mic = Mic::Starting;
+                thread::spawn(
+                    move || match microphone::capture(&stem, &state, start, &name) {
+                        Ok(track) => Some(track),
+                        Err(error) => {
+                            let mut scene = state.lock().unwrap();
+                            scene.mic = Mic::Failed;
+                            scene.warning = Some(format!("Recording without audio. {error}"));
+                            None
+                        }
+                    },
+                )
+            });
             let video_state = shared.clone();
             let video = base.with_extension("mp4");
             let encoder = thread::spawn(move || {
@@ -124,6 +150,13 @@ impl Recording {
             let video_result = encoder
                 .join()
                 .unwrap_or_else(|_| Err("Video worker stopped".into()));
+            let track = audio.and_then(|worker| {
+                worker.join().unwrap_or_else(|_| {
+                    shared.lock().unwrap().warning =
+                        Some("Microphone stopped unexpectedly.".into());
+                    None
+                })
+            });
             let issue = shared
                 .lock()
                 .unwrap()
@@ -135,9 +168,31 @@ impl Recording {
                     return Err(message);
                 }
                 log_result.map_err(|e| e.to_string())?;
-                pack(&base).map_err(|e| e.to_string())
+                let voiced = track
+                    .as_ref()
+                    .and_then(|track| match microphone::mux(&base, track) {
+                        Ok(path) => Some(path),
+                        Err(error) => {
+                            shared.lock().unwrap().warning =
+                                Some(format!("{error}. Raw audio retained beside the ZIP."));
+                            None
+                        }
+                    });
+                let path = pack(&base, voiced.as_deref()).map_err(|e| e.to_string())?;
+                if voiced.is_some()
+                    && let Some(track) = track
+                {
+                    let _ = fs::remove_file(track.path);
+                    let _ = fs::remove_file(base.with_extension("mp4"));
+                }
+                Ok(path)
             };
-            save().map_err(|e| format!("{e} Available files kept in {}.", dir.display()))
+            let path =
+                save().map_err(|e| format!("{e} Available files kept in {}.", dir.display()))?;
+            if let Some(warning) = shared.lock().unwrap().warning.take() {
+                return Err(format!("{warning} Saved {}", path.display()));
+            }
+            Ok(path)
         }))
     }
 
@@ -231,7 +286,12 @@ impl Recording {
     }
 
     pub fn error(&self) -> Option<String> {
-        self.scene.lock().unwrap().error.clone()
+        let scene = self.scene.lock().unwrap();
+        scene.error.clone().or_else(|| scene.warning.clone())
+    }
+
+    pub fn microphone(&self) -> Mic {
+        self.scene.lock().unwrap().mic
     }
 
     pub fn stop(mut self) -> JoinHandle<Outcome> {
@@ -433,15 +493,17 @@ fn write_log(
 
 // Stage the archive beside the originals. Publish it only after the central
 // directory has reached disk. On failure keep both independent files.
-fn pack(base: &Path) -> io::Result<PathBuf> {
+fn pack(base: &Path, voiced: Option<&Path>) -> io::Result<PathBuf> {
     let partial = base.with_extension("zip.part");
     let archive = base.with_extension("zip");
     let mut zip = ZipWriter::new(File::create_new(&partial)?);
+    let movie = base.with_extension("mp4");
+    let log = base.with_extension("tracking.jsonl");
     let sources = [
-        base.with_extension("mp4"),
-        base.with_extension("tracking.jsonl"),
+        (voiced.unwrap_or(&movie), movie.as_path()),
+        (log.as_path(), log.as_path()),
     ];
-    for path in &sources {
+    for (path, name) in sources {
         let mut file = File::open(path)?;
         let size = file.metadata()?.len();
         if size == 0 {
@@ -450,7 +512,7 @@ fn pack(base: &Path) -> io::Result<PathBuf> {
         let options = SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Stored)
             .large_file(size >= u32::MAX as u64);
-        zip.start_file(path.file_name().unwrap().to_string_lossy(), options)?;
+        zip.start_file(name.file_name().unwrap().to_string_lossy(), options)?;
         if io::copy(&mut file, &mut zip)? != size {
             return Err(io::Error::other("Incomplete recording archive"));
         }
@@ -462,23 +524,27 @@ fn pack(base: &Path) -> io::Result<PathBuf> {
         ));
     }
     fs::rename(partial, &archive)?;
-    for path in sources {
+    for (path, _) in sources {
         let _ = fs::remove_file(path);
     }
     Ok(archive)
 }
 
-fn encode(path: &Path, scene: &Shared, start: Instant) -> Result<(), String> {
-    let fonts = eframe::egui::FontDefinitions::default();
-    let font =
-        FontArc::try_from_vec(fonts.font_data["Hack"].font.to_vec()).map_err(|e| e.to_string())?;
+fn ffmpeg() -> Command {
     let mut cmd = Command::new("ffmpeg");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let mut child = cmd
+    cmd
+}
+
+fn encode(path: &Path, scene: &Shared, start: Instant) -> Result<(), String> {
+    let fonts = eframe::egui::FontDefinitions::default();
+    let font =
+        FontArc::try_from_vec(fonts.font_data["Hack"].font.to_vec()).map_err(|e| e.to_string())?;
+    let mut child = ffmpeg()
         .args([
             "-nostdin",
             "-hide_banner",
@@ -702,7 +768,7 @@ mod tests {
     };
     use zip::ZipArchive;
 
-    fn scratch(name: &str) -> PathBuf {
+    pub(super) fn scratch(name: &str) -> PathBuf {
         let n = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -835,7 +901,7 @@ mod tests {
         fs::write(&log, b"saved log").unwrap();
         fs::write(&movie, b"saved movie").unwrap();
         fs::write(&partial, b"prior take").unwrap();
-        assert!(pack(&base).is_err());
+        assert!(pack(&base, None).is_err());
         assert_eq!(fs::read(&log).unwrap(), b"saved log");
         assert_eq!(fs::read(&movie).unwrap(), b"saved movie");
         assert_eq!(fs::read(&partial).unwrap(), b"prior take");
@@ -851,7 +917,7 @@ mod tests {
             return;
         }
         let dir = scratch("movie");
-        let rec = Recording::start_in(dir.clone(), 1000., false, 1).unwrap();
+        let rec = Recording::start_in(dir.clone(), 1000., false, 1, None).unwrap();
         let pixels = Arc::new(vec![100; 48 * 27 * 4]);
         for id in 8..12 {
             let name = format!("Camera {id}");

@@ -73,6 +73,8 @@ pub struct Stamp {
 pub struct Stats {
     pub wasm: bool,
     pub frame_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readback_ms: Option<f64>,
     pub pose_ms: f64,
     pub fps: f64,
     pub pose_fps: f64,
@@ -174,6 +176,8 @@ impl Timeline {
                         .into_iter()
                         .chain(s.send_age_ms)
                         .all(|n| (0.0..=10_000.0).contains(&n))
+                        || s.readback_ms
+                            .is_some_and(|n| !(0.0..=s.frame_ms).contains(&n))
                         || s.capture_time_available.is_some() != s.send_age_ms.is_some())
                 {
                     return Err(());

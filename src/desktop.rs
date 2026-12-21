@@ -5,7 +5,10 @@ use crate::{
     game::{Call, Game},
     identity::{home, save},
     packets::{Command, Observation, Status},
-    record::Recording,
+    record::{
+        Recording,
+        microphone::{self, Mic},
+    },
     relay::{self, NativeEvent},
     replay::Replay,
     site,
@@ -31,6 +34,7 @@ use std::{
 use tokio::sync::mpsc::Receiver;
 mod dialogs;
 mod live;
+mod recording;
 #[cfg(test)]
 mod tests;
 pub(crate) mod theme;
@@ -71,6 +75,8 @@ pub(crate) fn animate(ctx: &egui::Context) {
 struct Settings {
     team: bool,
     auto_tracking: bool,
+    record_voice: bool,
+    microphone: String,
     muted: bool,
     speaker: String,
     hand: String,
@@ -82,6 +88,8 @@ impl Default for Settings {
         Self {
             team: true,
             auto_tracking: true,
+            record_voice: true,
+            microphone: String::new(),
             muted: false,
             speaker: String::new(),
             hand: HAND[0].0.into(),
@@ -105,7 +113,7 @@ fn journal(call: &Call, team: bool, cameras: usize, now: f64) -> io::Result<()> 
         &serde_json::json!({"at":now.round() as i64,"team":team,"cameras":cameras,"call":call}),
     )
 }
-fn append_log(name: &str, data: &serde_json::Value) -> io::Result<()> {
+pub(crate) fn append_log(name: &str, data: &serde_json::Value) -> io::Result<()> {
     let dir = home();
     fs::create_dir_all(&dir)?;
     let path = dir.join(format!("{name}.jsonl"));
@@ -121,6 +129,7 @@ fn append_log(name: &str, data: &serde_json::Value) -> io::Result<()> {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Dialog {
+    Recording,
     Cameras,
     Pair,
     Audio,
@@ -128,7 +137,62 @@ enum Dialog {
     Replay,
     Camera(u32),
     Help,
-    Device,
+}
+
+#[derive(Default)]
+struct CameraInputs {
+    names: Vec<String>,
+    scan: Option<mpsc::Receiver<Result<Vec<String>, String>>>,
+    start_when_ready: bool,
+    error: Option<String>,
+}
+
+impl CameraInputs {
+    // Enumerating DirectShow devices can take much longer than opening the
+    // selected input. Discover them off the event loop, even on first start.
+    fn refresh(&mut self, ctx: &egui::Context) {
+        if self.scan.is_some() {
+            return;
+        }
+        let ctx = ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        self.scan = Some(rx);
+        self.error = None;
+        thread::spawn(move || {
+            let _ = tx.send(capture::devices());
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_start(&mut self) -> Option<String> {
+        let result = match self.scan.as_ref()?.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err("Camera search failed. Try Refresh.".into())
+            }
+            Ok(result) => result,
+        };
+        self.scan = None;
+        let start = std::mem::take(&mut self.start_when_ready);
+        self.names = match result {
+            Ok(names) => names,
+            Err(error) => {
+                self.error = Some(error);
+                vec![]
+            }
+        };
+        if self.names.is_empty() && self.error.is_none() {
+            self.error =
+                Some("No webcam found. Connect a camera and select Refresh in Cameras.".into());
+        }
+        // A cancelled start may still populate the list, but must never
+        // open a camera when the late scan completes.
+        if start {
+            self.names.first().cloned()
+        } else {
+            None
+        }
+    }
 }
 
 struct Feed {
@@ -138,12 +202,15 @@ struct Feed {
 }
 
 struct Dashboard {
+    frame_times: VecDeque<f64>,
+    last_sample: f64,
     server: site::State,
     worker: Worker,
     board: Snapshot,
     settings: Settings,
-    devices: Vec<String>,
+    inputs: CameraInputs,
     speakers: crate::sound::SpeakerList,
+    microphones: recording::Inputs,
     sound: Arc<Sound>,
     feeds: BTreeMap<u32, Feed>,
     replay: Replay,
@@ -176,17 +243,21 @@ impl Dashboard {
             sound.clone(),
         );
         let assets = Assets::new(ctx);
+        server.enable_phone_requests();
         let mut replay = Replay::default();
         replay.set_forest(assets.forest.id());
         Self {
+            frame_times: VecDeque::new(),
+            last_sample: 0.,
             server,
             worker,
             phone_error,
             sound,
             settings,
             board: Snapshot::default(),
-            devices: vec![],
+            inputs: CameraInputs::default(),
             speakers: Default::default(),
+            microphones: Default::default(),
             feeds: BTreeMap::new(),
             replay,
             assets,
@@ -199,16 +270,47 @@ impl Dashboard {
     }
 
     fn receive(&mut self, ctx: &egui::Context, now: f64) {
+        // Measure UI cadence independently of inference and GPU timings.
+        // No camera identifiers, frames or joints enter the health log.
+        self.frame_times.push_back(now);
+        while self.frame_times.len() > 600
+            || self.frame_times.front().is_some_and(|t| now - t > 5000.)
+        {
+            self.frame_times.pop_front();
+        }
+        let report = if now - self.last_sample >= 2500. && self.frame_times.len() > 2 {
+            self.last_sample = now;
+            let mut deltas: Vec<_> = self
+                .frame_times
+                .iter()
+                .skip(1)
+                .zip(&self.frame_times)
+                .map(|(b, a)| b - a)
+                .collect();
+            let p95 = (deltas.len() * 95).div_ceil(100) - 1;
+            let interval = *deltas.select_nth_unstable_by(p95, f64::total_cmp).1;
+            let fps = deltas.len() as f64 * 1000. / (now - self.frame_times[0]).max(1.);
+            Some(serde_json::json!({"at":now as u64,"updateFps":fps.round(),
+                "uiP95Ms":(interval*10.).round()/10., "reviewing":self.dialog==Some(Dialog::Replay)}))
+        } else {
+            None
+        };
+        if let Some(name) = self.inputs.poll_start() {
+            self.start_laptop(&name);
+        }
         let mut stopped = None;
         let (board, images, packets) = {
             let mut s = self.worker.live.lock().unwrap();
+            if report.is_some() {
+                s.display = report;
+            }
             s.finish_save();
             if let Some(message) = s.message.take() {
                 self.message = Some(message);
             }
             if let Some(err) = s.capture.as_ref().and_then(Capture::error) {
                 stopped = s.camera(None);
-                self.message = Some(err);
+                self.inputs.error = Some(err);
             }
             s.snapshot(now)
         };
@@ -249,51 +351,43 @@ impl Dashboard {
             self.replay.observe(id, &name, &obs);
         }
     }
-    fn toggle_laptop(&mut self) {
-        let epoch = {
-            let mut s = self.worker.live.lock().unwrap();
-            if s.capture.is_some() {
-                let previous = s.camera(None);
-                drop(s);
-                drop(previous);
-                self.feeds.remove(&0);
-                return;
-            }
-            s.epoch.clone()
-        };
-        epoch.fetch_add(1, Ordering::Release);
-        let name = if self.settings.video_device.is_empty() {
-            match capture::devices() {
-                Ok(names) => names.into_iter().next().unwrap_or_default(),
-                Err(e) => {
-                    self.message = Some(e);
-                    return;
-                }
-            }
-        } else {
-            self.settings.video_device.clone()
-        };
-        if name.is_empty() {
-            self.message = Some(
-                "No Windows video device found. Check FFmpeg and the camera connection.".into(),
-            );
+    fn toggle_laptop(&mut self, ctx: &egui::Context) {
+        if std::mem::take(&mut self.inputs.start_when_ready) {
             return;
         }
-        match Capture::start(&name, epoch) {
+        let mut live = self.worker.live.lock().unwrap();
+        if live.capture.is_some() {
+            let previous = live.camera(None);
+            drop(live);
+            drop(previous);
+            self.feeds.remove(&0);
+            return;
+        }
+        drop(live);
+        self.inputs.error = None;
+        if self.settings.video_device.is_empty() {
+            self.inputs.start_when_ready = true;
+            self.inputs.refresh(ctx);
+        } else {
+            self.start_laptop(&self.settings.video_device.clone());
+        }
+    }
+    fn start_laptop(&mut self, name: &str) {
+        let epoch = self.worker.live.lock().unwrap().epoch.clone();
+        epoch.fetch_add(1, Ordering::Release);
+        match Capture::start(name, epoch) {
             Ok(cap) => {
                 self.worker.live.lock().unwrap().camera(Some(cap));
             }
-            Err(e) => self.message = Some(e),
+            Err(e) => self.inputs.error = Some(e),
         }
     }
-    fn toggle_record(&mut self, now: f64) {
+    fn toggle_record(&mut self, ctx: &egui::Context) {
         if self.board.recording.is_some() {
             self.worker.live.lock().unwrap().stop_recording();
         } else if !self.board.saving && !self.board.cameras.is_empty() {
-            match Recording::start(now, self.settings.team, self.board.score) {
-                Ok(rec) => self.worker.live.lock().unwrap().start_recording(rec, now),
-                Err(err) => self.message = Some(err),
-            }
+            self.microphones.refresh(ctx);
+            self.dialog = Some(Dialog::Recording);
         }
     }
 

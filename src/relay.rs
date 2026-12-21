@@ -150,7 +150,7 @@ impl Phone {
         let transport = self.datagrams.offer(hash.filter(|_| connected));
         self.link
             .send(text(json!({"type":"peer","id":id,"name":self.name,
-            "connected":connected,"binary":1,"timing":1,"transport":transport})));
+            "connected":connected,"binary":1,"timing":1,"readback":1,"transport":transport})));
     }
 
     fn notify(&self, id: &str, tx: &mpsc::Sender<NativeEvent>, connected: bool) {

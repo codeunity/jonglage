@@ -1,4 +1,7 @@
-import { readSetting, writeSetting } from './settings.js'
+import { phoneLink } from './phone-link.js'
+import { CameraStart } from './camera-start.js'
+import { cameraTabs } from './camera-tabs.js'
+import { PhoneVideo } from './phone-video.js'
 import { FramingGuide, telemetry } from './framing.js'
 import { Tracker } from './vision.js'
 import { Preview, previewFrame } from './preview.js'
@@ -34,79 +37,75 @@ const preview = new Preview()
 const PREVIEW_EDGE = 800
 const upright = document.createElement('canvas')
 const rotated = upright.getContext('2d')
-let token = location.hash.slice(1)
 const defaultTip = tip.textContent
+const cameraStart = new CameraStart(video)
+const claimCamera = cameraTabs(() => {
+  if (stream || opening) stop('Camera moved to another tab.')
+})
+let link, pending, opening = false, videoLoad, restartPage = false
+let simpleCamera = false
+try { simpleCamera = sessionStorage.getItem('jonglage.simpleCamera') === '1' } catch {}
 
-// An opaque device id lets the server distinguish a reconnect from a new
-// angle. Keep the pairing token out of persistent storage.
-function cameraId() {
-  const id = Array.from(crypto.getRandomValues(new Uint8Array(16)),
-    byte => byte.toString(16).padStart(2, '0')).join('')
-  try {
-    const saved = readSetting('camera')
-    if (/^[a-f0-9]{32}$/.test(saved)) return saved
-    writeSetting('camera', id)
-  } catch {
-    // Private browsing may limit storage. Reconnects in this tab still work.
-  }
-  return id
+function reportCamera(status) {
+  // Best effort, even when the stream never reached the connection step.
+  fetch('/api/camera-status?status=' + encodeURIComponent(status), {
+    method:'POST',credentials:'same-origin',referrerPolicy:'same-origin',keepalive:true
+  }).catch(() => {})
 }
 
-const id = cameraId()
-const paired = document.querySelector('#paired')
-const forget = document.querySelector('#forget')
-const unpair = document.querySelector('#unpair')
-const keepPaired = document.querySelector('#keepPaired')
-const confirmForget = document.querySelector('#confirmForget')
-const unpairError = document.querySelector('#unpairError')
-
-function deviceRequest({ invite, remove } = {}) {
-  // The page defaults to no-referrer. Allow the same-origin POST to carry
-  // the Origin checked by Rust. URL fragments never enter the Referer.
-  return fetch('/api/device?id=' + id + (remove ? '&forget=1' : ''), {
-    method:'POST', credentials:'same-origin', referrerPolicy:'same-origin',
-    headers:invite ? { Authorization:'Bearer ' + invite } : {}
-  })
-}
-
-// Prove that the browser actually kept the HttpOnly cookie before dropping
-// the invitation. A private tab can still use its original one-time URL.
-async function pairDevice() {
-  try {
-    if (readSetting('camera') !== id) return false
-    if (token) await deviceRequest({ invite:token })
-    if ((await deviceRequest()).status !== 204) return false
-    if (location.hash || location.search) history.replaceState(null, '', location.pathname)
-    token = ''
-    paired.hidden = false
-    return true
-  } catch {
-    return false
+function startupProgress(state) {
+  if (!opening) return
+  if (state === 'preview') {
+    setConnection('Starting video preview…')
+    tip.textContent = 'Camera opened. Waiting for the first image.'
+  } else if (state === 'granted') {
+    setConnection('Camera allowed · waiting for device…')
+    tip.textContent = 'If the camera doesn’t start, check Android’s Camera access switch and the browser’s camera permission.'
+  } else {
+    setConnection(state === 'prompt' ? 'Waiting for camera permission…' : 'Waiting for camera access…')
+    tip.textContent = 'Tap Allow. If no prompt appears, open this link in Chrome and check Camera in the site controls beside the address.'
   }
 }
 
-forget.onclick = () => {
-  unpairError.hidden = true
-  unpair.showModal()
-}
-
-confirmForget.onclick = async () => {
-  if (!unpair.open || confirmForget.disabled) return
-  confirmForget.disabled = true
-  keepPaired.disabled = true
-  try {
-    const response = await deviceRequest({ remove:true })
-    if (response.status !== 204) throw Error()
-    unpair.close()
-    stop('Scan the code on the laptop to pair again.')
-    paired.hidden = toggle.disabled = true
-  } catch {
-    unpairError.hidden = false
-  } finally {
-    confirmForget.disabled = false
-    keepPaired.disabled = false
+function showLink(result) {
+  link = result
+  toggle.disabled = false
+  connection.classList.toggle('problem',result.state === 'retry')
+  if (result.state === 'ready') {
+    // Drop even stale QR fragments. The camera id is public, credentials
+    // are in a host-only HttpOnly cookie or in this tab's memory only.
+    if (location.hash || location.search) {
+      try { history.replaceState(null,'',location.pathname) } catch {}
+    }
+    toggle.textContent = 'Start camera'
+    restartPage = false
+    setConnection('Ready to connect')
+    tip.textContent = result.token
+      ? 'Ready for this session. Allow cookies in this browser to remember the laptop.'
+      : 'This browser remembers the laptop. Save this page to your home screen for next time.'
+  } else {
+    const join = result.state === 'join'
+    toggle.textContent = join ? 'Connect to laptop' : 'Check again'
+    setConnection(result.state === 'retry' ? 'Can’t reach laptop' : 'Connect this phone')
+    tip.textContent = result.message
   }
 }
+
+async function checkLink(join = false) {
+  if (stream || opening) return
+  pending?.abort()
+  const controller = pending = new AbortController()
+  connection.classList.remove('problem')
+  toggle.textContent = join ? 'Cancel request' : 'Checking laptop…'
+  toggle.disabled = !join
+  setConnection(join ? 'Waiting for approval' : 'Checking laptop…')
+  tip.textContent = join ? 'Tap Allow on the laptop to connect this phone.' : 'Keep both devices on the same Wi-Fi.'
+  const result = await phoneLink({invite:location.hash.slice(1),join,signal:controller.signal})
+  if (pending !== controller) return
+  pending = null
+  showLink(result)
+}
+
 let stream, socket, reconnectTimer, wakeLock, cancelFrames, watchdog
 let peerConnected = false
 const trackingLink = new TrackingLink()
@@ -145,6 +144,7 @@ function sendFrame(type, capturedAt, data, capture) {
 }
 
 const pose = new PoseTracker({
+  phone: true,
   onResult({ time, players: people }) {
     const capturedAt = clock.lookup(time)
     if (!peerConnected || capturedAt == null || time < epochStart) return
@@ -224,8 +224,8 @@ function connect() {
   setConnection('Connecting to laptop…')
   const url = new URL('/ws', location.href)
   url.protocol = 'wss:'
-  if (token) url.searchParams.set('token', token)
-  url.searchParams.set('id', id)
+  if (link.token) url.searchParams.set('token', link.token)
+  url.searchParams.set('id', link.id)
   const client = new WebSocket(url)
   socket = client
   lastReplyAt = performance.now()
@@ -247,11 +247,18 @@ function connect() {
     if (message.type === 'peer') {
       cameraName.textContent = message.name
       setConnection(message.connected ? 'Connected to laptop' : 'Waiting for laptop…', message.connected)
-      if (peerConnected) preview.open(client, id)
+      if (peerConnected) preview.open(client, link.id)
       else preview.close()
       resetView()
     }
-    if (message.type === 'reset') resetMotion(true)
+    if (message.type === 'reset') {
+      // Start a new flight on every phone, even without a laptop feed.
+      // Keep the pose tracker and its clothing/identity history intact.
+      epoch++
+      epochStart = performance.now()
+      clock.clearFrames()
+      resetMotion(true)
+    }
     if (message.type === 'recording') {
       recording.hidden = !message.active
       updateGuard()
@@ -265,9 +272,8 @@ function connect() {
     trackingLink.close()
     preview.close()
     if (event.code === 4401) {
-      if (unpair.open) unpair.close()
-      paired.hidden = toggle.disabled = true
-      stop('This link expired. Scan the current code on your laptop.')
+      stop()
+      checkLink()
     } else if (event.code === 4409) {
       stop('This camera is connected in another tab.')
     } else if (event.code === 4400) {
@@ -413,6 +419,7 @@ function processFrame(frame, now, capture) {
   const input = source(frame)
   const result = tracker.update(input, captured)
   workload.observe(now, tracker.frameMs, pose)
+  videoLoad.observe(stream.getVideoTracks()[0],tracker)
   const capturedAt = peerConnected ? clock.capture(captured) : undefined
   let startedPose = false
   if (capturedAt != null) {
@@ -420,7 +427,7 @@ function processFrame(frame, now, capture) {
     if (sendFrame('frame', capturedAt, { result, stats }, capture)) stats = undefined
     // The light scan is 416 px at most. Reuse this exposure's upright
     // 480 px ball image to avoid a second full camera read under load.
-    startedPose = pose.update(pose.reducedLoad ? tracker.canvas : input, captured, performance.now()-captured) === true
+    startedPose = pose.update(pose.reducedLoad || videoLoad.reuseDetector ? tracker.canvas : input, captured, performance.now()-captured) === true
     sharePreview(input, result, frameAt, capturedAt, startedPose)
   }
   guide.observe(result,width/height,captured)
@@ -433,15 +440,18 @@ function processFrame(frame, now, capture) {
   frameCount++
   if (frameAt - fpsStart >= 1000) {
     stats = telemetry(tracker,pose,frameCount * 1000 / (frameAt - fpsStart))
+    if (peerConnected) pose.observeCamera(stats)
     updateDiagnostics(Math.round(stats.fps))
+    diagnostics.textContent += ' · ' + Math.round(tracker.frameMs) + ' ms tracking'
     if (peerConnected) {
       diagnostics.textContent += trackingLink.datagrams ? ' · QUIC' : ' · WebSocket'
       const { lite } = workload.preview(now,!recording.hidden,litePreview || now < lightPreviewUntil)
       diagnostics.textContent += !lastPreview || now-lastPreview>1800 ? ' · Preview retrying' :
         lite ? ' · Preview lite' : ' · Preview live'
     }
-    if (peerConnected && pose.reducedLoad && pose.state === 'ready') {
-      diagnostics.textContent += ' · Lighter player scans'
+    if (peerConnected && pose.state === 'ready') {
+      diagnostics.textContent += ' · Players ' + stats.poseFps + ' Hz ' + pose.delegate
+      if (pose.reducedLoad || pose.limited) diagnostics.textContent += ' (lite)'
       if (pose.lateResults >= 3) players.textContent = 'Player detection too slow'
     }
     fpsStart = frameAt
@@ -523,6 +533,7 @@ async function keepAwake() {
 }
 
 function pause() {
+  cameraStart.cancel()
   resetUnlock()
   clearInterval(watchdog)
   cancelFrames?.()
@@ -557,7 +568,10 @@ function resume() {
       connect()
     }
     if (performance.now() - frameAt < 2000) return
-    if (performance.now() - frameAt > 8000) return stop('Camera paused. Start again to resume.')
+    if (performance.now() - frameAt > 8000) {
+      reportCamera('no_frames')
+      return stop('No camera frames. Tap Start camera to resume.')
+    }
     diagnostics.textContent = 'Camera paused · retrying…'
     resetView()
     cancelFrames()
@@ -566,7 +580,8 @@ function resume() {
   }, 2000)
 }
 
-function stop(message = defaultTip) {
+function stop(message = defaultTip,title) {
+  opening = false
   if (guard.open) guard.close()
   dim.hidden = true
   pause()
@@ -580,40 +595,92 @@ function stop(message = defaultTip) {
   placeholder.hidden = false
   status.hidden = diagnostics.hidden = rotate.hidden = true
   resetMotion()
-  setConnection('Camera off')
+  setConnection(message === defaultTip ? 'Camera off' : title || message)
+  connection.classList.toggle('problem',message !== defaultTip)
+  toggle.disabled = false
   toggle.textContent = 'Start camera'
   toggle.classList.remove('running')
-  tip.textContent = message
+  tip.hidden = false
+  tip.textContent = title ? message : defaultTip
+}
+
+function cameraFailed(error) {
+  const status = error.status || 'start_failed'
+  reportCamera(status)
+  stop(error.title ? error.message : 'Reload the page and tap Start camera again.',error.title || 'Camera could not start')
+  if (['access_timeout','busy','unavailable','preview_timeout'].includes(status)) {
+    simpleCamera = true
+    try { sessionStorage.setItem('jonglage.simpleCamera','1') } catch {}
+  }
+  // A timed-out browser request cannot be cancelled. Reloading discards
+  // it before the next tap. Keep in-memory-only pairings in the same tab.
+  if (error.timedOut && !link?.token) {
+    restartPage = true
+    toggle.textContent = 'Reload camera page'
+  }
 }
 
 async function start() {
-  toggle.disabled = true
+  opening = true
+  toggle.textContent = 'Cancel'
+  connection.classList.remove('problem')
   setConnection('Opening camera…')
+  tip.textContent = 'Allow camera access if your browser asks.'
   try {
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: false,
-      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }
-    })
-    video.srcObject = stream
-    await video.play()
-    stream.getVideoTracks()[0].onended = () => stop('Camera interrupted. Start again to resume.')
+    claimCamera()
+    const opened = await cameraStart.open(startupProgress,simpleCamera)
+    if (!opened) return
+    stream = opened
+    opening = false
+    videoLoad = new PhoneVideo()
+    stream.getVideoTracks()[0].onended = () => {
+      if (stream === opened) {
+        reportCamera('ended')
+        stop('Camera interrupted. Tap Start camera to resume.')
+      }
+    }
     placeholder.hidden = true
     status.hidden = diagnostics.hidden = rotate.hidden = dim.hidden = false
     toggle.textContent = 'Stop camera'
     toggle.classList.add('running')
     tip.textContent = 'Sideways? Tap Rotate until everyone is upright. Keep heads and feet in view.'
-    resume()
+    if (document.hidden) setConnection('Camera paused · return to this page')
+    else resume()
+    reportCamera('started')
   } catch (error) {
-    stop(error.name === 'NotAllowedError'
-      ? 'Allow camera access in your browser settings, then try again.'
-      : 'Could not open the camera. Close other camera apps and try again.')
-  } finally {
-    toggle.disabled = false
+    cameraFailed(error)
   }
 }
 
-toggle.addEventListener('click', () => stream ? stop() : start())
-window.addEventListener('pagehide', () => stop())
+toggle.addEventListener('click', () => {
+  if (pending) {
+    if (!link || toggle.disabled) return
+    pending.abort()
+    pending = null
+    showLink(link)
+  } else if (opening || stream) stop()
+  else if (restartPage) location.reload()
+  else if (link.state === 'ready') start()
+  else checkLink(link.state === 'join')
+})
+window.addEventListener('pagehide', () => {
+  pending?.abort()
+  pending = null
+  if (stream || opening) stop()
+})
+window.addEventListener('pageshow', event => {
+  if (event.persisted && !link?.token) checkLink()
+})
+// A scan can navigate only the fragment of an already open shortcut.
+// Another tab can also pair this browser while the shortcut is in the background.
+window.addEventListener('hashchange', () => {
+  if (location.hash) checkLink()
+})
+function retryLink() {
+  if (!pending && link?.state !== 'ready' && !document.hidden) checkLink()
+}
+window.addEventListener('online',retryLink)
+window.addEventListener('focus',retryLink)
 video.addEventListener('resize', () => updateGeometry())
 new ResizeObserver(layout).observe(view)
 function reorient() {
@@ -624,16 +691,11 @@ if (screen.orientation?.addEventListener) screen.orientation.addEventListener('c
 else window.addEventListener('orientationchange', reorient)
 
 document.addEventListener('visibilitychange', () => {
-  if (!stream || toggle.disabled) return
+  if (!stream) return retryLink()
   if (document.hidden) return pause()
-  video.play().then(resume).catch(() => stop('Camera paused. Start again to resume.'))
+  cameraStart.resume(stream).then(active => {
+    if (active && stream === active) resume()
+  }).catch(cameraFailed)
 })
 
-toggle.disabled = true
-if ((await pairDevice() || token) && navigator.mediaDevices?.getUserMedia) {
-  toggle.disabled = false
-} else {
-  tip.textContent = token || !paired.hidden
-    ? 'Open the secure pairing link in Safari or Chrome to enable camera access.'
-    : 'Scan the pairing code on your laptop to connect this phone.'
-}
+checkLink()

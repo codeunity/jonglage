@@ -6,6 +6,61 @@ use super::{Sample, View};
 const GRAVITY: f64 = 0.00014;
 
 impl View {
+    // Measure lateral travel in radii of the larger endpoint, so a close
+    // pass towards the lens doesn't get exaggerated. Endpoints alone can
+    // belong to different blue objects. Require actual motion along the
+    // chord, a rise above it and support on both sides of any occlusion.
+    pub(super) fn pass_width(&self, from: Sample, to: Sample) -> f64 {
+        let duration = to.t - from.t;
+        let radius = from.r.max(to.r);
+        let dx = to.x - from.x;
+        let width = dx.abs() / radius;
+        if !(600.0..=1450.).contains(&duration)
+            || from.confidence.min(to.confidence) < 0.5
+            || from.r.min(to.r) < 0.42 * radius
+            || width < 7.
+        {
+            return 0.;
+        }
+        let mut last = from;
+        let mut steps = 0;
+        let mut ascent = 0;
+        let mut descent = 0;
+        let mut gap = 0.0_f64;
+        let mut height = 0.0_f64;
+        for &p in self.path.iter().filter(|p| p.t > from.t && p.t <= to.t) {
+            let f = (p.t - from.t) / duration;
+            let x = (p.x - from.x) * dx.signum() / radius;
+            let y = (from.y + (to.y - from.y) * f - p.y) / radius;
+            let step = (p.x - last.x) * dx.signum() / radius;
+            if step < -1.5
+                || (x - f * width).abs() > 1.75 + 0.15 * width
+                || y < -1.5
+                || !(0.33..=1.6).contains(&(p.r / radius))
+            {
+                return 0.;
+            }
+            gap = gap.max(p.t - last.t);
+            height = height.max(y);
+            if step > 0.3 {
+                steps += 1;
+                if f < 0.5 && last.y - p.y > 0.15 * radius {
+                    ascent += 1;
+                }
+                if f > 0.5 && p.y - last.y > 0.15 * radius {
+                    descent += 1;
+                }
+            }
+            last = p;
+        }
+        let tracked = gap <= 230. || (gap < duration * 0.68 && ascent >= 3 && descent >= 3);
+        if tracked && height > 2. && steps >= 4 {
+            width
+        } else {
+            0.
+        }
+    }
+
     // At the top edge of the frame a header may only show a few ball
     // radii of travel. Check two measured flight legs next to a fresh
     // face landmark instead of lowering the general reversal threshold.
@@ -389,6 +444,29 @@ mod tests {
             r: 0.02,
             confidence: 1.,
         }
+    }
+
+    #[test]
+    fn a_pass_needs_measured_travel_on_both_sides_of_an_occlusion() {
+        let mut view = View::default();
+        for i in 0..=20 {
+            let f = f64::from(i) / 20.;
+            view.path
+                .push_back(at(1000. * f, 0.7 - 0.4 * f, 0.65 - 0.8 * f * (1. - f)));
+        }
+        let from = view.path[0];
+        let to = view.path[20];
+        assert!((view.pass_width(from, to) - 20.).abs() < 1e-6);
+        let mid = view.path[10];
+        view.path[10].x = 0.12;
+        assert_eq!(view.pass_width(from, to), 0.);
+        view.path[10] = mid;
+        view.path[10].r *= 2.;
+        assert_eq!(view.pass_width(from, to), 0.);
+        view.path.drain(6..15);
+        assert!((view.pass_width(from, to) - 20.).abs() < 1e-6);
+        view.path.drain(2..6);
+        assert_eq!(view.pass_width(from, to), 0.);
     }
 
     #[test]

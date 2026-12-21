@@ -2,7 +2,7 @@
 // The Rust decoder is in src/packets/wire.rs. Keep times and the ball in
 // doubles. pose.js already rounds image landmarks to 1/10000, depth and
 // body measurements to 1/1000, and colours to bytes.
-export function encodeTracking({type,width,height,capturedAt,epoch,result,stats,players}, capture) {
+export function encodeTracking({type,width,height,capturedAt,epoch,result,stats,players}, capture, readback=false) {
   const pose = type === 'pose'
   const count = pose ? players.length : 0
   if ((!pose && type !== 'frame') || count > 6 || epoch > 0xffffffff) return null
@@ -10,7 +10,9 @@ export function encodeTracking({type,width,height,capturedAt,epoch,result,stats,
   // interval and host clock sync. Omit an invalid age after a long pause.
   const sendAgeMs = !pose && stats && capture ? performance.now() - capture.time : NaN
   const timed = sendAgeMs >= 0 && sendAgeMs <= 10000
-  const data = new DataView(new ArrayBuffer(20 + (pose ? count*288 : timed ? 80 : 72)))
+  const copy = readback && !pose && Number.isFinite(stats?.readbackMs) &&
+    stats.readbackMs >= 0 && stats.readbackMs <= stats.frameMs
+  const data = new DataView(new ArrayBuffer(20 + (pose ? count*288 : 72 + (timed ? 8 : 0) + (copy ? 8 : 0))))
   let at = 0
   const byte = n => data.setUint8(at++,n)
   const u16 = n => { data.setUint16(at,n,true); at+=2 }
@@ -18,7 +20,7 @@ export function encodeTracking({type,width,height,capturedAt,epoch,result,stats,
   const rgb = c => { byte(c[0]); byte(c[1]); byte(c[2]) }
   const flags = (result ? 1 : 0) | (result?.hit ? 2 : 0) | (result?.hitTime != null ? 4 : 0) |
     (stats ? 8 : 0) | (stats?.wasm ? 16 : 0) |
-    (timed ? 32 : 0) | (timed && capture.captureTimeAvailable ? 64 : 0)
+    (timed ? 32 : 0) | (timed && capture.captureTimeAvailable ? 64 : 0) | (copy ? 128 : 0)
   byte(74); byte(49) // J1
   byte(pose ? 2 : 1)
   byte(pose ? count : flags)
@@ -32,6 +34,7 @@ export function encodeTracking({type,width,height,capturedAt,epoch,result,stats,
     if (stats) {
       f64(stats.frameMs); f64(stats.poseMs); f64(stats.fps); f64(stats.poseFps)
       if (timed) f64(sendAgeMs)
+      if (copy) f64(stats.readbackMs)
     }
   } else for (const {id,shirt,appearance:a,landmarks} of players) {
     if (id !== (id|0) || landmarks.length !== 33) return null
@@ -62,6 +65,7 @@ export function encodeTracking({type,width,height,capturedAt,epoch,result,stats,
 export class TrackingLink {
   binary = false
   timing = false
+  readback = false
   #link
   #waitingHit
   #reliableUntil = 0
@@ -80,6 +84,7 @@ export class TrackingLink {
       this.close()
       this.binary = message.binary === 1
       this.timing = this.binary && message.timing === 1
+      this.readback = this.binary && message.readback === 1
       this.#reliableUntil = 0
       this.#waitingHit = undefined
       if (message.connected && this.binary && message.transport && typeof WebTransport === 'function') {
@@ -120,7 +125,7 @@ export class TrackingLink {
   }
 
   send(socket,packet,capture) {
-    const data = this.binary && encodeTracking(packet,this.timing && capture)
+    const data = this.binary && encodeTracking(packet,this.timing && capture,this.readback)
     const link = this.#link
     const hit = packet.result?.hit
     // Keep hits on the reliable stream together with subsequent frames
@@ -139,6 +144,9 @@ export class TrackingLink {
     if (hit && link) {
       this.#waitingHit = packet.capturedAt
       this.#reliableUntil = performance.now() + 500
+    }
+    if (!data && packet.stats?.readbackMs != null) {
+      packet = {...packet,stats:{...packet.stats,readbackMs:undefined}}
     }
     socket.send(data || JSON.stringify(packet))
     return true

@@ -1,23 +1,17 @@
 use super::*;
 
 impl Dashboard {
-    pub(super) fn refresh_devices(&mut self) {
-        match capture::devices() {
-            Ok(names) => self.devices = names,
-            Err(e) => self.message = Some(e),
-        }
-    }
     pub(super) fn dialogs(&mut self, ctx: &egui::Context, now: f64) {
         let Some(dialog) = self.dialog else {
             return;
         };
         let (icon, title, width): (&str, &str, f32) = match dialog {
+            Dialog::Recording => ("circle-dot", "Record session", 472.),
             Dialog::Cameras => ("video", "Camera setup", 634.),
             Dialog::Pair => ("smartphone", "Add phone camera", 394.),
             Dialog::Help => ("circle-help", "How to play", 456.),
             Dialog::History => ("history", "Rounds & decisions", 570.),
             Dialog::Audio => ("audio-lines", "Game sounds", 500.),
-            Dialog::Device => ("video", "Laptop camera", 412.),
             Dialog::Replay => ("box", "3D view & replay", 1380.),
             Dialog::Camera(id) => (
                 "video",
@@ -99,9 +93,9 @@ impl Dashboard {
                     .max_height(height)
                     .auto_shrink([false, true])
                     .show(ui, |ui| match dialog {
-                        Dialog::Pair => self.pair(ui, ctx),
+                        Dialog::Recording => self.record_session(ui, now),
+                        Dialog::Pair => self.pair(ui, ctx, now),
                         Dialog::Audio => self.audio(ui, now),
-                        Dialog::Device => self.device(ui),
                         Dialog::Help => self.help(ui),
                         Dialog::History => self.history(ui),
                         Dialog::Camera(id) => self.camera_details(ui, id, now),
@@ -115,9 +109,40 @@ impl Dashboard {
         }
     }
 
-    fn pair(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+    pub(super) fn phone_request(&self, ui: &mut Ui, number: u64, ip: std::net::IpAddr) {
+        ui.push_id(("phone-request", number), |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(ip.to_string())
+                        .font(bold(15.))
+                        .color(WHITE),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if Control::new("Allow phone")
+                        .size(14.)
+                        .kind(Kind::Primary)
+                        .button(ui, &self.assets, "allow")
+                    {
+                        self.server.decide_phone(number, true);
+                    }
+                    if Control::new("Dismiss")
+                        .size(14.)
+                        .button(ui, &self.assets, "dismiss")
+                    {
+                        self.server.decide_phone(number, false);
+                    }
+                });
+            });
+        });
+    }
+
+    fn pair(&mut self, ui: &mut Ui, ctx: &egui::Context, now: f64) {
         if let Some(url) = &self.server.pairing.url {
-            ui.label("Scan once in Chrome on the same Wi-Fi.");
+            if let Some(&(number, ip)) = self.server.pending_phones().first() {
+                ui.label("Allow only a phone you recognize.");
+                self.phone_request(ui, number, ip);
+            }
+            ui.label("Open your shortcut or scan the code on the same Wi-Fi. Tap Start camera and allow camera access.");
             if self.qr.is_none()
                 && let Ok(code) = qrcode::QrCode::new(url)
             {
@@ -143,11 +168,32 @@ impl Dashboard {
                     ui.image((tex.id(), Vec2::splat(width * (250. / width).floor())));
                 });
             }
-            ui.monospace(url.split('#').next().unwrap_or_default());
-            ui.label("After pairing, bookmark the page or add it to your home screen. Reopen it and tap Start camera next time.");
-            ui.weak(
-                "Keep the laptop at the same Wi-Fi address. The invitation expires on restart.",
-            );
+            ui.vertical_centered(|ui| {
+                ui.monospace(url.split('#').next().unwrap_or_default());
+                ui.weak("Save the page to your home screen to skip the scan next time.");
+            });
+            ui.separator();
+            let phones = self
+                .board
+                .cameras
+                .iter()
+                .filter(|(id, camera)| **id != 0 && camera.fresh(now))
+                .count();
+            ui.horizontal(|ui| {
+                match phones {
+                    0 => ui.colored_label(MUTED, "Waiting for a phone…"),
+                    1 => ui.colored_label(GREEN, "1 phone live"),
+                    n => ui.colored_label(GREEN, format!("{n} phones live")),
+                };
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if Control::new("Done")
+                        .kind(Kind::Primary)
+                        .button(ui, &self.assets, "done")
+                    {
+                        self.dialog = None;
+                    }
+                });
+            });
         } else {
             ui.label(
                 self.phone_error
@@ -160,11 +206,10 @@ impl Dashboard {
     fn audio(&mut self, ui: &mut Ui, now: f64) {
         let muted = self.settings.muted;
         ui.horizontal(|ui| {
-            if Control::new(if muted { "Unmute" } else { "Mute" })
-                .icon(if muted { "volume-x" } else { "volume-2" })
-                .kind(if muted { Kind::Muted } else { Kind::Normal })
-                .button(ui, &self.assets, "mute")
-            {
+            // Keep Test score out of the previous click target when the
+            // sound label changes from Sound on to Muted.
+            let (sound, _) = ui.allocate_exact_size(vec2(136., 36.), egui::Sense::hover());
+            if Control::sound(muted).draw(ui, &self.assets, sound, "mute") {
                 self.settings.muted = !muted;
             }
             if Control::new("Test score")
@@ -236,42 +281,6 @@ impl Dashboard {
         ui.weak("Choices save automatically. Previews play even when muted.");
         if let Some(error) = self.sound.error() {
             ui.colored_label(WARM, error);
-        }
-    }
-    fn device(&mut self, ui: &mut Ui) {
-        let running = self.board.cameras.contains_key(&0);
-        if running {
-            ui.label("Stop the laptop camera to switch inputs.");
-        }
-        let name = &self.settings.video_device;
-        egui::ComboBox::from_id_salt("input")
-            .width(ui.available_width())
-            .truncate()
-            .selected_text(if name.is_empty() {
-                "First available"
-            } else {
-                name
-            })
-            .show_ui(ui, |ui| {
-                ui.add_enabled_ui(!running, |ui| {
-                    ui.selectable_value(
-                        &mut self.settings.video_device,
-                        String::new(),
-                        "First available",
-                    );
-                    for name in &self.devices {
-                        ui.selectable_value(&mut self.settings.video_device, name.clone(), name);
-                    }
-                });
-            });
-        if self.devices.is_empty() {
-            ui.weak("No cameras found. Check your connection and FFmpeg.");
-        }
-        if Control::new("Refresh devices")
-            .icon("video")
-            .button(ui, &self.assets, "refresh")
-        {
-            self.refresh_devices();
         }
     }
 
@@ -347,7 +356,10 @@ impl Dashboard {
         }
     }
 
-    fn camera_details(&self, ui: &mut Ui, id: u32, now: f64) {
+    fn camera_details(&mut self, ui: &mut Ui, id: u32, now: f64) {
+        if let Some(&(number, ip)) = self.server.pending_phones().first() {
+            self.phone_request(ui, number, ip);
+        }
         let Some(cam) = self.board.cameras.get(&id) else {
             ui.label("This camera disconnected.");
             return;

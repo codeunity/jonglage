@@ -594,6 +594,69 @@ fn two_independent_views_can_resolve_a_pass_but_not_a_repeat() {
 }
 
 #[test]
+fn flight_can_outweigh_overlapping_players_but_one_weak_id_switch_cannot() {
+    let trial = |widths: &[f64], weak_switch: bool| {
+        let mut game = Game {
+            team: true,
+            score: 1,
+            last_time: Some(1000.),
+            ..Default::default()
+        };
+        for (id, &width) in (0..).zip(widths) {
+            for frame in 0..=23 {
+                let f = f64::from(frame) / 18.;
+                let t = 1000. + 50. * f64::from(frame);
+                let x = 0.25 + width * f.min(1.);
+                let y = if f < 1. {
+                    0.72 - 0.8 * f * (1. - f)
+                } else {
+                    0.72 - 0.6 * (f - 1.)
+                };
+                game.input(id, &observation(t, x, y, None));
+            }
+            let x = 0.25 + width;
+            game.input(
+                id,
+                &player_pose(1900., x, 0.5, &[(27, x, 0.72), (28, x, 0.88)]),
+            );
+            let view = &game.views[&id];
+            game.locations.insert(id, view.path[0]);
+            game.reports.insert(id, 1000.);
+            let mut old = view.contact(view.path[18]).0.unwrap();
+            old.pose_time = 1000.;
+            old.x = 0.25;
+            if weak_switch {
+                if id != 0 {
+                    continue;
+                }
+                old.id += 1;
+                old.x = 0.05;
+                old.distance = 2.;
+            }
+            game.last.insert(id, old);
+        }
+        game.decide(Pending {
+            time: 1900.,
+            votes: game.views.keys().map(|&id| (id, 1900.)).collect(),
+            upper: false,
+        });
+        game.calls[0]
+    };
+    let pass = trial(&[0.4, 0.3, 0.01], false);
+    assert_eq!(
+        (pass.score, pass.evidence),
+        (2, "Pass confirmed by ball flight")
+    );
+    assert_eq!(trial(&[0.4, 0.01, 0.01], false).kind, "repeat");
+    let repeat = trial(&[0.01; 3], true);
+    assert_eq!(
+        (repeat.score, repeat.evidence),
+        (1, "Same position across cameras")
+    );
+    assert_eq!(trial(&[0.01; 2], true).kind, "count");
+}
+
+#[test]
 fn manual_end_discards_pending_frames_and_undo_restores_the_score_once() {
     let mut game = Game::default();
     game.adjust(500., 10);

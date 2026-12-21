@@ -11,7 +11,7 @@ export class PhoneWorkload {
   #lastCheck = -Infinity
 
   observe(now,frameMs,pose) {
-    if (frameMs >= 18 || pose.ms >= 210 || pose.lateResults || pose.reducedLoad) {
+    if (frameMs >= 18 || pose.ms >= 210 || pose.lateResults || pose.reducedLoad || pose.limited) {
       this.#limitedUntil = now + 3000
     }
   }

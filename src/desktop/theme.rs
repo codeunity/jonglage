@@ -228,6 +228,20 @@ pub struct Control<'a> {
     tip: &'a str,
 }
 impl<'a> Control<'a> {
+    pub fn sound(muted: bool) -> Self {
+        if muted {
+            Self::new("Muted")
+                .icon("volume-x")
+                .kind(Kind::Muted)
+                .tip("Turn game sound on")
+        } else {
+            Self::new("Sound on")
+                .icon("volume-2")
+                .kind(Kind::Primary)
+                .tip("Mute game sound")
+        }
+    }
+
     pub fn new(label: &'a str) -> Self {
         Self {
             label,
@@ -315,16 +329,16 @@ impl<'a> Control<'a> {
                 if self.kind == Kind::Primary { 12 } else { 8 },
             ),
             Kind::Muted => (
-                Color::from_rgb(255, 242, 230),
-                Color::from_rgb(64, 31, 9),
-                WHITE,
+                Color::from_rgb(75, 30, 36),
+                Color::from_rgb(255, 216, 218),
+                Color::from_rgb(199, 87, 94),
                 12,
             ),
             Kind::Glass => (
                 Color::from_rgba_unmultiplied(25, 33, 43, 196),
                 WHITE,
                 LINE,
-                11,
+                12,
             ),
             Kind::Circle => (white_overlay(20), WHITE, white_overlay(78), 60),
             Kind::Normal => (SURFACE, WHITE, white_overlay(40), 10),

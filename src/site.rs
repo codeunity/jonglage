@@ -13,6 +13,11 @@ use std::{io, net::SocketAddrV4, path::PathBuf, sync::Arc};
 use tokio::{fs::File, io::AsyncReadExt};
 use tokio_util::io::ReaderStream;
 
+#[cfg(feature = "desktop")]
+mod camera_status;
+#[cfg(feature = "desktop")]
+mod requests;
+
 #[derive(Clone, Serialize)]
 pub struct Pairing {
     pub token: String,
@@ -28,6 +33,10 @@ pub struct State {
     public: PathBuf,
     pub relay: relay::Relay,
     pub identity: Option<Arc<Identity>>,
+    #[cfg(feature = "desktop")]
+    requests: Arc<std::sync::Mutex<requests::Requests>>,
+    #[cfg(feature = "desktop")]
+    camera_status: Arc<std::sync::Mutex<camera_status::Log>>,
 }
 
 impl State {
@@ -43,7 +52,32 @@ impl State {
             public: std::fs::canonicalize("public")?,
             relay: relay::Relay::default(),
             identity: None,
+            #[cfg(feature = "desktop")]
+            requests: Default::default(),
+            #[cfg(feature = "desktop")]
+            camera_status: Default::default(),
         })
+    }
+
+    #[cfg(feature = "desktop")]
+    pub fn enable_phone_requests(&self) {
+        self.requests.lock().unwrap().native = true;
+    }
+
+    #[cfg(feature = "desktop")]
+    pub fn pending_phones(&self) -> Vec<(u64, std::net::IpAddr)> {
+        self.requests
+            .lock()
+            .unwrap()
+            .pending(std::time::Instant::now())
+    }
+
+    #[cfg(feature = "desktop")]
+    pub fn decide_phone(&self, number: u64, allow: bool) {
+        self.requests
+            .lock()
+            .unwrap()
+            .decide(number, allow, std::time::Instant::now())
     }
 
     pub fn for_phone(&self, host: SocketAddrV4) -> Self {
@@ -57,18 +91,59 @@ impl State {
 
 pub fn router(state: State) -> Router {
     let app = Arc::new(state);
-    Router::new()
+    let routes = Router::new()
         .route("/ws", get(upgrade))
-        .route("/api/device", axum::routing::post(enroll))
+        .route("/api/device", axum::routing::post(enroll));
+    #[cfg(feature = "desktop")]
+    let routes = routes.route(
+        "/api/camera-status",
+        axum::routing::post(camera_status::record),
+    );
+    routes
         .fallback(get(file))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app)
 }
 
-// The QR secret lasts one process. Exchange it once, over the phone TLS
-// listener, for a host-only camera credential that JavaScript cannot read.
+fn unpaired(_state: &State) -> Response {
+    let response = StatusCode::UNAUTHORIZED.into_response();
+    #[cfg(feature = "desktop")]
+    if _state.requests.lock().unwrap().native {
+        return ([("x-jonglage-pairing", "request")], response).into_response();
+    }
+    response
+}
+
+fn paired(identity: &Identity, id: &str, issue: bool) -> Response {
+    let mut res = (
+        StatusCode::NO_CONTENT,
+        [("x-jonglage-camera", id.to_owned())],
+    )
+        .into_response();
+    if issue {
+        let cookie = format!(
+            "__Host-jonglage={id}.{}; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000",
+            identity.sign(id)
+        );
+        res.headers_mut()
+            .insert(header::SET_COOKIE, HeaderValue::from_str(&cookie).unwrap());
+    }
+    res
+}
+
+// For browsers that refuse cookies. This grants access to the camera's
+// two sockets only, and expires with the current process's invitation.
+fn session_scope(state: &State, id: &str) -> String {
+    format!("camera-session:{}:{id}", state.pairing.token)
+}
+
+// Exchange a QR invitation or explicit desktop approval for a host-only
+// credential. Never put the request or long-lived credential in a URL.
 async fn enroll(
     AppState(state): AppState<Arc<State>>,
+    #[cfg(feature = "desktop")] peer: Option<
+        axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    >,
     headers: HeaderMap,
     Query(params): Query<Connect>,
 ) -> Response {
@@ -78,38 +153,64 @@ async fn enroll(
     if headers
         .get(header::ORIGIN)
         .is_none_or(|o| o != format!("https://{}", state.hosts[0]).as_str())
-        || !valid_id(&params.id)
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let mut res = StatusCode::NO_CONTENT.into_response();
-    if params.forget != "1" && !headers.contains_key(header::AUTHORIZATION) {
-        return if remembered(&state, &headers, &params.id) {
-            res
-        } else {
-            StatusCode::UNAUTHORIZED.into_response()
-        };
+    let authorization = headers.get(header::AUTHORIZATION);
+    let recover = params.id.is_empty() && params.forget != "1" && authorization.is_none();
+    if !recover && !valid_id(&params.id) {
+        return StatusCode::FORBIDDEN.into_response();
     }
-    let cookie = if params.forget == "1" {
-        if !remembered(&state, &headers, &params.id) {
-            return StatusCode::UNAUTHORIZED.into_response();
+    let id = params.id.as_str();
+    if params.forget == "1" || authorization.is_none() {
+        let Some((verified, legacy)) = remembered(&state, &headers, (!recover).then_some(id))
+        else {
+            return unpaired(&state);
+        };
+        if params.forget == "1" {
+            let clear = "__Host-jonglage=; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=0";
+            return (StatusCode::NO_CONTENT, [(header::SET_COOKIE, clear)]).into_response();
         }
-        "__Host-jonglage=; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=0".to_owned()
-    } else {
-        if headers
-            .get(header::AUTHORIZATION)
-            .is_none_or(|h| h != format!("Bearer {}", state.pairing.token).as_str())
-        {
-            return StatusCode::UNAUTHORIZED.into_response();
-        }
-        format!(
-            "__Host-jonglage={}; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000",
-            identity.sign(&params.id)
-        )
+        return paired(identity, verified, legacy);
+    }
+    let Some(auth) = authorization.and_then(|h| h.to_str().ok()) else {
+        return unpaired(&state);
     };
-    res.headers_mut()
-        .insert(header::SET_COOKIE, HeaderValue::from_str(&cookie).unwrap());
-    res
+    if auth == format!("Bearer {}", state.pairing.token) {
+        return paired(identity, id, true);
+    }
+    #[cfg(feature = "desktop")]
+    if let Some((verb @ ("Request" | "Cancel"), secret)) = auth.split_once(' ') {
+        use requests::Reply;
+        let Some(axum::Extension(axum::extract::ConnectInfo(addr))) = peer else {
+            return StatusCode::FORBIDDEN.into_response();
+        };
+        let result = state.requests.lock().unwrap().poll(
+            addr.ip(),
+            id,
+            secret,
+            verb == "Cancel",
+            std::time::Instant::now(),
+        );
+        match result {
+            Reply::Denied => return StatusCode::FORBIDDEN.into_response(),
+            Reply::Pending => return StatusCode::ACCEPTED.into_response(),
+            Reply::Cancelled => return StatusCode::NO_CONTENT.into_response(),
+            Reply::Full => {
+                return (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "60")])
+                    .into_response();
+            }
+            Reply::Granted => {
+                let session = identity.sign(&session_scope(&state, id));
+                return (
+                    [("x-jonglage-session", session)],
+                    paired(identity, id, true),
+                )
+                    .into_response();
+            }
+        }
+    }
+    unpaired(&state)
 }
 
 fn valid_id(id: &str) -> bool {
@@ -119,20 +220,27 @@ fn valid_id(id: &str) -> bool {
             .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))
 }
 
-fn remembered(state: &State, headers: &HeaderMap, id: &str) -> bool {
-    state.phone
-        && valid_id(id)
-        && state.identity.as_ref().is_some_and(|identity| {
-            headers
-                .get_all(header::COOKIE)
-                .iter()
-                .filter_map(|v| v.to_str().ok())
-                .flat_map(|v| v.split(';'))
-                .any(|part| {
-                    part.trim()
-                        .strip_prefix("__Host-jonglage=")
-                        .is_some_and(|tag| identity.verify(id, tag))
-                })
+// A signed cookie now carries the camera ID so shortcuts can recover it
+// after site storage loss. Old tag-only cookies need their original ID.
+fn remembered<'a>(
+    state: &State,
+    headers: &'a HeaderMap,
+    expected: Option<&'a str>,
+) -> Option<(&'a str, bool)> {
+    let identity = state.identity.as_ref().filter(|_| state.phone)?;
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .find_map(|part| {
+            let value = part.trim().strip_prefix("__Host-jonglage=")?;
+            let (id, tag, legacy) = match value.split_once('.') {
+                Some((id, tag)) => (id, tag, false),
+                None => (expected?, value, true),
+            };
+            (valid_id(id) && expected.is_none_or(|hint| hint == id) && identity.verify(id, tag))
+                .then_some((id, legacy))
         })
 }
 
@@ -296,7 +404,13 @@ fn paired_socket(state: &State, uri: &Uri, headers: &HeaderMap, params: &Connect
         && headers
             .get(header::ORIGIN)
             .is_some_and(|h| h == origin.as_str())
-        && (params.token == state.pairing.token || remembered(state, headers, &params.id))
+        && (params.token == state.pairing.token
+            || remembered(state, headers, Some(&params.id)).is_some()
+            || (state.phone
+                && !params.token.is_empty()
+                && state.identity.as_ref().is_some_and(|identity| {
+                    identity.verify(&session_scope(state, &params.id), &params.token)
+                })))
 }
 
 async fn upgrade(
@@ -338,13 +452,32 @@ mod tests {
         bearer: &str,
         cookie: &str,
     ) -> Response {
-        let mut req =
-            Request::post(format!("/api/device?id={query}")).header(header::HOST, &state.hosts[0]);
+        let auth = (!bearer.is_empty()).then(|| format!("Bearer {bearer}"));
+        device(state, query, origin, auth.as_deref(), cookie).await
+    }
+
+    async fn device(
+        state: &State,
+        query: &str,
+        origin: &str,
+        auth: Option<&str>,
+        cookie: &str,
+    ) -> Response {
+        let path = if query.is_empty() {
+            "/api/device".to_owned()
+        } else {
+            format!("/api/device?id={query}")
+        };
+        let peer: std::net::SocketAddr = "192.0.2.24:55577".parse().unwrap();
+        let mut req = Request::post(path)
+            .extension(axum::extract::ConnectInfo(peer))
+            .header("x-forwarded-for", "198.51.100.10")
+            .header(header::HOST, &state.hosts[0]);
         if !origin.is_empty() {
             req = req.header(header::ORIGIN, origin);
         }
-        if !bearer.is_empty() {
-            req = req.header(header::AUTHORIZATION, format!("Bearer {bearer}"));
+        if let Some(auth) = auth {
+            req = req.header(header::AUTHORIZATION, auth);
         }
         if !cookie.is_empty() {
             req = req.header(header::COOKIE, cookie);
@@ -353,6 +486,100 @@ mod tests {
             .oneshot(req.body(Body::empty()).unwrap())
             .await
             .unwrap()
+    }
+
+    #[cfg(feature = "desktop")]
+    #[tokio::test]
+    async fn shortcut_requests_require_desktop_approval_and_bind_both_camera_sockets() {
+        let host: SocketAddrV4 = "127.0.0.1:4174".parse().unwrap();
+        let mut laptop = State::laptop(4173, "invite".into()).unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("jonglage-approval-test-{}", std::process::id()));
+        let path = dir.join("identity.json");
+        laptop.identity = Some(Arc::new(Identity::load(&path, *host.ip(), true).unwrap()));
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        let phone = laptop.for_phone(host);
+        let auth = Some("Request 1234567890abcdef1234567890abcdef");
+        assert!(
+            !post(&phone, "", ORIGIN, "", "")
+                .await
+                .headers()
+                .contains_key("x-jonglage-pairing")
+        );
+        assert_eq!(
+            device(&phone, CAMERA, ORIGIN, auth, "").await.status(),
+            StatusCode::FORBIDDEN
+        );
+        laptop.enable_phone_requests();
+        let unpaired = post(&phone, "", ORIGIN, "", "").await;
+        assert_eq!(unpaired.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(unpaired.headers()["x-jonglage-pairing"], "request");
+        for (origin, credentials) in [("null", auth), (ORIGIN, Some("Request invalid"))] {
+            assert_eq!(
+                device(&phone, CAMERA, origin, credentials, "")
+                    .await
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        assert!(laptop.pending_phones().is_empty());
+        for _ in 0..2 {
+            let res = device(&phone, CAMERA, ORIGIN, auth, "").await;
+            assert_eq!(res.status(), StatusCode::ACCEPTED);
+            assert!(!res.headers().contains_key(header::SET_COOKIE));
+            assert!(!res.headers().contains_key("x-jonglage-session"));
+        }
+        let pending = laptop.pending_phones();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].1.to_string(), "192.0.2.24");
+        let second = Some("Request aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let full = device(&phone, OTHER, ORIGIN, second, "").await;
+        assert_eq!(full.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(full.headers().contains_key(header::RETRY_AFTER));
+        laptop.decide_phone(pending[0].0, true);
+        assert!(laptop.pending_phones().is_empty());
+        assert_eq!(
+            device(&phone, OTHER, ORIGIN, auth, "").await.status(),
+            StatusCode::FORBIDDEN
+        );
+        let granted = device(&phone, CAMERA, ORIGIN, auth, "").await;
+        assert_eq!(granted.status(), StatusCode::NO_CONTENT);
+        assert_eq!(granted.headers()["x-jonglage-camera"], CAMERA);
+        assert!(granted.headers().contains_key(header::SET_COOKIE));
+        assert_eq!(
+            device(&phone, CAMERA, ORIGIN, auth, "").await.status(),
+            StatusCode::FORBIDDEN
+        );
+        let session = granted.headers()["x-jonglage-session"].to_str().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, phone.hosts[0].parse().unwrap());
+        headers.insert(header::ORIGIN, ORIGIN.parse().unwrap());
+        let mut next = phone.clone();
+        next.pairing.token = "next".into();
+        for other in ["", "&preview=1"] {
+            let uri = format!("/ws?id={CAMERA}&token={session}{other}")
+                .parse()
+                .unwrap();
+            let Query(mut params) = Query::<Connect>::try_from_uri(&uri).unwrap();
+            assert!(paired_socket(&phone, &uri, &headers, &params));
+            assert!(!paired_socket(&next, &uri, &headers, &params));
+            params.id = OTHER.into();
+            assert!(!paired_socket(&phone, &uri, &headers, &params));
+        }
+        assert_eq!(
+            device(&phone, OTHER, ORIGIN, second, "").await.status(),
+            StatusCode::ACCEPTED
+        );
+        let cancel = Some("Cancel aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let cancelled = device(&phone, OTHER, ORIGIN, cancel, "").await;
+        assert_eq!(cancelled.status(), StatusCode::NO_CONTENT);
+        assert!(!cancelled.headers().contains_key(header::SET_COOKIE));
+        assert_eq!(
+            device(&phone, OTHER, ORIGIN, second, "").await.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert!(laptop.pending_phones().is_empty());
     }
 
     #[tokio::test]
@@ -406,6 +633,34 @@ mod tests {
         next.identity = Some(Arc::new(Identity::load(&path, *host.ip(), false).unwrap()));
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();
+        // Local storage can disappear even when the secure cookie survives.
+        let restored = post(&next, "", ORIGIN, "", &cookie).await;
+        assert_eq!(restored.status(), StatusCode::NO_CONTENT);
+        assert_eq!(restored.headers()["x-jonglage-camera"], CAMERA);
+        assert!(!restored.headers().contains_key(header::SET_COOKIE));
+        let tampered = cookie.replace(CAMERA, OTHER);
+        assert_eq!(
+            post(&next, "", ORIGIN, "", &tampered).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            post(&next, "", "null", "", &cookie).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        // A pre-upgrade tag cannot reveal the id. Upgrade that cookie in
+        // place after a successful check of the matching local camera id.
+        let old = cookie.replace(&format!("{CAMERA}."), "");
+        assert_eq!(
+            post(&next, "", ORIGIN, "", &old).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            post(&next, OTHER, ORIGIN, "", &old).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let upgraded = post(&next, CAMERA, ORIGIN, "", &old).await;
+        assert_eq!(upgraded.status(), StatusCode::NO_CONTENT);
+        assert_eq!(upgraded.headers()[header::SET_COOKIE], set);
         assert_eq!(
             post(&next, CAMERA, ORIGIN, "invite", "").await.status(),
             StatusCode::UNAUTHORIZED

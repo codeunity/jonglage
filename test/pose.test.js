@@ -4,7 +4,7 @@ import { PoseTracker, portraitBand } from '../public/pose.js'
 
 // Complete detector jobs explicitly, including the case in which a newer
 // capture overtakes an older one. No camera, browser or model is required.
-function fixture(t, parallel=true) {
+function fixture(t, parallel=true, phone=false) {
   const workers=[], results=[]
   const install=(key,value)=>{
     const previous=Object.getOwnPropertyDescriptor(globalThis,key)
@@ -23,14 +23,15 @@ function fixture(t, parallel=true) {
     })
   })})
   install('OffscreenCanvas',class {})
+  if (phone) install('WebGL2RenderingContext',class {})
   install('Worker',class {
-    constructor() { workers.push(this) }
+    constructor(url,options) { this.name=options?.name; workers.push(this) }
     postMessage({generation,time,frame}) {
       assert.equal(this.job,undefined,'never queue behind an unfinished capture')
       this.job={generation,time}
       this.frame=frame
     }
-    ready() { this.onmessage({data:{ready:true}}) }
+    ready(delegate='CPU') { this.onmessage({data:{ready:true,delegate}}) }
     finish(person=false) {
       const points=Array.from({length:33},(_,i)=>({x:.5,y:i>=23 ? .6 : .3,visibility:1}))
       if (person==='distant') {
@@ -42,6 +43,7 @@ function fixture(t, parallel=true) {
         for (const j of [11,12]) points[j]={x:.3,y:.62,visibility:1}
         points[27].y=.25
       }
+      if (typeof person === 'function') person(points)
       const landmarks=Array.isArray(person)
         ? person.map(x=>points.map(p=>({...p,x})))
         : person ? [points] : []
@@ -50,7 +52,7 @@ function fixture(t, parallel=true) {
     }
     terminate() { this.stopped=true }
   })
-  const pose=new PoseTracker({parallel,onResult:r=>results.push(r)})
+  const pose=new PoseTracker({parallel,phone,onResult:r=>results.push(r)})
   pose.start()
   for (const w of workers) w.ready()
   const send=(time,color=100)=>pose.update({width:640,height:360,color},time)
@@ -181,6 +183,29 @@ test('upside-down ghosts are rejected while a leaning player with a raised foot 
   send(100)
   workers[0].finish('bent')
   assert.deepEqual(results.map(f=>f.players.length),[0,1])
+})
+
+test('reject a sideways fragment at either edge without hiding real crops, lunges or kicks',t=>{
+  const {pose,workers,results}=fixture(t,false)
+  function scan(adjust) {
+    pose.update({width:1280,height:720,color:100},results.length*100)
+    workers[0].finish(points=>{
+      for (const [i,x,y,visibility=1] of [
+        [0,.908,.591],[11,.926,.580],[12,.918,.619],[23,.957,.600],[24,.955,.624],
+        [25,.981,.604,.29],[26,.982,.629,.13]
+      ]) points[i]={x,y,visibility}
+      for (let i=27;i<33;i++) points[i]={x:1.04,y:.62,visibility:0}
+      adjust(points)
+    })
+    return results.at(-1).players.length
+  }
+  assert.equal(scan(()=>{}),0)
+  assert.equal(scan(points=>points.forEach(p=>{p.x=1-p.x})),0)
+  assert.equal(scan(points=>{points[26].visibility=.8}),1,'lunge with a visible knee')
+  assert.equal(scan(points=>{points[27]={x:.85,y:.48,visibility:.8}}),1,'raised ankle')
+  assert.equal(scan(points=>{points[25].y=.75}),1,'bent leg pointing down')
+  assert.equal(scan(points=>{points[11].y=points[12].y=.48}),1,'seated with cropped legs')
+  assert.equal(scan(points=>{for(let i=27;i<33;i++) points[i].x=.985}),1,'feet obscured in the frame')
 })
 
 test('old captures cannot cross rotation or disable the primary detector',t=>{
@@ -327,4 +352,135 @@ test('only consecutive slow phone scans reduce load and stale poses never reach 
   assert.equal(workers.length,1)
   pose.stop()
   assert.equal(pose.reducedLoad,false)
+})
+
+const healthy = {fps:30,frameMs:6}
+const congested = {fps:20,frameMs:24}
+
+function probe(t) {
+  let now=0
+  t.mock.method(performance,'now',()=>now)
+  const {pose,workers,results,send}=fixture(t,false,true)
+  t.after(()=>pose.stop())
+  const [cpu]=workers
+  send(now)
+  now+=190
+  cpu.finish(true)
+  pose.observeCamera(healthy)
+  const gpu=workers[1]
+  assert.equal(gpu.name,'jonglage-pose-gpu')
+  const compare=(duration=42,person=true)=>{
+    now+=100
+    send(now)
+    assert.ok(cpu.job)
+    assert.equal(gpu.frame,cpu.frame)
+    if (duration<190) {
+      now+=duration
+      gpu.finish(person)
+      now+=190-duration
+      cpu.finish(true)
+    } else {
+      now+=190
+      cpu.finish(true)
+      now+=duration-190
+      gpu.finish(person)
+    }
+  }
+  return {pose,cpu,gpu,results,workers,compare,send:()=>send(now+=300)}
+}
+
+for (const failed of ['context','ball rate','stall']) {
+  test('a compatible faster GPU publishes only after six paired frames, CPU recovers from '+failed,t=>{
+    const {pose,cpu,gpu,results,workers,compare,send}=probe(t)
+    gpu.ready('GPU')
+    for (let i=0;i<6;i++) compare()
+    assert.equal(results.length,7,'one authoritative pose per exposure even during the probe')
+    assert.equal(cpu.stopped,undefined)
+    send()
+    assert.equal(cpu.stopped,true)
+    assert.equal(pose.delegate,'GPU')
+    gpu.finish(true)
+    assert.equal(results.length,8)
+    assert.ok(results.every(p=>p.players[0].id===1))
+    if (failed==='context') gpu.onerror()
+    else if (failed==='stall') {
+      send()
+      for (let i=0;i<15;i++) send()
+    } else {
+      for (let i=0;i<3;i++) pose.observeCamera(congested)
+    }
+    assert.ok(gpu.stopped)
+    assert.equal(pose.delegate,'CPU')
+    assert.equal(workers.length,3)
+    workers[2].ready()
+    send()
+    workers[2].finish(true)
+    pose.observeCamera(healthy)
+    assert.equal(results.length,9)
+    assert.equal(workers.length,3,'no repeated GPU model loads')
+  })
+}
+
+for (const failure of ['init','miss','different person','slow','disabled','timeout','rotation']) {
+  test('CPU remains authoritative after a GPU trial fails by '+failure,t=>{
+    t.mock.timers.enable({apis:['setTimeout']})
+    const {pose,cpu,gpu,compare,workers,send}=probe(t)
+    if (failure==='init') gpu.onerror()
+    else if (failure==='disabled') gpu.ready('CPU')
+    else if (failure==='timeout') t.mock.timers.tick(13000)
+    else if (failure==='rotation') pose.reset()
+    else {
+      gpu.ready('GPU')
+      compare()
+      if (failure==='slow') for (let i=0;i<5;i++) compare(260)
+      else compare(22,failure==='miss' ? false : [.33])
+    }
+    assert.equal(gpu.stopped,true)
+    send()
+    cpu.finish(true)
+    assert.equal(pose.delegate,'CPU')
+    assert.equal(cpu.stopped,undefined)
+    assert.equal(pose.state,'ready')
+    pose.observeCamera(healthy)
+    assert.equal(workers.length,2)
+  })
+}
+
+test('phone player cadence protects ball tracking after sustained overload and recovers',t=>{
+  const {pose,workers,results,send}=fixture(t,false,true)
+  const run=start=>{
+    const before = results.length
+    for (let i=0;i<30;i++) {
+      send(start+i*1000/30)
+      if (pose.busy) workers[0].finish(true)
+    }
+    return results.length-before
+  }
+  pose.observeCamera(congested)
+  assert.ok(run(0)>=15)
+  pose.observeCamera(congested)
+  assert.ok(run(1000)<=11)
+  pose.observeCamera(healthy)
+  pose.observeCamera(healthy)
+  assert.ok(run(2000)<=11)
+  pose.observeCamera(healthy)
+  assert.ok(run(3000)>=14)
+  assert.equal(workers.length,1,'avoid GPU startup on an already fast CPU')
+})
+
+test('a permanently late phone tests GPU after its one-time pose resize',t=>{
+  let now=0
+  t.mock.method(performance,'now',()=>now)
+  const {pose,workers,results,send}=fixture(t,false,true)
+  t.after(()=>pose.stop())
+  for (let i=0;i<5;i++) {
+    send(now)
+    now+=480
+    workers[0].finish(true)
+    pose.observeCamera(healthy)
+    if (i<4) assert.equal(workers.length,1)
+  }
+  assert.equal(results.length,0)
+  assert.equal(pose.width,416)
+  assert.equal(workers[1].name,'jonglage-pose-gpu')
 })

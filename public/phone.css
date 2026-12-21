@@ -32,6 +32,7 @@ section, .controls { display: grid; gap: 14px; }
 h1, p { margin: 0; }
 h1 { font-size: clamp(30px, 7vw, 46px); line-height: 1; letter-spacing: -.04em; }
 #connection { color: #bfbfbf; font-size: 14px; }
+.feedback { display: grid; gap: 6px; }
 #connection::before {
   display: inline-block;
   width: 8px;
@@ -66,29 +67,32 @@ video {
   object-fit: contain;
   transform: translate(-50%, -50%);
 }
-#status, #diagnostics {
+#status, .badges {
   position: absolute;
   left: 12px;
+  max-width: calc(100% - 24px);
+  pointer-events: none;
+}
+.badges {
+  top: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: flex-start;
+}
+#status, #diagnostics, #recording {
   padding: 5px 10px;
   border-radius: 12px;
   background: #000b;
   font-size: 13px;
-  pointer-events: none;
 }
-#status { bottom: 12px; display: grid; max-width: calc(100% - 24px); box-sizing: border-box; }
+#status { bottom: 12px; display: grid; }
 #players { color: #d3d3d3; }
-#diagnostics { top: 12px; font-variant-numeric: tabular-nums; }
+#diagnostics { font-variant-numeric: tabular-nums; }
 #recording {
-  position: absolute;
-  top: 48px;
-  left: 12px;
-  padding: 5px 10px;
-  border-radius: 12px;
   background: #c72424;
   color: #fff;
-  font-size: 13px;
   font-weight: bold;
-  pointer-events: none;
 }
 #marker {
   position: absolute;
@@ -163,31 +167,7 @@ button {
 button:disabled { opacity: .6; }
 button.running { color: white; border-color: #ffffff38; background: #ffffff0f; }
 small { color: #aaa; font-size: 13px; }
-#paired { font-size: 14px; color: #babec4; }
-#paired summary { cursor: pointer; padding: 10px 0; }
-#paired small { display: block; font-size: inherit; }
-#forget {
-  display: block;
-  min-height: 44px;
-  padding: 0;
-  background: transparent;
-  color: #ffb59b;
-  font: inherit;
-}
-#unpair {
-  width: min(390px, 92vw);
-  padding: 22px;
-  background: #151b23;
-  color: #d7dce2;
-  border: 1px solid #ffffff24;
-  border-radius: 20px;
-}
-#unpair::backdrop { background: #000a; }
-#unpair h2 { margin: 0 0 10px; font-size: 22px; color: white; }
-#unpairError { margin-top: 10px; color: #ffb59b; }
-#unpair .actions { margin-top: 20px; }
-#unpair button { flex: 1; background: #ffffff10; color: white; border-color: #ffffff24; }
-#unpair #confirmForget { background: #572522; color: #ffdbd3; border-color: #aa5044; }
+#connection.problem { color: #ffba89; font-weight: bold; font-size: 16px; }
 @media (orientation: landscape), (min-width: 760px) {
   section { grid-template-columns: minmax(0, 1fr) minmax(235px, 32%); gap: 24px; align-items: center; }
   .controls { display: grid; grid-column: 2; grid-row: 1; }

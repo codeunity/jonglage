@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { encodeTracking, TrackingLink } from '../public/tracking-wire.js'
+import { telemetry } from '../public/framing.js'
 
 const stamp = {width:1280,height:720,capturedAt:1797512345678.125,epoch:295}
 const frame = {type:'frame',...stamp,
@@ -64,6 +65,36 @@ test('only an opted-in relay receives timing on stats frames, sampled at the cur
   link.handle({type:'peer',connected:true,timing:1})
   link.send(ws,frame,capture)
   assert.deepEqual(JSON.parse(ws.sent.pop()),frame)
+})
+
+test('smoothed camera copy is negotiated independently on stats frames only', t => {
+  const link = new TrackingLink(), ws = socket()
+  t.mock.method(performance,'now',() => 100)
+  const capture = {time:49,captureTimeAvailable:true}
+  const stats = telemetry({engine:'Rust/Wasm',frameMs:40.45,computeMs:4.2},{ms:125,fps:6},22)
+  assert.equal(stats.readbackMs,36.3)
+  const packet = {...frame,stats}
+  const base = encodeTracking(packet)
+  for (const timing of [0,1]) {
+    link.handle({...peer,transport:null,timing,readback:1})
+    link.send(ws,packet,capture)
+    const data = ws.sent.pop()
+    assert.equal(data.length,base.length+8+8*timing)
+    assert.equal(data[3],base[3] | 128 | (timing ? 96 : 0))
+    const view = new DataView(data.buffer)
+    if (timing) assert.equal(view.getFloat64(base.length,true),51)
+    assert.equal(view.getFloat64(data.length-8,true),36.3)
+    for (const legacy of [sample,pose,frame]) {
+      link.send(ws,legacy,capture)
+      assert.deepEqual(ws.sent.pop(),encodeTracking(legacy,timing && capture))
+    }
+    link.handle({...peer,transport:null,timing})
+    link.send(ws,packet,capture)
+    assert.deepEqual(ws.sent.pop(),encodeTracking(packet,timing && capture))
+  }
+  link.handle({type:'peer',connected:true,readback:1})
+  link.send(ws,packet,capture)
+  assert.equal(JSON.parse(ws.sent.pop()).stats.readbackMs,undefined)
 })
 
 test('old relays receive JSON, binary relays preserve hits when routine samples back up', () => {

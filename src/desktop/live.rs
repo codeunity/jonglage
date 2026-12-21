@@ -35,6 +35,10 @@ pub(super) struct Timing {
     pub age: f64,
     pub queued: f64,
     pub detect: Option<f64>,
+    readback: Option<f64>,
+    engine: Option<&'static str>,
+    width: u16,
+    height: u16,
     pub before_send: Option<f64>,
     pub transit: Option<f64>,
     pub exposure_stamp: Option<bool>,
@@ -95,6 +99,8 @@ impl Camera {
                 }
                 self.frame = stamp.captured_at;
                 self.timing.sample(self.frame, arrived, now);
+                self.timing.width = stamp.width;
+                self.timing.height = stamp.height;
                 self.ball = result
                     .as_ref()
                     .map(|b| [b.x as f32, b.y as f32, b.r as f32]);
@@ -113,6 +119,14 @@ impl Camera {
                 if let Some(stats) = stats {
                     self.fps = stats.fps;
                     self.timing.detect = Some(stats.frame_ms);
+                    self.timing.readback = stats.readback_ms;
+                    self.timing.engine = Some(if self.remote.is_empty() {
+                        "Rust"
+                    } else if stats.wasm {
+                        "Rust/Wasm"
+                    } else {
+                        "JavaScript"
+                    });
                     self.timing.before_send = stats.send_age_ms;
                     // Compare the same packet on both clocks. Clock error can
                     // exceed the actual path delay, so omit negative estimates.
@@ -261,6 +275,7 @@ pub(super) struct Snapshot {
     pub last: Option<u32>,
     pub last_call: Option<Call>,
     pub recording: Option<f64>,
+    pub microphone: Mic,
     pub tracking: bool,
     pub saving: bool,
     pub recording_error: Option<String>,
@@ -328,6 +343,7 @@ impl Tracking {
 }
 
 pub(super) struct Live {
+    pub display: Option<serde_json::Value>,
     pub wake: Arc<Notify>,
     pub ctx: egui::Context,
     pub relay: relay::Relay,
@@ -407,6 +423,7 @@ impl Worker {
         let writer = Some(thread::spawn(move || archive(log_rx, errors_tx)));
         let wake = Arc::new(Notify::new());
         let live = Arc::new(Mutex::new(Live {
+            display: None,
             wake: wake.clone(),
             ctx,
             relay,
@@ -663,8 +680,11 @@ impl Live {
                 return serde_json::json!({"camera": c.name, "state": "waiting"});
             }
             let t = &c.timing;
+            let compute = t.detect.zip(t.readback).map(|(total, copy)| ((total - copy) * 10.).round() / 10.);
             serde_json::json!({
                 "camera": c.name, "state": "live", "transport": c.transport(), "fps": c.fps.round(),
+                "width": t.width, "height": t.height, "detectorEngine": t.engine,
+                "readbackMs": t.readback, "computeMs": compute,
                 "frameAgeMs": t.age.round(), "p95AgeMs": t.p95, "processorDelayMs": t.queued,
                 "controlRttMs": t.rtt, "sendAgeMs": t.before_send, "estimatedTransitMs": t.transit,
                 "captureTimeAvailable": t.exposure_stamp, "detectorMs": t.detect,
@@ -675,7 +695,7 @@ impl Live {
             })
         }).collect();
         let _ = self.log_tx.try_send(LogItem::Health(
-            serde_json::json!({"at": now as u64, "cameras": cameras}),
+            serde_json::json!({"at": now as u64, "cameras": cameras,"display":self.display, "recording":self.recording.is_some()}),
         ));
     }
     pub fn action(&mut self, a: Action, now: f64) {
@@ -724,6 +744,11 @@ impl Live {
             last: history.last().copied(),
             last_call: self.log.iter().find(|c| c.kind != "ignored").copied(),
             recording: self.recording.as_ref().map(|_| self.started),
+            microphone: self
+                .recording
+                .as_ref()
+                .map(Recording::microphone)
+                .unwrap_or_default(),
             tracking: self.tracking.current.is_some(),
             saving: self.saving.is_some(),
             recording_error: self.recording.as_ref().and_then(Recording::error),

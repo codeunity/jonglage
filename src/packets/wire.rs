@@ -87,9 +87,8 @@ impl Reader<'_> {
     fn frame(&mut self, stamp: Stamp, flags: u8) -> Result<Observation, ()> {
         // A hit requires a ball, a hit time requires a hit and the WASM
         // bit describes a telemetry sample. Reject contradictory flags.
-        if flags & 128 != 0
-            || !matches!(flags & 7, 0 | 1 | 3 | 7)
-            || (flags & (16 | 32) != 0 && flags & 8 == 0)
+        if !matches!(flags & 7, 0 | 1 | 3 | 7)
+            || (flags & (16 | 32 | 128) != 0 && flags & 8 == 0)
             || (flags & 64 != 0 && flags & 32 == 0)
         {
             return Err(());
@@ -117,6 +116,7 @@ impl Reader<'_> {
                 pose_fps: self.number()?,
                 send_age_ms: (flags & 32 != 0).then(|| self.number()).transpose()?,
                 capture_time_available: (flags & 32 != 0).then_some(flags & 64 != 0),
+                readback_ms: (flags & 128 != 0).then(|| self.number()).transpose()?,
             })
         };
         Ok(Observation::Frame {
@@ -184,12 +184,42 @@ mod tests {
             };
             assert_eq!(s.capture_time_available, expected);
             assert_eq!(s.send_age_ms, expected.map(|_| 35.25));
+            assert_eq!(s.readback_ms, None);
+            data[3] |= 128;
+            assert!(Observation::decode(&data).is_err());
+            data.extend_from_slice(&8.75f64.to_le_bytes());
+            let Observation::Frame { stats: Some(s), .. } = Observation::decode(&data).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(s.send_age_ms, expected.map(|_| 35.25));
+            assert_eq!(s.readback_ms, Some(8.75));
         }
         let mut data = fixture("frame");
         data[3] |= 64;
         assert!(Observation::decode(&data).is_err());
         data[3] |= 32;
         assert!(Observation::decode(&data).is_err());
+    }
+
+    #[test]
+    fn readback_requires_stats_and_cannot_exceed_detector_duration() {
+        let mut data = fixture("frame");
+        data[3] = 128;
+        data.truncate(20);
+        data.extend_from_slice(&1f64.to_le_bytes());
+        assert!(Observation::decode(&data).is_err());
+        for ms in [-1f64, 12.26] {
+            let mut data = fixture("frame");
+            data[3] |= 128;
+            data.extend_from_slice(&ms.to_le_bytes());
+            let mut frame = Observation::decode(&data).unwrap();
+            assert!(
+                Timeline::default()
+                    .accept(&mut frame, 1_797_512_345_679.)
+                    .is_err()
+            );
+        }
     }
 
     #[test]

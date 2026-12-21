@@ -17,6 +17,7 @@ rounds.*.new
 decisions*.jsonl
 timing*.jsonl
 camera-start*.jsonl
+*.labels.json
 
 # Recordings, replay exports and temporary media
 recordings/

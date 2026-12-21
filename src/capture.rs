@@ -313,6 +313,7 @@ fn read_frames(
         let stats = Some(Stats {
             wasm: false,
             frame_ms: start.elapsed().as_secs_f64() * 1000.,
+            readback_ms: None,
             pose_ms: state.pose_ms,
             fps: rate.sample(start),
             pose_fps: state.pose_fps,

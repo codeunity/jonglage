@@ -50,6 +50,53 @@ test('direct camera buffers and displayed frames give identical detections and h
   assert.equal(hits.length,1)
 })
 
+test('lighter tablet capture keeps the 480 px search and a distant ball through a full kick', t => {
+  const {tracker,fill} = fixture()
+  tracker.wasm = detector()
+  let time = 0
+  t.mock.method(performance,'now',() => time)
+  const pixels = new Uint32Array(tracker.context.getImageData().data.buffer)
+  tracker.context.drawImage = ({displayWidth,cy},left,top,w) => {
+    // Sample the ball on each source's own pixel grid, then at detector size.
+    const scale = displayWidth/w
+    const offset = (center,d) => Math.floor((center+d+.5)*scale)+.5 - center*scale
+    for (let dy=-4;dy<=4;dy++) for (let dx=-4;dx<=4;dx++) {
+      if (Math.hypot(offset(230,dx),offset(cy,dy)) <= 3*scale) {
+        pixels[(cy+dy)*w+230+dx] = cyan
+      }
+    }
+    time += 20
+  }
+  const hits = []
+  for (const [i,y] of [70,80,90,100,110,120,110,100,90,80,70].entries()) {
+    fill(0xff333333)
+    const [displayWidth,displayHeight] = i<4 ? [1280,720] : [864,486]
+    const result = tracker.update({displayWidth,displayHeight,cy:y},i*33)
+    assert.equal(tracker.canvas.width,480)
+    assert.equal(tracker.canvas.height,270)
+    assert.equal(tracker.readbackMs,20)
+    assert.equal(tracker.lastFrameMs,20)
+    assert.ok(result)
+    if (result.hit) hits.push(result.hitTime)
+  }
+  assert.deepEqual(hits,[5*33])
+})
+
+test('sparse JavaScript scans agree with Wasm when a tiny patch disappears or grows', () => {
+  const native = fixture(), fallback = fixture()
+  native.tracker.wasm = detector()
+  for (const [i,r] of [2,0,2,7,9,0,2,0,4].entries()) {
+    for (const f of [native,fallback]) {
+      f.fill(0xff333333)
+      // Move the 13-pixel patch just outside the next ball. It should not
+      // survive the fast exit for frames with fewer than 14 candidates.
+      if (r) f.disk(r === 2 ? 110 : 120,125,r,cyan)
+    }
+    assert.deepEqual(fallback.frame(i*33),native.frame(i*33))
+    assert.deepEqual(fallback.tracker.persistence,native.tracker.persistence)
+  }
+})
+
 test('a flickering monitor is suppressed without hiding a moving ball or persisting across camera resets', () => {
   for (const wasm of [null,detector()]) {
     const {tracker,disk,fill,frame} = fixture()

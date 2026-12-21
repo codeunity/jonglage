@@ -30,13 +30,39 @@ impl Dashboard {
         let left = ((width - gap) * 0.455).max(447.);
         self.scoreboard(ui, area(x, y, left, height), now);
         self.stage_panel(ui, area(x + left + gap, y, width - left - gap, height), now);
-        self.summary(ui, area(x, bottom - summary, width, summary));
+        let footer = area(x, bottom - summary, width, summary);
+        if self.dialog.is_none()
+            && let Some(&(number, ip)) = self.server.pending_phones().first()
+        {
+            // Accept one request at a time without covering the score or
+            // camera controls. Each request gets its own button identities.
+            let p = ui.painter();
+            p.rect_filled(footer, 18, TILE);
+            outline(p, footer, 18, ORANGE);
+            let y = footer.center().y;
+            self.assets
+                .icon(p, "smartphone", pos2(x + 32., y), 24., ORANGE);
+            p.text(
+                pos2(x + 56., y),
+                LEFT,
+                "Phone wants to connect",
+                bold(18.),
+                WHITE,
+            );
+            let row = centered(footer.right_center() - vec2(226., 0.), 410., 36.);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(row), |ui| {
+                self.phone_request(ui, number, ip);
+            });
+            return;
+        }
+        self.summary(ui, footer);
         let error = self
             .phone_error
             .clone()
             .or_else(|| self.board.recording_error.clone())
             .or_else(|| self.sound.error());
-        if let Some(text) = self.message.as_ref().or(error.as_ref()) {
+        let camera_error = self.inputs.error.as_ref();
+        if let Some(text) = self.message.as_ref().or(camera_error).or(error.as_ref()) {
             let toast = area(x, bottom - 56., width, 56.);
             let p = ui.painter();
             p.rect_filled(toast, 12, SURFACE);
@@ -49,7 +75,7 @@ impl Dashboard {
                 regular(15.),
                 WHITE,
             );
-            if self.message.is_some()
+            if (self.message.is_some() || camera_error.is_some())
                 && Control::new("")
                     .icon("x")
                     .kind(Kind::Plain)
@@ -61,7 +87,11 @@ impl Dashboard {
                         "dismiss",
                     )
             {
-                self.message = None;
+                if self.message.is_some() {
+                    self.message = None;
+                } else {
+                    self.inputs.error = None;
+                }
             }
         }
     }
@@ -127,16 +157,20 @@ impl Dashboard {
         let enabled = self.board.recording.is_some()
             || (!self.board.cameras.is_empty() && !self.board.saving);
         let label = if let Some(start) = self.board.recording {
-            format!("Stop  {}", clock(now - start))
+            let mic = match self.board.microphone {
+                Mic::Off => "",
+                Mic::Starting => " · Mic…",
+                Mic::Live => " · Mic",
+                Mic::Failed => " · No mic",
+            };
+            format!("Stop {}{mic}", clock(now - start))
         } else if self.board.saving {
             "Saving…".into()
-        } else if self.board.tracking {
-            "Video".into()
         } else {
             "Record".into()
         };
         let width = if self.board.recording.is_some() {
-            144.
+            176.
         } else {
             110.
         };
@@ -163,9 +197,11 @@ impl Dashboard {
                 "cameras",
             )
         {
+            self.inputs.refresh(ui.ctx());
             self.dialog = Some(Dialog::Cameras);
         }
         if Control::new(&label)
+            .size(15.)
             .icon(if self.board.recording.is_some() {
                 "circle-stop"
             } else {
@@ -180,7 +216,7 @@ impl Dashboard {
             .tip(if self.board.recording.is_some() {
                 "Stop recording"
             } else if self.board.tracking {
-                "Tracking is auto-saved. Click to record video too. Change auto-save in Replay."
+                "Tracking is auto-saved. Record a video with optional microphone audio."
             } else if enabled {
                 "Record video and tracking for up to 15 minutes"
             } else {
@@ -193,7 +229,7 @@ impl Dashboard {
                 "record",
             )
         {
-            self.toggle_record(now);
+            self.toggle_record(ui.ctx());
         }
     }
 
@@ -261,7 +297,7 @@ impl Dashboard {
 
         let compact = h < 505. || w < 490.;
         let buttons_h = (h * 0.109).clamp(46., 66.);
-        let small_h = if compact { 31. } else { 36. };
+        let small_h = if compact { 34. } else { 42. };
         let lower = r.bottom() - if compact { 13. } else { 23. } - small_h * 0.5;
         let upper = lower - small_h * 0.5 - if compact { 9. } else { 14. } - buttons_h * 0.5;
         let first = top + 22.;
@@ -348,20 +384,17 @@ impl Dashboard {
             Color::BLACK,
         );
         p.text(note, CENTER, hint, font, LIGHT);
-        let bw = ((w - 48.) * 0.5).min(222.);
+        let gap = if compact { 8. } else { 12. };
+        let controls = (w - 32.).min(480.);
+        let bw = (controls - gap) / 2.;
+        let action_size = if compact { 17. } else { 20. };
         let muted = self.settings.muted;
-        if Control::new(if muted { "Unmute" } else { "Mute" })
-            .icon(if muted { "volume-x" } else { "volume-2" })
-            .key("M")
-            .kind(if muted { Kind::Muted } else { Kind::Primary })
-            .size(if compact { 18. } else { 22. })
-            .draw(
-                ui,
-                assets,
-                centered(pos2(cx - bw * 0.5 - 7., upper), bw, buttons_h),
-                "mute",
-            )
-        {
+        if Control::sound(muted).key("M").size(action_size).draw(
+            ui,
+            assets,
+            centered(pos2(cx - (bw + gap) * 0.5, upper), bw, buttons_h),
+            "mute",
+        ) {
             self.settings.muted = !muted;
         }
         let paused = self.board.paused;
@@ -369,11 +402,11 @@ impl Dashboard {
             .icon(if paused { "play" } else { "pause" })
             .key("Space")
             .kind(Kind::Glass)
-            .size(17.)
+            .size(action_size)
             .draw(
                 ui,
                 assets,
-                centered(pos2(cx + bw * 0.5 + 7., upper), bw, buttons_h.min(55.)),
+                centered(pos2(cx + (bw + gap) * 0.5, upper), bw, buttons_h),
                 "pause",
             )
         {
@@ -393,12 +426,17 @@ impl Dashboard {
         .into_iter()
         .enumerate()
         {
-            let rect = centered(pos2(cx + (i as f32 - 1.) * 144., lower), 142., small_h);
+            let width = (controls - 2. * gap) / 3.;
+            let rect = centered(
+                pos2(cx + (i as f32 - 1.) * (width + gap), lower),
+                width,
+                small_h,
+            );
             if Control::new(label)
                 .icon(icon)
                 .key(key)
-                .kind(Kind::Plain)
-                .size(15.)
+                .kind(Kind::Glass)
+                .size(if compact { 14. } else { 15. })
                 .draw(ui, assets, rect, kind)
             {
                 self.act(
@@ -501,72 +539,113 @@ impl Dashboard {
                 self.replay.live_controls(ui, now, &self.assets);
             },
         );
-        let count = self.board.cameras.len();
-        let foot = if count == 0 {
-            44.
+        let slots = self.board.cameras.len().min(4);
+        let gap = 8.;
+        let side_width = 184.;
+        // Reserve room for all four cameras from the first connection. The
+        // controls stay in place as phones join or leave, even mid-click.
+        let beside =
+            slots > 0 && inner.width() >= side_width + 4. * (84. + gap) && inner.height() >= 440.;
+        let button_h = 44.;
+        let tile_h = if slots == 0 {
+            0.
+        } else if beside {
+            2. * button_h + gap
         } else {
             (r.height() * 0.155).clamp(62., 112.)
         };
-        let bar = area(inner.left(), inner.bottom() - foot, inner.width(), foot);
+        let buttons = if beside {
+            inner
+                .with_min_x(inner.right() - side_width)
+                .with_min_y(inner.bottom() - tile_h)
+        } else {
+            inner.with_min_y(inner.bottom() - button_h)
+        };
+        let strip = if beside {
+            inner
+                .with_max_x(buttons.left() - gap)
+                .with_min_y(buttons.top())
+        } else {
+            inner
+                .with_max_y(buttons.top() - gap)
+                .with_min_y(buttons.top() - gap - tile_h)
+        };
         let scene = Rect::from_min_max(
             pos2(inner.left(), y + 19. + pad * 0.68),
-            pos2(inner.right(), bar.top() - pad * 0.70),
+            pos2(inner.right(), strip.top() - pad * 0.70),
         );
         self.replay.live_scene(ui, scene, now);
         outline(&p, scene, 0, LINE);
-        if count == 0 {
-            let width = (bar.width() - 10.) * 0.5;
-            if Control::new(if short {
-                "Laptop"
-            } else {
-                "Enable laptop camera"
-            })
-            .icon("video")
-            .size(15.)
-            .draw(
-                ui,
-                &self.assets,
-                bar.with_max_x(bar.left() + width),
-                "start-laptop",
-            ) {
-                self.toggle_laptop();
-            }
-            if Control::new(if short {
-                "Add phone"
-            } else {
-                "Add phone camera"
-            })
-            .icon("smartphone")
-            .size(15.)
-            .kind(Kind::Primary)
-            .draw(
-                ui,
-                &self.assets,
-                bar.with_min_x(bar.right() - width),
-                "add-phone",
-            ) {
-                self.dialog = Some(Dialog::Pair);
-            }
-        } else {
-            let slots = count.min(4);
-            let width = (bar.width() + 8.) / (slots as f32).max(2.) - 8.;
+        if slots > 0 {
+            let width = (strip.width() + gap) / slots as f32 - gap;
             for (i, &id) in self.board.cameras.keys().take(slots).enumerate() {
-                let tile = area(bar.left() + (width + 8.) * i as f32, bar.top(), width, foot);
+                let tile = area(
+                    strip.left() + (width + gap) * i as f32,
+                    strip.top(),
+                    width,
+                    tile_h,
+                );
                 if self.camera_tile(ui, id, tile, now) {
                     self.dialog = Some(Dialog::Camera(id));
                 }
             }
-            if slots == 1 {
-                let b = bar.with_min_x(bar.left() + width + 8.);
-                if Control::new("Add phone").icon("smartphone").size(15.).draw(
-                    ui,
-                    &self.assets,
-                    centered(b.center(), b.width(), 42.),
-                    "add-phone",
-                ) {
-                    self.dialog = Some(Dialog::Pair);
-                }
-            }
+        }
+        self.camera_actions(ui, buttons, beside);
+    }
+
+    fn camera_actions(&mut self, ui: &Ui, r: Rect, stacked: bool) {
+        let (laptop, add) = if stacked {
+            (
+                r.with_max_y(r.center().y - 4.),
+                r.with_min_y(r.center().y + 4.),
+            )
+        } else {
+            (
+                r.with_max_x(r.center().x - 4.),
+                r.with_min_x(r.center().x + 4.),
+            )
+        };
+        let short = laptop.width() < 200.;
+        let (label, icon, tip) = if self.inputs.start_when_ready {
+            ("Cancel start", "x", "Looking for the laptop camera")
+        } else if self.board.cameras.contains_key(&0) {
+            (
+                if short {
+                    "Stop webcam"
+                } else {
+                    "Stop laptop camera"
+                },
+                "video-off",
+                "Stop the laptop feed only",
+            )
+        } else {
+            (
+                if short {
+                    "Start webcam"
+                } else {
+                    "Start laptop camera"
+                },
+                "video",
+                "Choose another webcam in Cameras",
+            )
+        };
+        let size = if short { 14. } else { 15. };
+        if Control::new(label).icon(icon).size(size).tip(tip).draw(
+            ui,
+            &self.assets,
+            laptop,
+            "laptop",
+        ) {
+            self.toggle_laptop(ui.ctx());
+        }
+        if Control::new("Add phone")
+            .icon("smartphone")
+            .size(size)
+            .kind(Kind::Primary)
+            .tip("Connect another phone or tablet")
+            .draw(ui, &self.assets, add, "add-phone")
+        {
+            self.dialog = Some(Dialog::Pair);
         }
     }
 
@@ -618,8 +697,10 @@ impl Dashboard {
         }
         let ms = if fresh {
             format!("{:.0} ms", cam.timing.age)
+        } else if cam.frame == 0. {
+            "Starting…".into()
         } else {
-            "Idle".into()
+            "Paused".into()
         };
         let detail = if r.width() > 250. && fresh {
             format!("{}   ·   {:.0} fps   ·   {ms}", cam.transport(), cam.fps)
@@ -655,8 +736,15 @@ impl Dashboard {
             .on_hover_text(warning.unwrap_or("Open preview and frame timings"))
             .clicked()
     }
-    pub(super) fn cameras(&mut self, ui: &Ui, r: Rect, now: f64) {
-        let p = ui.painter();
+    pub(super) fn cameras(&mut self, ui: &mut Ui, r: Rect, now: f64) {
+        let pending = self.server.pending_phones().first().copied();
+        if let Some((number, ip)) = pending {
+            let row = r.with_max_y(r.top() + 36.);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(row), |ui| {
+                self.phone_request(ui, number, ip);
+            });
+        }
+        let p = ui.painter().clone();
         let compact = r.height() < 500.;
         let inner = r;
         let w = inner.width();
@@ -664,33 +752,43 @@ impl Dashboard {
         let y = inner.top() + 12.;
         let count = self.board.cameras.len();
         let active = self.board.cameras.values().filter(|c| c.fresh(now)).count();
-        p.text(
-            pos2(x, y),
-            LEFT,
-            "Select a preview for timing details",
-            regular(15.),
-            LIGHT,
-        );
-        let state = p.text(
-            pos2(inner.right(), y),
-            RIGHT,
-            format!("{active} active"),
-            regular(15.),
-            MUTED,
-        );
-        p.circle_filled(
-            state.left_center() - vec2(11., 0.),
-            3.5,
-            if active == 0 { MUTED } else { GREEN },
-        );
+        if pending.is_none() {
+            p.text(
+                pos2(x, y),
+                LEFT,
+                if count == 0 {
+                    "Start a camera below"
+                } else {
+                    "Select a preview for timing details"
+                },
+                regular(15.),
+                LIGHT,
+            );
+            let state = p.text(
+                pos2(inner.right(), y),
+                RIGHT,
+                format!("{active} active"),
+                regular(15.),
+                MUTED,
+            );
+            p.circle_filled(
+                state.left_center() - vec2(11., 0.),
+                3.5,
+                if active == 0 { MUTED } else { GREEN },
+            );
+        }
 
         let gap = if compact { 9. } else { 13. };
-        let bh = if compact { 38. } else { 46. };
-        let help_h = if r.height() < 460. { 0. } else { 48. };
-        let pair = area(x, inner.bottom() - help_h - 57., w, 57.);
-        let laptop = area(x, pair.top() - gap - bh, w, bh);
-        let top = y + 13. + gap;
-        let views = area(x, top, w, laptop.top() - gap - top);
+        let actions = inner.with_min_y(inner.bottom() - 44.);
+        let selector = area(x, actions.top() - gap - 36., w, 36.);
+        let hint = self
+            .inputs
+            .error
+            .as_deref()
+            .or_else(|| self.board.cameras.values().find_map(|c| c.warning(now)));
+        let help_h = if hint.is_some() { gap + 38. } else { 0. };
+        let top = inner.top() + 36. + gap;
+        let views = area(x, top, w, selector.top() - gap - help_h - top);
         if count == 0 {
             p.rect_filled(views, 12, Color::from_rgb(9, 14, 20));
             let grid = p.with_clip_rect(views.shrink(5.));
@@ -700,9 +798,9 @@ impl Dashboard {
                 grid.hline(views.x_range(), views.center().y + d, stroke);
                 grid.vline(views.center().x + d, views.y_range(), stroke);
             }
-            outline(p, views, 12, LINE);
+            outline(&p, views, 12, LINE);
             self.assets
-                .icon(p, "video-off", views.center() - vec2(0., 14.), 34., MUTED);
+                .icon(&p, "video-off", views.center() - vec2(0., 14.), 34., MUTED);
             p.text(
                 views.center() + vec2(0., 21.),
                 CENTER,
@@ -730,79 +828,64 @@ impl Dashboard {
                 }
             }
         }
-        let running = self.board.cameras.contains_key(&0);
-        if Control::new(if running {
-            "Stop laptop camera"
-        } else {
-            "Enable laptop camera"
-        })
-        .icon(if running { "video-off" } else { "video" })
-        .size(if w < 280. { 14. } else { 16. })
-        .draw(
-            ui,
-            &self.assets,
-            laptop.with_max_x(laptop.right() - 45.),
-            "laptop",
-        ) {
-            self.toggle_laptop();
+        if let Some(hint) = hint {
+            let text = p.layout(hint.into(), regular(15.), WARM, w);
+            p.with_clip_rect(area(x, views.bottom() + gap, w, 38.))
+                .galley(views.left_bottom() + vec2(0., gap), text, WARM);
         }
-        if Control::new("")
-            .icon("chevron-right")
-            .tip("Select laptop camera")
-            .draw(
-                ui,
-                &self.assets,
-                laptop.with_min_x(laptop.right() - 38.),
-                "device",
-            )
+        let busy = self.board.cameras.contains_key(&0) || self.inputs.start_when_ready;
+        let scanning = self.inputs.scan.is_some();
+        let refresh = selector.with_min_x(selector.right() - 96.);
+        if Control::new("Refresh")
+            .enabled(!scanning)
+            .size(15.)
+            .tip("Find connected webcams")
+            .draw(ui, &self.assets, refresh, "refresh")
         {
-            self.refresh_devices();
-            self.dialog = Some(Dialog::Device);
+            self.inputs.refresh(ui.ctx());
         }
-        let resp = ui
-            .interact(pair, ui.make_persistent_id("pair"), egui::Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        p.hline(pair.x_range(), pair.top(), Stroke::new(1_f32, LINE));
-        let y = pair.center().y + 6.;
-        self.assets
-            .icon(p, "smartphone", pos2(x + 12., y), 25., ORANGE);
         p.text(
-            pos2(x + 38., y - 10.),
+            selector.left_center(),
             LEFT,
-            "Add phone camera",
-            bold(16.),
-            if resp.hovered() { WARM } else { WHITE },
+            "Laptop input",
+            bold(15.),
+            WHITE,
         );
-        p.text(
-            pos2(x + 38., y + 11.),
-            LEFT,
-            "Cover another angle",
-            regular(15.),
-            MUTED,
-        );
-        self.assets
-            .icon(p, "chevron-right", pos2(pair.right() - 10., y), 18., MUTED);
-        if resp.clicked() {
-            self.dialog = Some(Dialog::Pair);
-        }
-        if help_h > 0. {
-            let hint = if let Some(warning) =
-                self.board.cameras.values().find_map(|c| c.warning(now))
-            {
-                warning
-            } else if count > 0 {
-                "Aim each camera at the same group from a different angle. Keep hands and feet visible."
+        let field = selector
+            .with_min_x(x + 115.)
+            .with_max_x(refresh.left() - gap);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(field), |ui| {
+            ui.spacing_mut().interact_size.y = field.height();
+            let selected = &mut self.settings.video_device;
+            let name = if scanning {
+                "Looking for cameras…"
+            } else if selected.is_empty() {
+                self.inputs
+                    .names
+                    .first()
+                    .map_or("First available", String::as_str)
             } else {
-                "Keep hands and feet in view. Add a side angle to cover blind spots."
+                selected.as_str()
             };
-            let text = p.layout(
-                hint.into(),
-                regular(if w < 280. { 14. } else { 15. }),
-                MUTED,
-                w,
-            );
-            p.galley(pair.left_bottom() + vec2(0., 11.), text, MUTED);
-        }
+            let combo = egui::ComboBox::from_id_salt("input")
+                .width(field.width())
+                .truncate()
+                .selected_text(name);
+            let choices = ui.add_enabled_ui(!busy && !scanning, |ui| {
+                combo.show_ui(ui, |ui| {
+                    ui.selectable_value(selected, String::new(), "First available");
+                    for name in &self.inputs.names {
+                        ui.selectable_value(selected, name.clone(), name);
+                    }
+                });
+            });
+            if busy {
+                choices
+                    .response
+                    .on_disabled_hover_text("Stop the laptop camera to choose another input");
+            }
+        });
+        self.camera_actions(ui, actions, false);
     }
 
     pub(super) fn preview(&self, p: &egui::Painter, id: u32, r: Rect, now: f64) {

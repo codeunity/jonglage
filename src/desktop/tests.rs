@@ -12,6 +12,8 @@ fn settings_round_trip_and_keep_output_device() {
         muted: true,
         team: false,
         auto_tracking: false,
+        record_voice: false,
+        microphone: "Integrated microphone".into(),
         speaker: "USB Speakers".into(),
         hand: "hand-short".into(),
         groin: "groin-ui".into(),
@@ -114,6 +116,7 @@ fn frame_timing_separates_queue_and_resets_after_reconnect() {
         *stats = Some(crate::packets::Stats {
             wasm: true,
             frame_ms: 3.,
+            readback_ms: Some(2.),
             pose_ms: 150.,
             fps: 30.,
             pose_fps: 6.,
@@ -133,6 +136,315 @@ fn frame_timing_separates_queue_and_resets_after_reconnect() {
     assert_eq!(camera.timing.age, 0.);
     assert_eq!(camera.timing.observed, 1);
     assert_eq!(camera.timing.before_send, None);
+}
+
+#[tokio::test]
+async fn add_phone_opens_pairing_directly_beside_every_camera_count() {
+    let server = site::State::laptop(4173, "test".into()).unwrap();
+    let (_tx, rx) = tokio::sync::mpsc::channel(10);
+    let ctx = egui::Context::default();
+    let mut app = Dashboard::new(&ctx, server, rx, None);
+    for count in 0u32..=5 {
+        app.board.paused = count % 2 == 1;
+        app.board.can_undo = count % 2 == 1;
+        if count > 0 {
+            let camera = app.board.cameras.entry(count).or_default();
+            camera.name = format!("Phone {count}");
+        }
+        for size in [vec2(880., 590.), vec2(1250., 810.), vec2(2560., 1440.)] {
+            app.dialog = None;
+            let screen = Rect::from_min_size(Pos2::ZERO, size);
+            let mut add = Rect::NOTHING;
+            for pressed in [None, Some(true), Some(false)] {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                if let Some(pressed) = pressed {
+                    let pos = add.center();
+                    input.events.push(egui::Event::PointerMoved(pos));
+                    input.events.push(egui::Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            app.page(ui, now_ms());
+                            let rect =
+                                |name| ctx.read_response(ui.make_persistent_id(name)).unwrap().rect;
+                            assert!((rect("mute").size() - rect("pause").size()).length() < 0.01);
+                            assert!((rect("reset").width() - rect("hand").width()).abs() < 0.01);
+                            assert!((rect("mute").left() - rect("reset").left()).abs() < 0.01);
+                            assert!((rect("pause").right() - rect("hand").right()).abs() < 0.01);
+                            assert!(rect("mute").right() < rect("pause").left());
+                            assert!(rect("reset").right() < rect("floor").left());
+                            assert!(rect("floor").right() < rect("hand").left());
+                            assert!(rect("mute").bottom() < rect("floor").top());
+                            add = ctx
+                                .read_response(ui.make_persistent_id("add-phone"))
+                                .unwrap()
+                                .rect;
+                            assert!(
+                                screen.contains_rect(add)
+                                    && add.width() >= 130.
+                                    && add.height() >= 42.
+                            );
+                            let laptop = rect("laptop");
+                            assert!(screen.contains_rect(laptop) && !add.intersects(laptop));
+                            assert!((laptop.size() - add.size()).length() < 0.01);
+                            assert!(laptop.width() >= 166.);
+                            let (caption, font) = if laptop.width() < 200. {
+                                ("Start webcam", 14.)
+                            } else {
+                                ("Start laptop camera", 15.)
+                            };
+                            let title =
+                                ui.painter()
+                                    .layout_no_wrap(caption.into(), bold(font), WHITE);
+                            assert!(title.size().x + font * 1.8 + 8. <= laptop.width());
+                            for id in 1..=count.min(4) {
+                                let tile = ctx
+                                    .read_response(ui.make_persistent_id(("view", id)))
+                                    .unwrap()
+                                    .rect;
+                                assert!(!add.intersects(tile) && !laptop.intersects(tile));
+                                assert!(tile.width() >= 78.);
+                            }
+                        });
+                });
+            }
+            assert!(app.dialog == Some(Dialog::Pair));
+        }
+    }
+}
+
+fn label(frame: &egui::FullOutput, text: &str) -> Rect {
+    frame
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == text => {
+                Some(Rect::from_min_size(t.pos, t.galley.size()))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("Missing control {text}"))
+}
+
+fn click(pos: Pos2, pressed: bool) -> Vec<egui::Event> {
+    vec![
+        egui::Event::PointerMoved(pos),
+        egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]
+}
+
+#[tokio::test]
+async fn laptop_start_stays_available_with_phones_and_cancel_ignores_late_results() {
+    let server = site::State::laptop(4173, "test".into()).unwrap();
+    let (_tx, rx) = tokio::sync::mpsc::channel(10);
+    let ctx = egui::Context::default();
+    let mut app = Dashboard::new(&ctx, server, rx, None);
+    app.settings.video_device.clear();
+    let draw = |app: &mut Dashboard, events| {
+        let input = egui::RawInput {
+            screen_rect: Some(area(0., 0., 880., 590.)),
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            if app.dialog.is_some() {
+                app.dialogs(ctx, now_ms());
+            } else {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| app.page(ui, now_ms()));
+            }
+        })
+    };
+    for id in 1..=3 {
+        let phone = app.board.cameras.entry(id).or_default();
+        phone.frame = now_ms();
+        phone.name = format!("Phone {id}");
+    }
+    for dialog in [None, Some(Dialog::Cameras)] {
+        app.dialog = dialog;
+        // Simulate a slow DirectShow enumeration without opening hardware.
+        let (tx, rx) = mpsc::channel();
+        app.inputs.scan = Some(rx);
+        for _ in 0..3 {
+            draw(&mut app, vec![]);
+        }
+        let before = draw(&mut app, vec![]);
+        let (start, stop) = if dialog.is_some() {
+            ("Start laptop camera", "Stop laptop camera")
+        } else {
+            ("Start webcam", "Stop webcam")
+        };
+        let pos = label(&before, start).center();
+        for pressed in [true, false] {
+            draw(&mut app, click(pos, pressed));
+        }
+        assert!(app.inputs.start_when_ready);
+        let opening = draw(&mut app, vec![]);
+        assert!(label(&opening, "Cancel start").center().distance(pos) < 0.1);
+        for pressed in [true, false] {
+            draw(&mut app, click(pos, pressed));
+        }
+        tx.send(Ok(vec!["Test webcam".into()])).unwrap();
+        assert!(app.inputs.poll_start().is_none());
+        assert_eq!(app.inputs.names, ["Test webcam"]);
+        assert!(app.worker.live.lock().unwrap().capture.is_none());
+        let cam = app.board.cameras.entry(0).or_default();
+        cam.name = "Laptop".into();
+        cam.frame = now_ms();
+        let started = draw(&mut app, vec![]);
+        assert!(label(&started, stop).center().distance(pos) < 0.1);
+        assert_eq!(label(&before, "Add phone"), label(&started, "Add phone"));
+        app.board.cameras.remove(&0);
+    }
+}
+
+#[test]
+fn automatic_input_opens_only_the_first_camera_after_a_requested_scan() {
+    let mut inputs = CameraInputs::default();
+    for (result, expected) in [
+        (
+            Ok(vec!["Integrated".to_owned(), "USB".to_owned()]),
+            Some("Integrated"),
+        ),
+        (Ok(vec![]), None),
+        (Err("No FFmpeg".to_owned()), None),
+    ] {
+        let (tx, rx) = mpsc::channel();
+        inputs.start_when_ready = true;
+        inputs.scan = Some(rx);
+        assert!(inputs.poll_start().is_none());
+        tx.send(result).unwrap();
+        assert_eq!(inputs.poll_start().as_deref(), expected);
+        assert!(!inputs.start_when_ready && inputs.scan.is_none());
+        assert_eq!(inputs.error.is_some(), expected.is_none());
+        assert!(inputs.poll_start().is_none());
+    }
+}
+
+#[tokio::test]
+async fn toggling_sound_keeps_the_adjacent_button_in_place() {
+    let server = site::State::laptop(4173, "test".into()).unwrap();
+    let (_tx, rx) = tokio::sync::mpsc::channel(10);
+    let ctx = egui::Context::default();
+    let mut app = Dashboard::new(&ctx, server, rx, None);
+    let draw = |app: &mut Dashboard, events| {
+        let input = egui::RawInput {
+            screen_rect: Some(area(0., 0., 880., 590.)),
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            if app.dialog.is_some() {
+                app.dialogs(ctx, now_ms());
+            } else {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| app.page(ui, now_ms()));
+            }
+        })
+    };
+
+    for (dialog, neighbor) in [(None, "Pause"), (Some(Dialog::Audio), "Test score")] {
+        app.dialog = dialog;
+        app.settings.muted = false;
+        // Let the modal complete its sizing pass before measuring it.
+        for _ in 0..3 {
+            draw(&mut app, vec![]);
+        }
+        let before = draw(&mut app, vec![]);
+        let pos = label(&before, "Sound on").center();
+        for pressed in [true, false] {
+            draw(&mut app, click(pos, pressed));
+        }
+        assert!(app.settings.muted);
+        let after = draw(&mut app, vec![]);
+        assert!(label(&after, "Muted").right() < label(&after, neighbor).left());
+        assert!(
+            label(&before, neighbor)
+                .center()
+                .distance(label(&after, neighbor).center())
+                < 0.01
+        );
+    }
+}
+
+#[tokio::test]
+async fn shortcut_can_be_approved_from_dashboard_and_camera_dialogs() {
+    use axum::{body::Body, extract::ConnectInfo, http::Request};
+    use tower::ServiceExt;
+    let dir = std::env::temp_dir().join(format!("jonglage-approve-ui-{}", std::process::id()));
+    let host: std::net::SocketAddrV4 = "127.0.0.1:4174".parse().unwrap();
+    let mut server = site::State::laptop(4173, "test".into()).unwrap();
+    let path = dir.join("identity.json");
+    server.identity = Some(Arc::new(
+        crate::identity::Identity::load(&path, *host.ip(), true).unwrap(),
+    ));
+    fs::remove_file(path).unwrap();
+    fs::remove_dir(dir).unwrap();
+    server.pairing.url = Some("https://127.0.0.1:4174/phone.html#test".into());
+    let phones = server.for_phone(host);
+    let request = |i| {
+        site::router(phones.clone()).oneshot(
+            Request::post("/api/device?id=1234567890abcdef1234567890abcdef")
+                .extension(ConnectInfo(
+                    format!("192.0.2.{i}:53781")
+                        .parse::<std::net::SocketAddr>()
+                        .unwrap(),
+                ))
+                .header("Host", host.to_string())
+                .header("Origin", format!("https://{host}"))
+                .header("Authorization", format!("Request {i:032x}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let (_tx, rx) = tokio::sync::mpsc::channel(10);
+    let ctx = egui::Context::default();
+    let mut app = Dashboard::new(&ctx, server, rx, None);
+    for (i, dialog) in [
+        None,
+        Some(Dialog::Cameras),
+        Some(Dialog::Camera(1)),
+        Some(Dialog::Pair),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        app.dialog = dialog;
+        assert_eq!(request(i).await.unwrap().status(), 202);
+        let mut pos = Pos2::ZERO;
+        for pressed in [None, None, None, Some(true), Some(false)] {
+            let input = egui::RawInput {
+                screen_rect: Some(area(0., 0., 880., 590.)),
+                events: pressed.map_or_else(Vec::new, |down| click(pos, down)),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| app.render(ctx));
+            if pressed == Some(true) {
+                assert!(label(&out, "Allow phone").contains(pos));
+            } else if pressed.is_none() && out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Allow phone")) {
+                pos = label(&out, "Allow phone").center();
+            }
+        }
+        assert!(app.dialog == dialog);
+        assert_eq!(request(i).await.unwrap().status(), 204);
+    }
 }
 
 #[tokio::test]
@@ -191,9 +503,9 @@ async fn four_feeds_reach_referee_without_rendering_and_dialogs_draw() {
         Some(Dialog::Pair),
         Some(Dialog::Camera(1)),
         Some(Dialog::Audio),
+        Some(Dialog::Recording),
         Some(Dialog::Replay),
         Some(Dialog::History),
-        Some(Dialog::Device),
         Some(Dialog::Help),
     ] {
         app.dialog = dialog;

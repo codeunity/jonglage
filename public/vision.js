@@ -34,7 +34,7 @@ function plausibleStep(a,b,aspect) {
 export class Tracker {
   constructor(initialHue = 191) {
     this.canvas = document.createElement('canvas')
-    this.context = this.canvas.getContext('2d', { willReadFrequently: true })
+    this.context = this.canvas.getContext('2d', { alpha: false, willReadFrequently: true })
     // The office ball reads as saturated cyan-blue under both daylight and LEDs.
     this.color = { hue: initialHue, tolerance: 16, saturation: .54, core: .72 }
     this.ready = (compiled ??= loadDetector())
@@ -150,7 +150,7 @@ export class Tracker {
         this.result = new Float64Array(memory.buffer,result(),6)
         this.exclusions = new Float64Array(memory.buffer,this.wasm.exclusion_regions(),MAX_PATCHES*3)
         this.persistence = ages
-        this.mask = this.strong = this.queue = null
+        this.mask = this.strong = this.queue = this.seeds = null
       } catch {
         this.wasm = this.rgba = this.result = null
       }
@@ -161,13 +161,17 @@ export class Tracker {
 
   segment(pixels) {
     const { width, height } = this.canvas
-    const color = this.color
+    const {color, persistence, strong, mask, seeds} = this
     const cyan = color.hue-color.tolerance > 140 && color.hue+color.tolerance < 240
-    let pixel = 0
+    let pixel = 0, count = 0, strongCount = 0
     for (let y = 1; y <= height; y++) {
       let index = y * (width + 2) + 1
       for (let x = 0; x < width; x++, pixel += 4, index++) {
+        const age = persistence[index]
+        persistence[index] = strong[index] = mask[index] = 0
         const red = pixels[pixel], green = pixels[pixel + 1], blue = pixels[pixel + 2]
+        // Even the dim teal fringe is strictly inside the 120–240° range.
+        if (cyan && (red >= green || red >= blue)) continue
         const high = Math.max(red, green, blue)
         const range = high - Math.min(red, green, blue)
         if (high < 17 || range < high * .48) continue
@@ -179,9 +183,16 @@ export class Tracker {
         const normal = hueDistance(angle,color.hue) <= color.tolerance
         if (!teal && (!normal || high < 34 || range < high*color.saturation)) continue
         const core = dim && (this.last || teal) ? .67 : color.core
-        this.mask[index] = normal && high >= 34 && range >= high*core ? 2 : 1
+        seeds[count++] = index
+        if (normal && high >= 34 && range >= high*core) {
+          strong[index] = mask[index] = 2
+          persistence[index] = Math.min(15,age+1)
+          strongCount++
+        } else mask[index] = 1
       }
     }
+    this.seedCount = count
+    return strongCount
   }
 
   // A small fold can pass every test inside the mask. Check pixels just
@@ -216,7 +227,9 @@ export class Tracker {
     const stride = width + 2
     const dt = last ? now - last.time : 0
     let best = null
-    for (let seed = stride; seed < mask.length - stride; seed++) {
+    // As in the Wasm detector, visit only pixels that passed segmentation.
+    for (let i=0; i<this.seedCount; i++) {
+      const seed = this.seeds[i]
       if (!mask[seed]) continue
       let left = width, right = 0, top = height, bottom = 0
       let size = 1, stationary = 0, core = Number(mask[seed] === 2)
@@ -367,19 +380,15 @@ export class Tracker {
       this.strong = new Uint8Array(this.mask.length)
       this.persistence = new Uint8Array(this.mask.length)
       this.queue = new Int32Array(w*h)
+      this.seeds = new Int32Array(w*h)
       this.neighbors = [-1, 1, -(w + 2), w + 2]
     }
-    this.segment(pixels)
-    let strongCount = 0
-    for (let i = 0; i < this.mask.length; i++) {
-      const strong = this.mask[i] === 2
-      this.strong[i] = strong ? 2 : 0
-      if (strong) strongCount++
-      this.persistence[i] = strong ? Math.min(15, this.persistence[i] + 1) : 0
-    }
+    const strongCount = this.segment(pixels)
+    if (this.seedCount < 14) return null
     // When the rim merges with a broad patch of blue, the more saturated
     // center can still be isolated. Skip this pass on clear frames.
-    return this.locate(nowMs,pixels) || (strongCount >= 25 && this.locate(nowMs,pixels,this.strong))
+    return this.locate(nowMs,pixels) ||
+      (strongCount >= 25 && strongCount !== this.seedCount && this.locate(nowMs,pixels,this.strong))
   }
 
   update(video, nowMs = performance.now()) {
@@ -395,9 +404,13 @@ export class Tracker {
     const computing = performance.now()
     const ball = this.detect(pixels,nowMs)
     const end = performance.now()
+    // Let the phone distinguish slow camera copies from expensive detection.
+    // A cold first frame can bias the smoothed times for several seconds.
+    this.readbackMs = computing-start
+    this.lastFrameMs = end-start
     // Smoothed wall time includes missed detections as well as tracked frames.
     const alpha = this.frameMs == null ? 1 : .08
-    this.frameMs = (this.frameMs ?? 0)*(1-alpha) + (end-start)*alpha
+    this.frameMs = (this.frameMs ?? 0)*(1-alpha) + this.lastFrameMs*alpha
     this.computeMs = (this.computeMs ?? 0)*(1-alpha) + (end-computing)*alpha
     if (!ball || !this.learn(ball,pixels)) return null
     const { width, height } = this.canvas
