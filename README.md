@@ -10,6 +10,8 @@ The first build needs Rust for Windows x64 MSVC and internet access. Cargo verif
 
 After the first build, run `powershell -File .\tools\install-windows-shortcuts.ps1` from the project directory to add Jonglage to the desktop and Start menu. Right-click **Jonglage** in Start and choose **Pin to taskbar**. The shortcuts open the installed build directly. Run **Jonglage.cmd** again after updating the source to rebuild it.
 
+Open **Teaching** for optional [local learning and review](#local-learning-and-review). Standard play works without the teaching tools.
+
 You can also run the desktop from the project directory.
 
 ```sh
@@ -185,6 +187,57 @@ rustup target add wasm32-unknown-unknown
 cargo build --manifest-path tracker/Cargo.toml --release --locked --target wasm32-unknown-unknown
 Copy-Item -LiteralPath tracker/target/wasm32-unknown-unknown/release/tracker.wasm -Destination public/tracker.wasm
 ```
+
+## Local learning and review
+
+MediaPipe runs a **pretrained pose network** on each camera. It estimates body landmarks for the current players. The ball detector uses colour, shape and motion. The Rust referee combines these observations across cameras. Tracking a shirt or adjusting to the light during play leaves the pretrained weights unchanged. Playing on one laptop teaches no other laptop.
+
+The optional **Teaching** tools use OpenCV for frame review and scikit-learn for offline CPU training. They compare the standard Team rules with adjusted pass thresholds, logistic regression, gradient-boosted decision trees and a small neural network. The network sees short ball trajectories and evidence of a player change. The selected model can change a pass decision after the first counted touch. Solo play, opening touches, hand and floor calls remain under rule control. Training runs only when requested, in a separate process.
+
+### Teach your laptop
+
+Run this once in PowerShell from the checkout. The installer downloads Python and binary dependencies to a separate environment under your local app data. It leaves the calibration environment alone.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\learning\install.ps1
+$python = "$env:LOCALAPPDATA\Jonglage\learning-env\Scripts\python.exe"
+```
+
+1. Start **Jonglage.cmd**. For timed scoring examples, use **Team**, keep the laptop camera on and make a short manual **Video only** recording with everyone's consent. Start before play, avoid manual score changes and stop after the round. Tracking-only auto-save still contains no images or audio.
+2. In **Teaching → Review**, choose a ZIP and give the physical session an anonymous ID. Reuse it for every file and burst from the same play session. Choose **Train** first. Review samples random time windows, masks the scoreboard and mutes playback. Use **Space** to play, **A/D** to step, **1–9** to choose a player, **K** for a contact and **R** for a repeat. **L** marks the stationary lift. Exclude it completely. The first legal contact after it counts even for the same player.
+3. Use **H/F** for hand or floor, **E** to split or join rounds, **?** for uncertainty, **T** for a known total and **U** to undo. Press **V** only when all contacts are visible in a fresh laptop tile. **Enter** confirms each window, including a reviewed zero. **S** seals a revision. Choose **Finish** to keep the session blind. Revealing saved calls makes further corrections guided training examples.
+4. Later, review the same recording as **pass 2** without seeing the first labels. **Pilot** requires 20 paired scoring contacts, at least 90% agreement within 125 ms and a 95th-percentile difference under 100 ms. This measures your repeatability. It cannot establish independent ground truth. New ZIPs include a laptop timestamp for each video frame. Stale or missing timing, phone-only views and older videos can supply totals. A plain tracking log accepts a known total for a selected interval.
+5. Reserve separate physical sessions for **Validation** and **Test**. Their first reviews are frozen. **Train** compares candidates on validation and checks that Rust reproduces Python predictions. It shows missed and extra points, round errors, decision delay and candidate recall. A classifier cannot recover an event the referee never considered. Reserve at least two fresh timed test sessions before training a candidate for live use.
+6. In **Models**, choose a model number and **S** for shadow comparison. Restart Jonglage and play normally with tracking storage enabled. Shadow logs the prediction alongside the live rules without affecting the score. **E** checks agreement and consumes the reserved final sessions once. **A** activates an eligible model after restart. **R** restores standard rules. You can also reselect a previously approved model.
+
+Only complete, reproducible Team recordings qualify for scoring comparisons. Replay must match the live call order, timing, scores and camera votes. A candidate needs a validation gain, 100 matching live shadow comparisons with four fresh cameras, and p95 scoring overhead at most 1 ms. The final session-level 95% interval must support at least 10% fewer misses, with no increase in extra points, reset errors or aggregate count error, no loss of exact rounds and at most 1 ms additional p95 decision delay. Two test sessions are a minimum. A small or inconsistent sample can still leave activation disabled. Results describe the reviewed setup.
+
+### Teach the ball detector and run experiments
+
+**Teaching → Allow image samples** is off by default. With everyone's permission it saves up to 16 randomly timed and 16 difficult bursts of 15 laptop detector frames each, including empty scenes. Each PNG shows the full laptop view. Sampling stops after 15 minutes or when the laptop camera closes. The 128-burst limit stops collection until you remove samples. It captures no phone pictures or audio. In **Review**, drag from the ball centre to its edge or press **N** for a frame with no visible ball. Leave ambiguous frames unmarked.
+
+These offline studies report measurements only. They leave live scoring, camera settings and replay unchanged. Use the same PowerShell variable as above.
+
+For older browser captures, run `& $python .\learning\manage.py footage "D:\My clips"` with your own folder. This adds a local shortcut to **Review**. Run `footage` without a folder to remove it. WebM review uses the video's own timestamps for navigation. Enter a total with **T**. When the matching tracking log is present, **totals** compares the recorded browser count separately. These recordings lack the per-tile timing needed for event-level scoring.
+
+| Run with `& $python .\learning\manage.py` | What it checks |
+| --- | --- |
+| `vision` | Compare native detection, a locally estimated ball hue, a patch verifier and a three-frame neural detector. Reports accuracy and CPU time against a 5 ms target. Requires Rust. Run the installer with `-Vision` to include EfficientDet and compare Pose Landmarker Lite and Full on the same laptop frames. |
+| `replay` | Mask raw sightings before fitting. Compare straight-line and ballistic interpolation with a temporal network, including contacts and withheld camera projections when calibrated. Hidden detector sightings measure consistency. Real gaps have no known answer. |
+| `contacts` | Compare player association with and without shirt information and check hand and floor classification against reviewed events. |
+| `proposals` | When training candidate recall falls below 95%, compare additional reversal proposals and a short-sequence neural model on validation data. |
+| `timing PATH` | Check tile staleness in a sealed training ZIP. Only add `--audio` with permission to compare impact peaks from a previously recorded mic track. No speech recognition or automatic labels. |
+| `totals` | Compare pass thresholds against known counts. A missed point and an extra point can cancel, so totals alone cannot authorize a model. |
+| `diagnose PATH` | Check a closed tracking log or ZIP for live replay parity. |
+| `demo` | Simulate federated averaging on two synthetic datasets entirely in memory. |
+
+### Local files and deletion
+
+The teaching vault is `%LOCALAPPDATA%\Jonglage\learning`, or `learning` under `JONGLAGE_HOME`. Keep that home outside the checkout. The vault contains images, review revisions, model data, session assignments and evaluations. A review temporarily extracts the movie, including any existing mic track, under `work` and removes this copy on normal exit. Close the tools before deleting files. **Open samples** opens the burst folder. Remove individual burst folders as needed. To erase all teaching data, close the app and remove the teaching vault. To erase the original recordings too, remove them separately from `recordings`. Keep review revisions together because each seal refers to its predecessor.
+
+The game checks the model, schema, receipt and source files when loading a selection. Missing or changed evidence restores standard rules. Rechecking large recordings can add startup time. The app has no model upload, sharing service or training endpoint. Keep all personal examples, reviews, learned weights and local thresholds private. Other installations receive only published code and generic defaults.
+
+After building the native release, run `& $python -m unittest discover -s learning` for synthetic checks. Before publishing teaching changes, run `& $python .\tools\check-teaching.py origin/master` and review the outgoing diff. The check allows only reviewed source paths and examines intermediate commits and staged files. It runs locally and is not installed as a Git hook.
 
 ## Data and assets
 
