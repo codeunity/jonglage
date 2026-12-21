@@ -27,6 +27,29 @@ setup/*/result.json
 *.estimate.json
 *.labels.json
 
+# Local teaching vaults, including JONGLAGE_HOME set to the checkout
+**/learning/*
+!/learning/*.py
+!/learning/*.rs
+!/learning/install.ps1
+!/learning/requirements.txt
+learning-env/
+__pycache__/
+*.py[cod]
+*.np[yz]
+*.onnx
+*.pt
+*.pth
+*.joblib
+*.pkl
+*.safetensors
+*.tflite
+*.model.json
+*.annotations.json
+*.wav
+*.s16le
+learning.md
+
 # Recordings, replay exports and temporary media
 recordings/
 *.webm
