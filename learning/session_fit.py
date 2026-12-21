@@ -92,10 +92,12 @@ def _confirmed(record, schema):
                 or a.get("confirmed", True) is not True
                 or any(a.get(k) for k in ("skipped", "unsure", "ambiguous", "unconfirmed"))):
             continue
-        if not _vector(x, schema) and not (_special(a) and x in (None, [])):
+        manual = a.get("manual") is True
+        if not _vector(x, schema) and not ((manual and x == []) or (_special(a) and x in (None, []))):
             continue
-        if _special(a) and (not x or x[FEATURES.index("views")] <= 0):
-            # Keep the person's report even if the ball wasn't tracked.
+        if (manual or _special(a)) and (not x or x[FEATURES.index("views")] <= 0):
+            # Keep voluntary marks, including actual colour samples, even
+            # without a tracker vector. _tasks skips unmeasured moments.
             a = dict(a, features=[], reactionFeatures=[])
         # Older body/head labels did not distinguish reaction hits. They
         # remain useful for the original questions only.
@@ -367,7 +369,12 @@ def update():
         ballCalibration=calibration, answerChecks=checks))
     recent = next((r for r in records if r["seal"] == history[-1]["seal"]), None)
     if recent and not recent["windows"] and not any(a["features"] for a in recent["answers"]):
-        status = "Marks saved. This video had no tracking at those moments."
+        clicked = any(a["kind"] == "ball" and a["answer"] == "visible" and a.get("sample")
+                      for a in recent["answers"])
+        if calibration and clicked:
+            status = "Marks saved. Your laptop has a ball colour estimate from your clicks."
+        else:
+            status = "Marks saved. This video had no tracking at those moments."
     elif answer_models or calibration:
         status = "Updated local estimates. Live scoring stays the same."
     elif passes:
@@ -375,7 +382,7 @@ def update():
     elif count_model:
         status = "Updated the round count estimate. Live scoring stays the same."
     elif answers:
-        status = "Answers saved. Your laptop will learn as you review more videos."
+        status = "Marks saved. Your laptop will learn as you review more videos."
     elif len(counts) < MIN_ROUNDS:
         more = MIN_ROUNDS - len(counts)
         status = f"Saved. Your laptop needs {more} more full {'round' if more == 1 else 'rounds'} to learn."
@@ -387,14 +394,14 @@ def update():
     if passes:
         lines.append(f"Pass decisions · {len(candidates)} examples")
     if untracked:
-        lines.append(f"Saved without tracking · {untracked} {'answer' if untracked == 1 else 'answers'}")
+        lines.append(f"Saved without tracking · {untracked} {'mark' if untracked == 1 else 'marks'}")
     for name in sorted(tasks):
         n = len(tasks[name])
         note = "updated" if name in answer_models else "collecting examples"
         if name in checks:
             result = checks[name]
             note = f"matched {result['matches']} of {result['total']} before this update"
-        lines.append(f"{name} · {n} {'answer' if n == 1 else 'answers'} · {note}")
+        lines.append(f"{name} · {n} {'mark' if n == 1 else 'marks'} · {note}")
     if calibration:
         lines.append(f"Ball colour · {calibration['support']} consistent samples")
     return dict(status=status, models=names, rounds=rounds, comparison=comparison,

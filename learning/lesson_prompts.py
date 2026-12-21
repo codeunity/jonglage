@@ -1,6 +1,8 @@
-"""Sparse questions for a single viewing. Saved calls can nominate a moment,
-but never supply a human answer or a feature for the practice classifiers.
+"""Optional replay suggestions and measurements for freely chosen actions.
+Recorded calls can nominate a moment. They never supply a human answer
+or a feature for the practice classifiers.
 """
+from array import array
 from bisect import bisect_left
 from collections import Counter
 from dataclasses import dataclass, field
@@ -18,6 +20,7 @@ REACTION_FEATURES = ("faceDistance", "faceHeight", "groinDistance", "hipOffsetX"
                      "pelvisWidth", "kneesVisible", "kneesDown", "raisedFoot", "thighDistance",
                      "kneeDistance", "footDistance", "handDistance", "torsoBallRatio", "poseAgeMs",
                      "faceViews", "groinViews")
+MAX_MEASUREMENTS = 36_000  # 30 minutes at the desktop recorder's 20 fps.
 ENDS = {"floor", "hand", "lost", "reset", "retrieved"}
 TOUCH_PRIORITY = {"unknown": 6, "toss": 5, "lift": 5, "repeat": 4, "ignored": 3, "count": 2}
 JOINTS = ((15, 16, 19, 20), (0, 7, 8), (25, 26), (27, 28, 31, 32), (11, 12, 23, 24))
@@ -52,15 +55,18 @@ def _geometry(person, aspect, ball, age):
     _, x, y, radius, _, _ = ball
     if not all(joints[i] for i in (11, 12, 23, 24)):
         return None
-    # Express both dimensions in units of image width.
-    p = [(q[0] - x, (q[1] - y) * aspect) if q else None for q in joints]
-    hx, hy = ((a + b) * .5 for a, b in zip(p[23], p[24]))
-    sx, sy = ((a + b) * .5 for a, b in zip(p[11], p[12]))
+    # Check the torso before building the full skeleton for a distant player.
+    # Both dimensions use units of image width.
+    hx = ((joints[23][0] - x) + (joints[24][0] - x)) * .5
+    hy = ((joints[23][1] - y) * aspect + (joints[24][1] - y) * aspect) * .5
+    sx = ((joints[11][0] - x) + (joints[12][0] - x)) * .5
+    sy = ((joints[11][1] - y) * aspect + (joints[12][1] - y) * aspect) * .5
     scale = hypot(hx - sx, hy - sy)
     ratio = scale / radius
     if (scale < .035 * aspect or hy - sy < .2 * scale or not 2.5 <= ratio <= 17
             or abs(hx) > 1.9 * scale + 3 * radius):
         return None
+    p = [(q[0] - x, (q[1] - y) * aspect) if q else None for q in joints]
 
     def distance(indices, reach, segment=False):
         best = 12.
@@ -260,10 +266,43 @@ def _near(times, t, radius):
     return i < len(times) and times[i] <= t + radius
 
 
-def nearby(contexts, ms):
-    """Reuse a measured moment for a voluntary mark without retaining tracks."""
-    return min((c for t, c in contexts.items() if ms - 550 <= t <= ms + 125),
-               key=lambda c: abs(ms - c["ms"]), default=None)
+def _index(contexts, media, tracks):
+    """Keep only numeric measurements, independent of calls and suggestions."""
+    # A phone can reconnect many times. Exclude inactive track segments
+    # without changing the observation window used for any camera.
+    spans = [(t.times[0] - 125, t.times[-1] + 125, t) for t in tracks if t.times]
+    if not spans:
+        return
+    # Most recordings fit at native frame rate. Bound memory on unusually
+    # long clips, and never reach far across an unobserved gap to fill a mark.
+    times = media.times
+    stride = max(1, (len(times) + MAX_MEASUREMENTS - 1) // MAX_MEASUREMENTS)
+    for i in range(0, len(times), stride):
+        ms = times[i]
+        active = [t for start, end, t in spans if start <= ms <= end]
+        f = _features(active, ms)
+        if not f[0]:
+            contexts[ms] = None
+            continue
+        # Packed doubles keep full precision without retaining landmarks,
+        # camera data, full frame arrays or a collection of Python floats.
+        item = dict(features=array("d", f))
+        if reaction := _reactions(active, ms):
+            item["reactionFeatures"] = array("d", reaction)
+        contexts[ms] = item
+
+
+def measure(contexts, ms):
+    """Return measurements at the viewed moment. Keep the person's timestamp."""
+    item = contexts.get(ms)
+    if ms not in contexts and contexts:
+        nearest = min(contexts, key=lambda t: abs(ms - t))
+        if abs(ms - nearest) <= 50:
+            item = contexts[nearest]
+    result = dict(ms=ms, features=list(item["features"]) if item else [])
+    if item and item.get("reactionFeatures"):
+        result["reactionFeatures"] = list(item["reactionFeatures"])
+    return result
 
 
 def _possible_hit(g):
@@ -283,7 +322,7 @@ def _possible_hit(g):
     return None
 
 
-def _schedule(tracks, decisions, stops, duration, effects, contexts):
+def _schedule(tracks, decisions, stops, duration, effects):
     extras = []
     limit = max(1, duration // 22000) if duration >= 12000 or effects else 0
     called = sorted(t for t, _ in decisions)
@@ -302,8 +341,6 @@ def _schedule(tracks, decisions, stops, duration, effects, contexts):
     for t, kind, priority in candidates:
         f = _features(tracks, t)
         reaction = _reactions(tracks, t) if kind != "ball" else []
-        if reaction and contexts is not None:
-            contexts[t] = dict(ms=t, features=f, reactionFeatures=reaction)
         if t in effects and kind == effects[t]:
             # A rare impact can be followed immediately by a drop. Keep both
             # questions in order. Even a missing pose can merit a human check.
@@ -325,8 +362,7 @@ def _schedule(tracks, decisions, stops, duration, effects, contexts):
         if (views >= 2 and spread > 4) or (confidence < .6 and views == 1):
             extras.append((4.5, _cue(t, "ball", f)))
         extras.append((priority, _cue(t, kind, f, reaction)))
-    # Prefer different useful questions over repeatedly asking about the same
-    # issue. One extra pause at most every 19 seconds, away from round ends.
+    # Keep suggestions sparse and varied, with priority for rare contacts.
     selected, counts = [], Counter()
     while extras and len(selected) < limit:
         _, cue = max(extras, key=lambda it: (it[0] - counts[it[1]["kind"]] * 1.5, -it[1]["ms"]))
@@ -382,5 +418,7 @@ def select(media, *, contexts=None):
     for track in tracks:
         track.finish()
     prompts = [_cue(t, "reset", _features(tracks, t)) for t in stops]
-    prompts.extend(_schedule(tracks, decisions, stops, media.duration, effects, contexts))
+    prompts.extend(_schedule(tracks, decisions, stops, media.duration, effects))
+    if contexts is not None:
+        _index(contexts, media, tracks)
     return sorted(points), stops, sorted(prompts, key=lambda p: p["ms"])

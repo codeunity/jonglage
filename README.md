@@ -195,13 +195,15 @@ MediaPipe runs a **pretrained pose network** on each camera. It estimates body l
 ### Teach from one recording
 
 1. **Record a Team game** with everyone’s permission. Choose **Record → Video only → Start recording**, then stop when you’re done. You can also use an existing video.
-2. **Open Teaching and click Review** on the suggested recording. The video starts playing. Tap **+1 point** for each point and mark how each round ends. The starting lift and repeated touches by the same player score zero. The first legal kick after a lift counts.
-3. **Answer the occasional question** beside the video. If the ball stayed in play, choose **Still playing**. If the view isn’t clear, choose **Can’t tell**. You can pause to correct a count, undo an answer or skip an unclear round.
-4. **Save the rounds** at the end. You can adjust any round on the summary screen. Jonglage learns locally from eligible answers and removes the recording from the list. You won’t be asked to watch it again.
+2. **Open Teaching and click Review** on the suggested recording. The video plays continuously. Tap **+1 point** for the first legal kick after the lift and each pass to another player. **Opening lift** and **Repeat** score zero.
+3. **Mark what you see.** **Ball dropped** or **Hand touch** ends the round and resets the count to zero. A body-part mark is optional and leaves the score alone. For a scoring header, for example, click **+1 point** and **Header**. On a smaller screen, **More actions** opens the extra controls.
+4. **Click Finish review** once you’ve reached the end and are happy with your marks. Check the totals, then save. Jonglage learns locally from eligible marks and removes the recording from the list.
 
-**Want another look?** Press **Space** to pause or continue. Use **←** and **→** to jump five seconds or drag the timeline to a specific moment. Your points and answers stay in place. At a question, **Space** replays the lead-in and pauses on the same frame. You can also look ahead and choose **Back to question**. If you skip part of a round, its total stays out of training.
+**Missed something?** Use **Space** to pause or continue, **←** and **→** to jump five seconds, or drag the timeline. Mark an earlier action and the round totals update automatically. **My marks** lets you jump to or remove an entry. **Undo** reverses the last change. A round with unwatched footage is marked **Partial** and its total stays out of training.
 
-**Face or groin hit?** Teaching can pause to ask you to distinguish a face hit from a header, or a groin hit from a thigh, knee or foot contact. If you spot one it missed, click **Face or groin hit** below **+1 point**. Marking a hit keeps the round going. If you haven’t counted the contact yet, the guide asks separately whether it earned a point.
+**Suggestions** are optional. Orange ticks highlight moments worth checking. Green ticks show your marks. Clicking a suggestion while playing takes you just before that moment. When paused, it takes you directly to the frame. The video stays editable at the end.
+
+**Ball tracking** is optional too. Choose **Locate ball**, then click the centre of the ball in any clear view. Three consistent samples across saved reviews can start a colour estimate. There’s no quota per recording. **Ball hidden** marks a moment when you can’t see the ball.
 
 **Save for later** keeps your place, including the current count. **Resume** continues there. Teaching prioritizes recordings with useful motion and tracking. It hides tracking-only files, duplicates, completed reviews and videos reserved for independent checks. Opening Teaching from Replay gives the selected video priority if it qualifies.
 
@@ -221,7 +223,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\learning\install.ps1
 <details>
 <summary>What does the laptop learn?</summary>
 
-The reviewer hides the original score and plays the video silently. A recorded reset can trigger a question. Your answer determines whether a round ended. Ball movement, gaps in tracking and nearby players help select a few other moments for review. The guide can ask whether a touch counted, which body part made contact, what happened overhead, or where the ball is in a frame. If you’ve already added a point, answering a question about that contact won’t add it again.
+The reviewer hides the original score and plays the video silently. Ball movement, tracking gaps, nearby players and recorded calls help suggest moments to check. Suggestions never stop playback or create labels. Only the actions you mark supply training answers. When tracking is available, the laptop pairs each mark with measurements from that moment.
 
 The game stores each round separately along with the reason it ended. A round cut short by the end of the video keeps its count but is excluded from whole-round training. Older browser videos and desktop recordings without a reliable frame clock can still teach an approximate round count from movement. A local gradient-boosted model needs at least four usable complete rounds with different scores. When possible, Jonglage checks the previous estimate against a fresh play session before learning from it.
 

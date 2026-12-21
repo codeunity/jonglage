@@ -1,13 +1,13 @@
-"""The Teaching window. Pick a video, count along once, then learn locally."""
+"""The Teaching window. Watch freely and mark what happened on the timeline."""
 from datetime import datetime
 import os
 from pathlib import Path
 import time
 
-from PySide6.QtCore import QLockFile, Qt, QTimer, Signal
-from PySide6.QtGui import QIcon, QImage, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QComboBox, QFrame, QHBoxLayout, QLayout,
-                               QProgressBar, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget,
+from PySide6.QtCore import QEvent, QLockFile, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QIcon, QImage, QKeySequence, QPainter, QShortcut
+from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QComboBox, QFrame, QGridLayout, QHBoxLayout,
+                               QLayout, QProgressBar, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget,
                                QVBoxLayout, QWidget)
 
 from guided_ui import STYLE, Timeline, Video, Work, button, label, row
@@ -21,19 +21,24 @@ QLabel#heading { font-size: 30px; font-weight: 700; }
 QLabel#kicker { font-size: 14px; color: #ffae67; font-weight: 600; }
 QLabel#success { font-size: 16px; color: #64dea7; font-weight: 600; }
 QLabel#name { font-size: 17px; font-weight: 600; }
-QLabel#number { font-size: 42px; font-weight: 700; }
-QWidget#panel[question="true"] { background: #211e1a; border: 1px solid #995325; }
-QLabel#task { font-size: 22px; font-weight: 700; }
+QLabel#number { font-size: 30px; font-weight: 700; }
+QLabel#feedback { color: #64dea7; font-size: 14px; font-weight: 600; }
+QPushButton#tab { border: none; background: transparent; padding: 5px 8px; color: #b6c1cb; }
+QPushButton#tab:checked { background: #2a3440; color: white; }
+QPushButton#tab:hover, QPushButton#moment:hover { background: #303b48; }
+QPushButton#moment { border: none; text-align: left; padding: 6px; background: transparent; }
+QPushButton#remove { border: none; color: #afbecd; background: transparent; font-size: 20px; }
+QPushButton#remove:hover { color: #ffad7c; background: #3a2a27; }
+QPushButton#moreActions { background: transparent; color: #d3dae2; }
+QPushButton#moreActions:hover { background: #263341; color: white; }
 QFrame#choice, QFrame#next { border-radius: 12px; background: #151b23; border: 1px solid #222b35; }
 QFrame#next { border: 1px solid #854614; background: #201c19; }
-QPushButton#primary, QPushButton#end { padding: 9px 16px; }
+QPushButton#primary { padding: 9px 16px; }
 QPushButton#point { background: #ff780d; color: #100d0b; border: none; font-size: 24px;
                      min-height: 48px; font-weight: 700; }
 QPushButton#point:hover { background: #ff9547; }
 QPushButton#point:pressed { background: #e26300; }
 QPushButton#point:disabled { background: #443426; color: #ae8b70; }
-QPushButton#still { font-size: 17px; min-height: 58px; background: #302922; border: 1px solid #995325; }
-QPushButton#still:hover { background: #443426; }
 QPushButton#step { min-width: 22px; font-size: 18px; }
 QProgressBar { background: #28323e; border: none; border-radius: 3px; max-height: 6px; }
 QProgressBar::chunk { background: #ff851f; border-radius: 3px; }
@@ -126,25 +131,34 @@ class LessonVideo(Video):
                 self.selected.emit(x, y)
 
 
-QUESTIONS = {
-    "touch": ("Was that a point?", "The lift is free. The first kick after it counts.",
-              [("First kick or pass  +1", "new"), ("Same player again", "repeat"),
-               ("Opening lift", "lift"), ("No touch", "none"), ("Face or groin hit…", "parts")]),
-    "upper": ("What did it hit?", "Look at the high point of the ball’s path.",
-              [("Ceiling", "ceiling"), ("Hand or catch", "hand"), ("Header", "head"),
-               ("Face hit", "face"), ("Nothing", "none")]),
-    "body": ("What hit the ball?", "Choose the part of the player that touched it.",
-             [("Foot", "foot"), ("Knee or thigh", "knee"), ("Header", "head"),
-              ("Face, groin or other…", "parts"), ("No player touched it", "none")]),
-    "face": ("Where did it hit?", "Was it a hit in the face or a header?",
-             [("Face hit", "face"), ("Header", "head"), ("Other body contact", "body"),
-              ("No player touched it", "none")]),
-    "groin": ("Where did it hit?", "Check whether the ball hit the groin, leg or foot.",
-              [("Groin hit", "groin"), ("Knee or thigh", "knee"), ("Foot", "foot"),
-               ("Other body contact", "body"), ("No player touched it", "none")]),
-    "ball": ("Where’s the ball?", "Click the centre of the ball in any clear camera view.",
-             [("Ball isn’t visible", "hidden")]),
+ACTIONS = {
+    "point": "+1 point", "repeat": "Repeat", "lift": "Opening lift",
+    "floor": "Ball dropped", "hand": "Hand touch", "other": "Other reset", "skip": "Skip round",
+    "foot": "Foot", "knee": "Knee or thigh", "head": "Header", "body": "Other body part",
+    "face": "Face hit", "groin": "Groin hit", "ceiling": "Ceiling hit", "none": "No touch",
+    "still": "Still playing", "visible": "Locate ball", "hidden": "Ball hidden",
 }
+
+SUGGESTIONS = {
+    "touch": "Possible touch", "reset": "Possible round end", "body": "Check the contact",
+    "upper": "High ball", "face": "Face or header?", "groin": "Groin or leg?", "ball": "Locate the ball",
+}
+
+
+class ReviewTimeline(Timeline):
+    """Keep the original slider hit area. Dots are navigation hints only."""
+    suggestions = marks = ()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if not self.maximum():
+            return
+        painter = QPainter(self)
+        for moments, color in ((self.suggestions, "#ffae67"), (self.marks, "#64dea7")):
+            for ms in moments:
+                x = 8 + round((self.width() - 16) * ms / self.maximum())
+                painter.fillRect(x - 1, 1, 3, 5, QColor(color))
+        painter.end()
 
 
 class SessionWindow(QWidget):
@@ -274,7 +288,7 @@ class SessionWindow(QWidget):
         self.more.setVisible(bool(details))
         self.record.setVisible(not videos and bool(os.getenv("JONGLAGE_DASHBOARD")))
         if videos:
-            self.intro.setText("Count as you watch. The video will pause when it needs your help.")
+            self.intro.setText("Mark what you see as the video plays. You can go back and change anything.")
         elif notice:
             self.intro.setText("You’re all caught up. New videos will appear here after you record them.")
         else:
@@ -327,7 +341,8 @@ class SessionWindow(QWidget):
         layout.setSpacing(12)
         self.title = single("", "name")
         self.later_button = button("Save for later", self.later, "quiet")
-        layout.addLayout(row(self.title, None, self.later_button))
+        self.finish_button = button("Finish review", self.finish_review, "primary")
+        layout.addLayout(row(self.title, None, self.later_button, self.finish_button))
         body = QHBoxLayout()
         body.setSpacing(18)
         layout.addLayout(body, 1)
@@ -338,7 +353,9 @@ class SessionWindow(QWidget):
         self.video.clicked.connect(self.toggle)
         self.video.selected.connect(self.locate)
         watch.addWidget(self.video, 1)
-        self.progress = Timeline(Qt.Orientation.Horizontal)
+        self.progress = ReviewTimeline(Qt.Orientation.Horizontal)
+        self.progress.setFixedHeight(30)
+        self.progress.setToolTip("Click or drag to seek. Orange marks are suggestions. Green marks are yours.")
         self.progress.setAccessibleName("Replay position")
         self.progress.setCursor(Qt.CursorShape.PointingHandCursor)
         self.progress.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -357,87 +374,150 @@ class SessionWindow(QWidget):
         self.speed.setCheckable(True)
         self.clock = single("", "note")
         watch.addLayout(row(self.back, self.play, self.forward, self.speed, None, self.clock))
-        # A focused point or answer button must never consume Space. Shortcuts
+        # A focused action button must never consume Space. Shortcuts
         # belong to this page only, leaving summary edits and the library alone.
         for key, action in ((Qt.Key.Key_Space, self.toggle),
+                            (Qt.Key.Key_Escape, self.cancel_action),
                             (Qt.Key.Key_Left, lambda: self.jump(-5000)),
                             (Qt.Key.Key_Right, lambda: self.jump(5000))):
             shortcut = QShortcut(QKeySequence(key), page)
             shortcut.setAutoRepeat(key != Qt.Key.Key_Space)
             shortcut.activated.connect(action)
-        # Replacing a question must not resize the window as the new controls
-        # are shown and the previous ones are retired.
-        self.rails = QStackedWidget()
-        self.rails.setFixedWidth(316)
-        self.rails.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Ignored)
+        self.build_actions(body)
+
+    def build_actions(self, body):
+        self.rails = QWidget()
+        self.rails.setObjectName("panel")
+        self.rails.setFixedWidth(338)
         self.rails.setMinimumHeight(500)
         body.addWidget(self.rails)
-        self.side = side = QWidget()
-        side.setObjectName("panel")
-        self.rails.addWidget(side)
-        rail = QVBoxLayout(side)
+        rail = QVBoxLayout(self.rails)
         rail.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
-        rail.setContentsMargins(17, 14, 17, 12)
-        rail.setSpacing(6)
-        self.round = single("", "kicker")
-        self.task = single("", "task")
-        self.tip = label("", "note")
-        self.tip.setMinimumHeight(40)
-        rail.addWidget(self.round)
-        rail.addWidget(self.task)
-        rail.addWidget(self.tip)
-        rail.addStretch()
+        rail.setContentsMargins(16, 14, 16, 14)
+        rail.setSpacing(10)
+        self.round = single("", "name")
         self.count = single("0", "number")
-        self.count.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.minus = button("−", lambda: self.correct(-1))
-        self.plus = button("+", lambda: self.correct(1))
-        rail.addLayout(row(self.minus, self.count, self.plus))
-        self.add = button("+1 point", self.point, "point")
-        rail.addWidget(self.add)
-        self.hit = button("Face or groin hit", self.mark_hit, "quiet")
-        rail.addWidget(self.hit)
-        self.resume = button("Still playing", lambda: self.answer("still"), "still")
-        self.resume.hide()
-        rail.addWidget(self.resume)
-        self.ends = single("When the round ends", "note")
-        rail.addWidget(self.ends)
-        self.drop = button("Ball dropped", lambda: self.end("floor"), "end")
-        self.hand = button("Hand touch", lambda: self.end("hand"), "end")
-        for control in (self.drop, self.hand):
-            rail.addWidget(control)
         self.undo = button("Undo", self.undo_last, "quiet")
-        self.other = button("Other reset", lambda: self.end("other"), "quiet")
-        self.skip = button("Skip round", lambda: self.end("skip"), "quiet")
-        under = row(self.undo, None, self.other, self.skip)
-        under.setSpacing(0)
-        rail.addLayout(under)
-        self.feedback = label("", "success")
-        self.feedback.setMinimumHeight(23)
+        self.units = single("pts", "note")
+        rail.addLayout(row(self.round, None, self.count, self.units, None, self.undo))
+        self.feedback = single("", "feedback")
+        self.feedback.setMinimumHeight(22)
         rail.addWidget(self.feedback)
-        self.options = []
-        for i in range(5):
-            choice = button("", lambda n=i: self.answer(self.options[n].value), "end")
-            choice.hide()
-            self.options.append(choice)
-            rail.addWidget(choice)
-        self.unsure = button("Can’t tell", lambda: self.answer("skip"), "quiet")
-        self.unsure.hide()
-        rail.addWidget(self.unsure)
-        rail.addStretch()
-        self.look = QWidget()
-        self.look.setObjectName("panel")
-        self.rails.addWidget(self.look)
-        replay = QVBoxLayout(self.look)
-        replay.setContentsMargins(17, 18, 17, 16)
-        replay.setSpacing(12)
-        replay.addStretch()
-        self.look_title = label("", "task")
-        self.look_tip = label("", "note")
-        self.return_button = button("", self.return_to_mark, "primary")
-        replay.addWidget(self.look_title)
-        replay.addWidget(self.look_tip)
-        replay.addWidget(self.return_button)
-        replay.addStretch()
+        self.actions = {key: button(title, lambda k=key: self.mark(k), "point" if key == "point" else "")
+                        for key, title in ACTIONS.items()}
+        self.add = self.actions["point"]
+        self.drop = self.actions["floor"]
+        self.hand = self.actions["hand"]
+        self.add.setToolTip("Count the first kick after the lift and each pass to another player.")
+        self.actions["repeat"].setToolTip("Same player again. The score stays the same.")
+        self.actions["lift"].setToolTip("The starting lift is free.")
+        self.common = QWidget()
+        common = QVBoxLayout(self.common)
+        common.setContentsMargins(0, 0, 0, 0)
+        common.setSpacing(8)
+        common.addWidget(self.add)
+        common.addLayout(row(self.actions["repeat"], self.actions["lift"]))
+        common.addSpacing(2)
+        common.addWidget(single("End round and reset to zero", "note"))
+        common.addLayout(row(self.drop, self.hand))
+        rail.addWidget(self.common)
+        self.more_actions = button("More actions", self.toggle_actions, "moreActions")
+        self.more_actions.setCheckable(True)
+        rail.addWidget(self.more_actions)
+        self.extras = QWidget()
+        self.palette = QGridLayout(self.extras)
+        self.palette.setContentsMargins(0, 0, 0, 0)
+        self.palette.setSpacing(6)
+        self.groups = [
+            (single("Body part · mark the point separately", "note"), ("foot", "knee", "head", "face", "groin", "body")),
+            (single("Other calls", "note"), ("ceiling", "none", "still")),
+            (single("Ball tracking · optional", "note"), ("visible", "hidden")),
+            (single("Round options", "note"), ("other", "skip")),
+        ]
+        self.actions["visible"].setToolTip("Click the centre of the ball. Three consistent samples across videos can teach its colour.")
+        self.expanded = 0
+        self.arrange_extras(2)
+        self.extras.hide()
+        rail.addWidget(self.extras)
+        self.activity = QWidget()
+        self.activity.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Ignored)
+        log = QVBoxLayout(self.activity)
+        log.setContentsMargins(0, 0, 0, 0)
+        log.setSpacing(6)
+        self.suggestions = button("Suggestions", lambda: self.show_marks(False), "tab")
+        self.history = button("My marks", lambda: self.show_marks(True), "tab")
+        for tab in (self.suggestions, self.history):
+            tab.setCheckable(True)
+        log.addLayout(row(self.suggestions, self.history))
+        self.empty = label("", "note")
+        self.empty.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        log.addWidget(self.empty)
+        self.moments = scroll_box(log)
+        self.entries = {}
+        self.moments.setSpacing(3)
+        self.moments.setContentsMargins(0, 0, 5, 0)
+        rail.addWidget(self.activity, 1)
+        self.rails.installEventFilter(self)
+
+    def arrange_extras(self, columns):
+        palette = self.palette
+        while palette.count():
+            palette.takeAt(0)
+        palette.setVerticalSpacing(6 if self.expanded else 2)
+        line = 0
+        for title, keys in self.groups:
+            palette.addWidget(title, line, 0, 1, 6)
+            line += 1
+            width = 6 // min(columns, len(keys))
+            for i, key in enumerate(keys):
+                palette.addWidget(self.actions[key], line + i // columns, i % columns * width, 1, width)
+            line += (len(keys) + columns - 1) // columns
+
+    def eventFilter(self, obj, event):
+        if obj is self.rails and event.type() == QEvent.Type.Resize:
+            self.fit_actions()
+        return super().eventFilter(obj, event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "expanded"):
+            self.fit_actions()
+
+    def fit_actions(self):
+        height = self.rails.height()
+        expanded = 3 if height >= 730 and self.width() >= 1130 else 2 if height >= 830 else 0
+        if self.expanded != expanded:
+            self.expanded = expanded
+            self.rails.setFixedWidth(446 if expanded == 3 else 338)
+            self.arrange_extras(expanded or 2)
+            self.more_actions.setChecked(False)
+            self.more_actions.setVisible(not expanded)
+            self.show_actions()
+
+    def toggle_actions(self):
+        self.set_locating(False)
+        self.show_actions()
+
+    def cancel_action(self):
+        self.more_actions.setChecked(False)
+        self.toggle_actions()
+
+    def show_actions(self):
+        expanded = self.more_actions.isChecked()
+        self.common.setVisible(not expanded)
+        self.more_actions.setText("Close extra actions" if expanded else "More actions")
+        self.activity.setVisible(not expanded)
+        self.extras.setVisible(expanded or bool(self.expanded))
+        self.feedback.setVisible(not expanded)
+
+    def set_locating(self, locating):
+        self.video.locating = locating
+        self.video.setCursor(Qt.CursorShape.CrossCursor if locating else Qt.CursorShape.PointingHandCursor)
+        self.actions["visible"].setText("Cancel" if locating else ACTIONS["visible"])
+        if locating:
+            self.feedback.setText("Click the ball in any view. Esc cancels.")
+        else:
+            self.feedback.clear()
 
     def ready(self, lesson):
         self.lesson = lesson
@@ -451,13 +531,19 @@ class SessionWindow(QWidget):
         self.progress.blockSignals(True)
         self.progress.setRange(0, lesson.media.times[-1])
         self.progress.blockSignals(False)
-        self.speed.setChecked(lesson.video.timed)
+        self.speed.setChecked(False)
+        self.selected_cue = None
+        self.through = lesson.media.times[lesson.watched[-1][1] - 1] if lesson.watched else lesson.ms
+        self.more_actions.setChecked(False)
+        self.toggle_actions()
+        self.history.setChecked(False)
+        self.refresh_moments()
         if not self.display():
             return
-        if not lesson.prompt:
+        if not lesson.last:
             self.playing = True
             self.schedule(1000)
-        self.update_cue()
+        self.update_controls()
 
     def display(self):
         lesson = self.lesson
@@ -467,7 +553,10 @@ class SessionWindow(QWidget):
         except Exception:
             self.playback_error()
             return False
-        self.show_position(lesson.display_index)
+        self.show_position(lesson.index)
+        self.through = max(self.through, lesson.ms)
+        if self.through >= self.next_hint:
+            self.refresh_moments()
         return True
 
     def playback_error(self):
@@ -490,11 +579,13 @@ class SessionWindow(QWidget):
         if self.progress.isSliderDown():
             self.clock.setText(f"{stamp(target)} / {stamp(self.lesson.media.duration)}")
             return
+        self.selected_cue = None
         self.seek(self.lesson.index_at(target))
 
     def jump(self, delta):
         lesson = self.lesson
-        ms = lesson.display_ms if self.pending_seek is None else lesson.media.times[self.pending_seek]
+        self.selected_cue = None
+        ms = lesson.ms if self.pending_seek is None else lesson.media.times[self.pending_seek]
         self.seek(lesson.index_at(ms + delta))
 
     def seek(self, index):
@@ -509,7 +600,7 @@ class SessionWindow(QWidget):
         if lesson.media.legacy and not lesson.cached(index):
             self.pending_seek = index
             self.show_position(index)
-            for widget in (self.rails, self.video, self.later_button):
+            for widget in (self.rails, self.video, self.later_button, self.finish_button):
                 widget.setEnabled(False)
             self.run_work(lambda: lesson.read_frame(index), self.seek_ready,
                           lambda: self.seek_ready(None))
@@ -517,15 +608,13 @@ class SessionWindow(QWidget):
         lesson.seek(index)
         if not self.display():
             return
-        if lesson.prompt and lesson.preview is None:
-            self.pause()
         if self.playing:
             self.schedule(80)
-        self.update_cue()
+        self.update_controls()
 
     def seek_ready(self, image):
         target, self.pending_seek = self.pending_seek, None
-        for widget in (self.rails, self.video, self.later_button):
+        for widget in (self.rails, self.video, self.later_button, self.finish_button):
             widget.setEnabled(True)
         if self.closing:
             return
@@ -533,9 +622,6 @@ class SessionWindow(QWidget):
             self.playback_error()
         elif not self.progress.isSliderDown():
             self.seek(target)
-
-    def return_to_mark(self):
-        self.seek(self.lesson.anchor)
 
     def change_speed(self):
         if self.playing and self.pending_seek is None:
@@ -549,33 +635,23 @@ class SessionWindow(QWidget):
         lesson = self.lesson
         if not self.playing or not lesson or self.pending_seek is not None:
             return
-        if lesson.preview == len(lesson.media.times) - 1:
+        if lesson.last:
+            # Leave the timeline editable, including the final frame.
             self.pause()
-            self.return_to_mark()
-            return
-        if lesson.last and lesson.preview is None:
-            self.pause()
-            lesson.finish()
             self.checkpoint()
-            self.review_rounds()
+            self.update_controls()
             return
-        before = lesson.display_ms
-        preview = lesson.preview is not None
+        before, previous_round = lesson.ms, lesson.round_index
         lesson.advance()
+        if self.selected_cue and lesson.index > lesson.index_at(self.selected_cue["ms"]):
+            self.selected_cue = None
         if not self.display():
             return
-        if (preview and lesson.preview is None) or before < lesson.start <= lesson.display_ms:
-            self.update_cue()
-        if lesson.prompt and lesson.preview is None:
-            self.pause()
-            self.checkpoint()
-            self.update_cue()
+        if lesson.round_index != previous_round or lesson.last:
+            self.update_controls()
+        if lesson.checkpoint_due and not self.checkpoint():
             return
-        if lesson.preview is None and lesson.checkpoint_due and not self.checkpoint():
-            return
-        delta = (lesson.display_ms - before) * (2 if self.speed.isChecked() else 1)
-        if lesson.display_index == len(lesson.media.times) - 1:
-            delta = max(delta, 900)
+        delta = (lesson.ms - before) * (2 if self.speed.isChecked() else 1)
         now = time.monotonic()
         self.deadline = max(self.deadline + delta / 1000, now - .1)
         self.timer.start(max(1, round(1000 * (self.deadline - now))))
@@ -587,111 +663,95 @@ class SessionWindow(QWidget):
     def toggle(self):
         if self.pending_seek is not None:
             self.playing = not self.playing
-            self.play.setText("Pause" if self.playing else "Continue")
         elif self.playing:
             self.pause()
             self.checkpoint()
-            self.update_cue()
         else:
-            lesson = self.lesson
-            if lesson.prompt and lesson.preview is None:
-                # Replay the lead-in, then stop on the exact question frame.
-                self.playing = True
-                self.seek(lesson.index_at(lesson.display_ms - 2500))
-                return
-            self.continue_round()
+            self.playing = True
+            if self.lesson.last:
+                self.selected_cue = None
+                self.seek(0)
+            else:
+                self.schedule(80)
+        self.update_controls()
 
-    def continue_round(self):
-        self.playing = True
-        self.update_cue()
-        self.schedule(80)
-
-    def update_cue(self):
+    def update_controls(self):
         lesson = self.lesson
-        prompt = bool(lesson.prompt)
-        preview = lesson.preview is not None
-        self.play.setText("Pause" if self.playing else "Replay" if prompt and not preview else "Continue")
-        self.rails.setCurrentWidget(self.look if preview else self.side)
-        if preview:
-            self.video.locating = False
-            self.video.setCursor(Qt.CursorShape.PointingHandCursor)
-            self.look_title.setText("Review the moment" if prompt else "Watching again")
-            at = stamp(lesson.media.times[lesson.anchor])
-            self.look_tip.setText(f"Your question is waiting at {at}." if prompt else
-                                  "Your points are saved. No need to count them again.")
-            self.return_button.setText("Back to question" if prompt else f"Back to counting at {at}")
-            return
-        kind = lesson.prompt["kind"] if prompt else None
-        asking = kind in QUESTIONS
-        self.video.locating = kind == "ball"
-        self.video.setCursor(Qt.CursorShape.CrossCursor if kind == "ball" else
-                             Qt.CursorShape.ArrowCursor if prompt else Qt.CursorShape.PointingHandCursor)
-        self.hit.setVisible(not prompt)
-        self.hit.setEnabled(lesson.start <= lesson.ms)
-        for widget in (self.count, self.drop, self.hand, self.ends, self.undo, self.feedback):
-            widget.setVisible(not asking)
-        for option in self.options:
-            option.hide()
-        self.unsure.setVisible(asking)
-        self.unsure.setText("Cancel" if asking and lesson.prompt.get("manual")
-                            and not lesson.prompt.get("confirmed") else "Can’t tell")
-        moment = f"   ·   Paused at {stamp(lesson.display_ms)}" if prompt else ""
-        self.round.setText(f"Round {len(lesson.rounds) + 1}{moment}")
-        self.count.setText(str(lesson.current["score"]))
-        if self.side.property("question") != prompt:
-            self.side.setProperty("question", prompt)
-            self.side.style().unpolish(self.side)
-            self.side.style().polish(self.side)
-            self.side.update()
-        self.add.setVisible(not prompt)
-        self.add.setEnabled(lesson.start <= lesson.ms)
-        self.minus.setEnabled(lesson.current["score"] > 0)
-        self.plus.setEnabled(lesson.start <= lesson.ms)
-        self.drop.setEnabled(lesson.start <= lesson.ms)
-        self.hand.setEnabled(lesson.start <= lesson.ms)
-        self.resume.setVisible(kind == "reset")
-        self.minus.setVisible(not self.playing and not asking)
-        self.plus.setVisible(not self.playing and not asking)
-        self.ends.setText("How did it end?" if prompt else "When the round ends")
+        self.play.setText("Pause" if self.playing else "Replay" if lesson.last else "Continue")
+        self.finish_button.setVisible(lesson.reached_end)
+        self.round.setText(f"Round {lesson.round_index + 1}")
+        score = lesson.current["score"]
+        self.count.setText(str(score))
+        self.units.setText("pt" if score == 1 else "pts")
         self.undo.setEnabled(lesson.can_undo)
-        self.skip.setVisible(not self.playing and not asking)
-        self.skip.setEnabled(lesson.start <= lesson.ms)
-        self.other.setVisible(not self.playing and not asking)
-        self.other.setEnabled(lesson.start <= lesson.ms)
-        if asking:
-            title, tip, options = QUESTIONS[kind]
-            if lesson.prompt.get("confirmed"):
-                tip = "A new pass counts. A repeat or the opening lift scores zero."
-                options = [("New point  +1", "new"), *options[1:3]]
-            elif lesson.prompt.get("parts"):
-                title, tip = "Where did it hit?", "Choose what you saw. This won’t end the round."
-                options = [("Face hit", "face"), ("Groin hit", "groin")]
-                if not lesson.prompt.get("manual"):
-                    options.append(("Other body contact", "body"))
-            if kind in ("body", "face", "groin") and lesson.prompt["counted"]:
-                tip = "You’ve counted it already. Which part made contact?"
-                options = [(name, value) for name, value in options if value != "none"]
-            self.task.setText(title)
-            self.tip.setText(tip)
-            for widget, (name, value) in zip(self.options, options):
-                widget.setText(name)
-                widget.value = value
-                widget.show()
-        elif prompt:
-            self.task.setText("Did the round end?")
-            self.tip.setText("Check the count, then choose what happened.")
-        elif self.playing:
-            self.task.setText("Count the points")
-            self.tip.setText("Tap +1 for each point. Skip the lift and repeat kicks.")
-        else:
-            self.task.setText("Paused")
-            self.tip.setText("Adjust the count or mark how the round ended.")
-        if lesson.rounds:
-            r = lesson.rounds[-1]
-            score = "skipped" if r["ending"] == "skip" else plural(r["score"], "point")
-            self.feedback.setText(f"Round {len(lesson.rounds)} saved  ·  {score}")
-        else:
-            self.feedback.setText("")
+
+    def refresh_moments(self):
+        lesson = self.lesson
+        # Give the viewer time to mark the action first. The list is passive,
+        # even if a suggestion arrives while seeking or using another control.
+        self.offered = []
+        last = lesson.media.times[-1]
+        self.next_hint = last + 1
+        for cue in lesson.prompts:
+            due = min(last, cue["ms"] + 900)
+            if due > self.through:
+                self.next_hint = min(self.next_hint, due)
+            elif lesson.suggested(cue):
+                self.offered.append(cue)
+        self.progress.marks = [item["ms"] for item in lesson.marks]
+        self.progress.suggestions = [cue["ms"] for cue in self.offered]
+        self.progress.update()
+        self.suggestions.setText(f"Suggestions  {len(self.offered)}")
+        self.history.setText(f"My marks  {len(lesson.marks)}")
+        self.show_marks(self.history.isChecked())
+
+    def show_marks(self, history):
+        self.suggestions.setChecked(not history)
+        self.history.setChecked(history)
+        entries = self.lesson.marks if history else self.offered
+        self.empty.setText("Your actions will appear here." if history else
+                           "Optional replay suggestions appear here as you watch.")
+        self.empty.setVisible(not entries)
+        self.moments.scroll.setVisible(bool(entries))
+        # Reuse the rows for unchanged marks. Rebuilding hundreds of buttons
+        # each time a point is entered would interrupt playback.
+        keep = {id(item) for item in entries}
+        for key in self.entries.keys() - keep:
+            row_widget = self.entries.pop(key)
+            self.moments.removeWidget(row_widget)
+            row_widget.hide()
+            row_widget.deleteLater()
+        for position, item in enumerate(reversed(entries)):
+            if id(item) in self.entries:
+                continue
+            if history:
+                name = ACTIONS.get(item["action"], "Score correction")
+                if item["action"] == "visible":
+                    name = "Ball located"
+                if item["action"] == "adjust":
+                    name += f"  {item['delta']:+}"
+            else:
+                name = SUGGESTIONS[item["kind"]]
+            entry = QWidget()
+            line = QHBoxLayout(entry)
+            line.setSpacing(2)
+            line.setContentsMargins(0, 0, 0, 0)
+            title = f"{stamp(item['ms'])}    {name}"
+            jump = button(title, lambda m=item: self.visit(m), "moment")
+            jump.setToolTip("Jump to this moment")
+            line.addWidget(jump, 1)
+            if history:
+                remove = button("×", lambda key=item["id"]: self.remove_mark(key), "remove")
+                remove.setAccessibleName(f"Remove {title}")
+                remove.setToolTip(f"Remove {name}")
+                line.addWidget(remove)
+            self.entries[id(item)] = entry
+            self.moments.insertWidget(position, entry)
+
+    def visit(self, item):
+        self.selected_cue = item if "kind" in item else None
+        lead = 1500 if self.playing else 0
+        self.seek(self.lesson.index_at(item["ms"] - lead))
 
     def checkpoint(self):
         try:
@@ -699,49 +759,53 @@ class SessionWindow(QWidget):
             return True
         except OSError:
             self.pause()
-            self.update_cue()
+            self.update_controls()
             self.feedback.setText("Couldn’t save. Check the free space on this laptop.")
             return False
 
-    def point(self):
-        self.lesson.point()
-        self.update_cue()
-
-    def mark_hit(self):
-        self.lesson.mark_hit()
-        if self.lesson.prompt:
-            self.pause()
-            self.checkpoint()
-            self.update_cue()
-        else:
-            self.feedback.setText("Hit already marked.")
+    def mark(self, action):
+        self.more_actions.setChecked(False)
+        self.show_actions()
+        if action == "visible":
+            self.set_locating(not self.video.locating)
+            return
+        self.record_mark(action)
 
     def locate(self, x, y):
         import ball_cues
-        self.answer("visible", x=x, y=y, sample=ball_cues.sample(self.picture, x, y))
+        self.record_mark("visible", x=x, y=y, sample=ball_cues.sample(self.picture, x, y))
 
-    def answer(self, value, **details):
-        self.lesson.answer(value, **details)
-        if self.checkpoint():
-            if self.lesson.prompt:
-                self.update_cue()
-            else:
-                self.continue_round()
-                if value in ("face", "groin"):
-                    self.feedback.setText(f"{value.capitalize()} hit marked")
+    def record_mark(self, action, **details):
+        lesson = self.lesson
+        cue = self.selected_cue
+        if cue and lesson.index_at(cue["ms"]) != lesson.index:
+            cue = None
+        self.set_locating(False)
+        if lesson.mark(action, cue=cue, **details):
+            name = "Ball located" if action == "visible" else ACTIONS[action]
+            self.edited(f"{stamp(lesson.ms)}   ·   {name}")
+        else:
+            self.feedback.setText("Already marked at this moment.")
 
-    def correct(self, delta):
-        self.lesson.correct(max(0, self.lesson.current["score"] + delta))
-        self.update_cue()
+    def remove_mark(self, mark_id):
+        if self.lesson.remove(mark_id):
+            self.edited("Mark removed")
 
     def undo_last(self):
-        self.lesson.undo()
-        if self.checkpoint():
-            self.update_cue()
+        if self.lesson.undo():
+            self.edited("Last change undone")
 
-    def end(self, kind):
-        if self.lesson.end(kind) and self.checkpoint():
-            self.continue_round()
+    def edited(self, message):
+        self.update_controls()
+        self.refresh_moments()
+        self.feedback.setText(message)
+        self.checkpoint()
+
+    def finish_review(self):
+        self.pause()
+        self.lesson.finish()
+        if self.lesson.done and self.checkpoint():
+            self.review_rounds()
 
     def later(self):
         self.pause()
@@ -836,6 +900,10 @@ class SessionWindow(QWidget):
             self.lesson = None
             self.video.image = QImage()
             self.picture = None
+            clear(self.moments)
+            self.entries.clear()
+            self.offered = []
+            self.selected_cue = None
         if self.lock:
             self.lock.unlock()
             self.lock = None

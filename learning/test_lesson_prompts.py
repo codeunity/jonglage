@@ -42,8 +42,9 @@ def player(t=10000, *, raised=False):
 
 
 class Cues(unittest.TestCase):
-    def select(self, rows, duration=24000, contexts=None):
+    def select(self, rows, duration=24000, contexts=None, times=None):
         media = SimpleNamespace(legacy=False, start=START, duration=duration, path="synthetic.zip")
+        media.times = range(0, duration, 50) if times is None else times
         with patch.object(storage, "rows", return_value=rows):
             points, stops, cues = prompts.select(media, contexts=contexts)
         self.assertEqual(cues, sorted(cues, key=lambda x: x["ms"]))
@@ -130,20 +131,50 @@ class Cues(unittest.TestCase):
         self.assertEqual(kick["kind"], "body")
         self.assertEqual(kick["reactionFeatures"][prompts.REACTION_FEATURES.index("raisedFoot")], 1)
 
-    def test_voluntary_mark_uses_nearby_geometry_even_without_a_scheduled_pause(self):
+    def test_voluntary_marks_have_measurements_without_candidates_or_calls(self):
         contexts = {}
-        rows = [camera(), player(), ball(10000, .52), decision(10000, "count"), decision(10900, "floor")]
-        _, _, (cue,) = self.select(rows, contexts=contexts)
-        self.assertEqual(cue["kind"], "reset")
-        for t in (9875, 10020, 10550):
-            moment = prompts.nearby(contexts, t)
+        rows = [camera(), player(), ball(10000, .52)]
+        self.assertEqual(self.select(rows, contexts=contexts), ([], [], []))
+        for t in (9900, 10000, 10100):
+            moment = prompts.measure(contexts, t)
             self.assertEqual(set(moment), {"ms", "features", "reactionFeatures"})
-            self.assertEqual(moment["ms"], 10000)
+            self.assertEqual(moment["ms"], t)
+            self.assertEqual(len(moment["features"]), len(prompts.FEATURES))
             self.assertEqual(len(moment["reactionFeatures"]), len(prompts.REACTION_FEATURES))
-        for t in (9874, 10551):
-            self.assertIsNone(prompts.nearby(contexts, t))
+            self.assertTrue(all(type(v) is float for v in moment["features"] + moment["reactionFeatures"]))
+        for t in (9850, 10150, 10550):
+            self.assertEqual(prompts.measure(contexts, t), dict(ms=t, features=[]))
+        # A stale pose cannot supply geometry, but a recent ball still has
+        # useful measurements for non-reaction questions.
         self.select([camera(), player(9000), *rows[2:]], contexts=contexts)
-        self.assertFalse(contexts)
+        moment = prompts.measure(contexts, 10000)
+        self.assertTrue(moment["features"])
+        self.assertNotIn("reactionFeatures", moment)
+
+    def test_arbitrary_browser_frame_and_recorded_calls_keep_observations_independent(self):
+        contexts = {}
+        rows = [camera(), ball(10000, .31), ball(10050, .41)]
+        times = [0, 9937, 10042, 10187, 12500]
+        self.select(rows, contexts=contexts, times=times)
+        mark = prompts.measure(contexts, 10042)
+        self.assertEqual(mark["ms"], 10042)
+        self.assertEqual(mark["features"][prompts.FEATURES.index("y")], .41)
+        self.assertEqual(prompts.measure(contexts, 10187)["features"], [])
+        self.select([*rows, dict(decision(10042, "count"), effect="groin", score=3)],
+                    contexts=contexts, times=times)
+        self.assertEqual(mark, prompts.measure(contexts, 10042))
+        self.select([camera(), decision(10042, "floor")], contexts=contexts, times=times)
+        self.assertEqual(prompts.measure(contexts, 10042), dict(ms=10042, features=[]))
+
+    def test_long_clip_index_is_bounded_and_never_uses_distant_measurements(self):
+        contexts = {}
+        times = range(0, 1000, 50)
+        with patch.object(prompts, "MAX_MEASUREMENTS", 5):
+            self.select([camera(), ball(200, .65), ball(800, .55)], times=times, contexts=contexts)
+        self.assertEqual(len(contexts), 5)
+        self.assertEqual(prompts.measure(contexts, 250)["features"][3], .65)
+        self.assertEqual(prompts.measure(contexts, 300)["features"], [])
+        self.assertEqual(prompts.measure(contexts, 800)["features"][3], .55)
 
     def test_sparse_diverse_and_clear_of_resets(self):
         rows = [camera(), decision(9000, "hand")]

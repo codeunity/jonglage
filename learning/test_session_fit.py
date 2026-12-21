@@ -125,8 +125,8 @@ class Practice(unittest.TestCase):
         annotations.seal(record)
         result = fit.update()
         self.assertEqual(result["models"], ["Player contact"])
-        self.assertIn("Player contact · 4 answers", result["details"])
-        self.assertIn("Point scored · 1 answer", result["details"])
+        self.assertIn("Player contact · 4 marks", result["details"])
+        self.assertIn("Point scored · 1 mark", result["details"])
         self.assertFalse(train.read(self.artifact)["passModels"])
 
     def test_marks_without_tracking_do_not_train_reactions_or_contacts(self):
@@ -211,6 +211,26 @@ class Practice(unittest.TestCase):
         storage.save(train.used("one"), {"model": "reserved"})
         fit.update()
         self.assertEqual(train.read(self.artifact)["ballCalibration"], {})
+
+    def test_voluntary_clicks_without_tracking_can_teach_colour_only(self):
+        record = self.questions("one", {"ball": ["visible"] * 3 + ["hidden"] * 2,
+                                        "touch": ["new", "repeat"] * 2,
+                                        "reset": ["floor", "hand"] * 2})
+        for a in record["answers"]:
+            a.update(manual=True, features=[])
+            if a["answer"] == "visible":
+                a["sample"] = dict(quality=.9, chroma=.7, hue=220., support=25, spread=6.)
+        annotations.seal(record)
+        result = fit.update()
+        self.assertEqual(result["models"], [])
+        self.assertIn("ball colour", result["status"])
+        self.assertIn("Saved without tracking · 13 marks", result["details"])
+        data = train.read(self.artifact)
+        self.assertEqual(data["untrackedAnswers"], 13)
+        self.assertEqual(data["ballCalibration"]["support"], 3)
+        self.assertEqual(data["ballCalibration"]["hidden"], 2)
+        self.assertFalse(data["answerModels"])
+        self.assertFalse(data["passModels"])
 
     def test_single_class_or_identical_cues_do_not_claim_training(self):
         sample = self.questions("one", {"touch": ["new"] * 4, "reset": ["hand", "still"] * 2})

@@ -1,8 +1,7 @@
-"""A whole recording, with a resumable count and an explicit end for each round."""
-from bisect import bisect_left
-from collections import OrderedDict
+"""Editable replay marks. Only viewer actions can change a score or teach a label."""
+from bisect import bisect_left, bisect_right
+from collections import Counter, OrderedDict
 from contextlib import ExitStack
-from copy import deepcopy
 import json
 
 import cv2 as cv
@@ -16,8 +15,12 @@ import video_library
 
 ENDINGS = {"floor": "Ball dropped", "hand": "Hand touch", "other": "Other reset",
            "finish": "Video ended", "skip": "Unclear"}
-REACTIONS = ("face", "groin")
-CONTACTS = ("body", "upper", *REACTIONS)
+BOUNDARIES = {"floor", "hand", "other", "skip"}
+SCORES = {"point", "repeat", "lift", "none"}
+CONTACTS = {"foot", "knee", "head", "body", "face", "groin", "ceiling", "none"}
+BALL = {"visible", "hidden"}
+RESETS = BOUNDARIES | {"still"}
+GROUPS = (SCORES, CONTACTS, BALL, RESETS)
 
 
 def draft(video):
@@ -29,10 +32,25 @@ def _stamp(path):
     return (stat.st_size, stat.st_mtime_ns, stat.st_ino)
 
 
-def _due(cue):
-    # Show the actual frame for a ball click. Allow time to see the outcome
-    # of a touch, and time for a player to mark a drop without interruption.
-    return cue["ms"] + {"ball": 0, "reset": 850, "face": 150, "groin": 150}.get(cue["kind"], 360)
+def _kind(action, cue):
+    proposed = cue["kind"] if cue else None
+    if action in BALL:
+        return "ball"
+    if action in RESETS:
+        return "upper" if action == "hand" and proposed == "upper" else "reset"
+    if (proposed == "upper" and action in ("face", "head", "none")
+            or proposed == "face" and action in ("face", "head", "body", "none")
+            or proposed == "groin" and action in ("groin", "knee", "foot", "body", "none")
+            or proposed == "body" and action == "none"):
+        return proposed
+    if action in SCORES:
+        return "touch"
+    return "upper" if action == "ceiling" else "body"
+
+
+def _order(mark):
+    # A point and a drop may share a frame. The drop closes that round last.
+    return mark["ms"], mark["action"] in BOUNDARIES, mark["id"]
 
 
 def _empty():
@@ -56,60 +74,90 @@ class Lesson:
         self.resources = ExitStack()
         self.stamps = {p: _stamp(p) for p in (video.path, media.path)}
         self.contexts = {}
-        self.points, self.hints, prompts = lesson_prompts.select(media, contexts=self.contexts)
-        self.prompts = sorted(prompts, key=_due)
-        self._frames = {c["ms"]: min(bisect_left(media.times, c["ms"]), len(media.times) - 1)
-                        for c in prompts}
+        self.points, self.hints, self.prompts = lesson_prompts.select(media, contexts=self.contexts)
         self._recent = OrderedDict()
-        self.preview = None
         self.watched = []
-        self.answers = []
-        self.rounds = []
-        self.current = _empty()
         self.index = 0
-        self.seen = -1
-        self.prompt = None
+        self.marks = []
+        self._next_id = 1
+        self.reached_end = False
         self.done = False
         self.motion = []
         self._prev = None
         self._undo = []
         self._saved_at = -1
+        data = {}
         if draft(video).is_file():
             data = json.loads(draft(video).read_bytes())
-            if (data.get("version") != 1 or data["source"] != media.source or
+            if (data.get("version") not in (1, 2) or data["source"] != media.source or
                     data["clock"] != media.clock_hash or data["duration"] != media.duration or
                     not 0 <= data["index"] < len(media.times)):
                 raise ValueError("This draft belongs to a different recording.")
-            self.current = data["current"]
-            self.rounds = data["rounds"]
-            self.index, self.seen = data["index"], data["seen"]
-            self.prompt, self.done = data["prompt"], data["done"]
+            self.index, self.done = data["index"], data["done"]
             self.motion = data["motion"]
-            self.answers = data["answers"]
-            self._undo = data.get("undo", [])[-1:]
             self.watched = data.get("watched", [])
+            self.reached_end = self.last or self.done or data.get("reachedEnd", False)
+            if data["version"] == 1:
+                self._migrate(data)
+            else:
+                self.marks = data["marks"]
+                self._next_id = data["nextId"]
+                self._undo = data["undo"]
+        self._rebuild()
+        if self.done:
+            # Summary corrections are deliberately untimed. Preserve them on Resume.
+            self.rounds = data["rounds"]
+
+    def _migrate(self, data):
+        # Old drafts held taps, untimed score edits and explicit answers separately.
+        # A question that was still open has no answer to import.
+        rows = list(data["rounds"])
+        if not self.done:
+            rows.append(dict(data["current"], end=self.ms + 1, ending=None))
+        ends = {a["boundary"]: a for a in data["answers"] if "boundary" in a}
+        for i, row in enumerate(rows):
+            ms = row["end"] - 1
+            for t in row["taps"]:
+                self.marks.append(self._mark(t, "point"))
+            added = sum(a["answer"] == "new" and a["round"] == i for a in data["answers"])
+            delta = row["score"] - len(row["taps"]) - added
+            if delta or (row["edited"] and not added):
+                self.marks.append(self._mark(ms, "adjust", delta=delta))
+            if row["ending"] in BOUNDARIES:
+                self.marks.append(self._mark(ms, row["ending"], label=ends.get(row["end"]),
+                                             suggested=row.get("suggested", False)))
+        for a in data["answers"]:
+            if "boundary" not in a:
+                action = "point" if a["answer"] == "new" else a["answer"]
+                self.marks.append(self._mark(a["ms"], action, label=a, untimed=True))
+        self.marks.sort(key=_order)
+        for i, item in enumerate(self.marks, 1):
+            item["id"] = i
 
     @property
     def ms(self):
         return self.media.times[self.index]
 
     @property
-    def anchor(self):
-        if self.prompt and not self.prompt.get("manual"):
-            return self._frames.get(self.prompt["ms"], self.index)
+    def display_index(self):
         return self.index
 
     @property
-    def display_index(self):
-        return self.anchor if self.preview is None else self.preview
+    def display_ms(self):
+        return self.ms
 
     @property
-    def display_ms(self):
-        return self.media.times[self.display_index]
+    def round_index(self):
+        return bisect_right(self._ends, self.ms)
+
+    @property
+    def current(self):
+        i = self.round_index
+        return self.rounds[i] if i < len(self.rounds) else self._tail
 
     @property
     def start(self):
-        return self.rounds[-1]["end"] if self.rounds else 0
+        return self.rounds[self.round_index - 1]["end"] if self.round_index else 0
 
     @property
     def last(self):
@@ -121,18 +169,18 @@ class Lesson:
 
     @property
     def checkpoint_due(self):
-        return self.ms - self._saved_at >= 5000
+        return abs(self.ms - self._saved_at) >= 5000
 
     @property
     def can_undo(self):
-        return bool(self.rounds or self.current["score"] or self._undo)
+        return not self.done and bool(self._undo or self.marks)
 
     def checkpoint(self):
         storage.save(draft(self.video), dict(
-            version=1, source=self.media.source, clock=self.media.clock_hash,
-            duration=self.media.duration, index=self.index, seen=self.seen, prompt=self.prompt,
-            current=self.current, rounds=self.rounds, motion=self.motion, answers=self.answers,
-            done=self.done, undo=self._undo[-1:], watched=self.watched))
+            version=2, source=self.media.source, clock=self.media.clock_hash,
+            duration=self.media.duration, index=self.index, reachedEnd=self.reached_end,
+            marks=self.marks, nextId=self._next_id, rounds=self.rounds if self.done else [],
+            done=self.done, undo=self._undo, watched=self.watched, motion=self.motion))
         self._saved_at = self.ms
 
     def index_at(self, ms):
@@ -142,7 +190,8 @@ class Lesson:
 
     def _visit(self):
         # Half-open frame ranges. Watching a skipped section later closes
-        # its gap. A preview around a question never certifies new footage.
+        # its gap. The position at Finish need not be the last frame.
+        self.reached_end |= self.last
         if not self.watched:
             return  # Continuous playback until the first seek.
         lo, hi = self.index, self.index + 1
@@ -158,25 +207,15 @@ class Lesson:
         stop = bisect_left(self.media.times, end)
         return not self.watched or any(lo <= first and stop <= hi for lo, hi in self.watched)
 
-    def _before_mark(self, target):
-        # Never insert a new round boundary ahead of an existing answer.
-        last = max(self.start - 1, self.current["taps"][-1] if self.current["taps"] else -1,
-                   self.answers[-1]["ms"] if self.answers else -1)
-        return self.media.times[target] <= last
-
     def seek(self, target):
         if self.done:
             return
         target = max(0, min(target, len(self.media.times) - 1))
-        self.preview = None
-        if target == self.anchor:
-            return
-        if self.prompt or (target < self.index and self._before_mark(target)):
-            self.preview = target
+        if target == self.index:
             return
         if not self.watched:
             self.watched = [[0, self.index + 1]]
-        if abs(target - self.index) > 1:
+        if target != self.index + 1:
             self._prev = None  # A jump is not ball movement.
         self.index = target
         self._visit()
@@ -195,175 +234,167 @@ class Lesson:
         return self._recent[target]
 
     def frame(self):
-        image = self.read_frame(self.display_index)
-        if self.prompt or self.preview is not None:
-            return image
-        # Keep a motion measurement, never a copy of the picture. Sampling in
-        # presentation time keeps a change of playback speed out of the model.
-        if not self.motion or self.ms >= self.motion[-1][0] + 190:
+        image = self.read_frame(self.index)
+        # Rewatching can fill an earlier gap. Never measure a jump or give
+        # repeatedly watched sections extra weight in the motion estimate.
+        if self._prev is None or self.ms >= self._prev[0] + 190:
             tiny = cv.resize(image[64:], (64, 36), interpolation=cv.INTER_AREA)
             gray = cv.cvtColor(tiny, cv.COLOR_BGR2GRAY)
             if self._prev is not None:
-                self.motion.append([self.ms, float(cv.absdiff(self._prev, gray).mean())])
-            elif not self.motion:
-                self.motion.append([self.ms, 0.])
-            self._prev = gray
+                i = bisect_left(self.motion, self.ms - 189, key=lambda sample: sample[0])
+                if i == len(self.motion) or self.motion[i][0] > self.ms + 189:
+                    value = float(cv.absdiff(self._prev[1], gray).mean())
+                    self.motion.insert(i, [self.ms, value])
+            elif self.ms == 0 and not self.motion:
+                self.motion.append([0, 0.])
+            self._prev = self.ms, gray
         return image
 
-    def _counted(self, ms):
-        return any(abs(t - ms) <= 550 for t in self.current["taps"]) or self._answered(ms, ("new",))
-
-    def _answered(self, ms, values):
-        return any(a["round"] == len(self.rounds) and a["answer"] in values
-                   and abs(a["ms"] - ms) <= 550 for a in self.answers)
-
-    def _marked(self, ms):
-        return self._answered(ms, REACTIONS)
-
-    def mark_hit(self):
-        if self.prompt or self.done or self.ms < self.start:
-            return
-        # Keep the frame the viewer clicked. Nearby measurements are optional,
-        # especially on old recordings with no paired tracking data.
-        context = lesson_prompts.nearby(self.contexts, self.ms)
-        if not context or context["ms"] < self.start:
-            context = dict(ms=self.ms, features=[])
-        if self._marked(context["ms"]):
-            return
-        self.prompt = dict(context, kind="body", manual=True, parts=True,
-                           counted=self._counted(context["ms"]) or self._counted(self.ms))
-
     def advance(self):
-        if self.preview is not None:
-            self.seek(self.preview + 1)
-            return
-        if self.last or self.prompt or self.done:
-            return
-        self.index += 1
-        self._visit()
-        for cue in self.prompts:
-            due = _due(cue)
-            if due > self.ms:
-                if not self.last:
-                    break
-                if cue["kind"] not in REACTIONS:
-                    continue
-            if due <= self.seen:
-                continue
-            self.seen = due
-            if (cue["ms"] < self.start or self.ms - due > 600
-                    or not self.covered(cue["ms"], self.ms + 1)):
-                continue
-            if cue["kind"] not in REACTIONS and (
-                    (self.rounds and cue["ms"] <= self.start + 850)
-                    or self.ms >= self.media.duration - 200):
-                continue
-            if (cue["kind"] in CONTACTS or cue["kind"] == "touch") and self._marked(cue["ms"]):
-                continue
-            # A point already entered must never be added by a second question.
-            counted = self._counted(cue["ms"])
-            kind = "body" if counted and cue["kind"] == "touch" else cue["kind"]
-            self.prompt = dict(cue, kind=kind, counted=counted)
-            return
+        if not self.last and not self.done:
+            self.index += 1
+            self._visit()
 
-    def _remember(self):
-        self._undo.append((len(self.rounds), deepcopy(self.current), len(self.answers)))
+    def suggested(self, cue):
+        """Suggestions are optional. Passing one never produces a label."""
+        kind = cue["kind"]
+        # A point says nothing about the body part, and vice versa.
+        if kind == "ball":
+            group = BALL
+        elif kind == "reset":
+            group = RESETS
+        elif kind == "touch":
+            group = SCORES | {"hand"}
+        else:
+            group = CONTACTS | {"hand"}
+        tolerance = 850 if kind == "reset" else 550
+        return not any(m["action"] in group and abs(m["ms"] - cue["ms"]) <= tolerance
+                       for m in self.marks)
+
+    def _mark(self, ms, action, **data):
+        item = dict(ms=ms, action=action, id=self._next_id, **data)
+        self._next_id += 1
+        return item
+
+    def _rebuild(self):
+        """Repartition immutable marks by time after each edit, including on rewind."""
+        self.rounds, self._ends, self.answers = [], [], []
+        row, start = _empty(), 0
+        for item in self.marks:
+            action, ms = item["action"], item["ms"]
+            # A legacy answer's evidence could precede the button press by
+            # several frames. A new boundary may separate the two.
+            if item.get("label") and item["label"]["ms"] >= start:
+                label = dict(item["label"], round=len(self.rounds))
+                if action in BOUNDARIES:
+                    label["boundary"] = ms + 1
+                self.answers.append(label)
+            if action == "point":
+                row["score"] += 1
+                if item.get("untimed"):
+                    row["edited"] = True
+                else:
+                    row["taps"].append(ms)
+                    if item.get("suggested"):
+                        row["edited"] = True
+            elif action == "adjust":
+                row["score"] += item["delta"]
+                row["edited"] = True
+            elif action in BOUNDARIES:
+                row.update(start=start, end=ms + 1, ending=action, score=max(0, row["score"]),
+                           suggested=item.get("suggested", False))
+                self.rounds.append(row)
+                self._ends.append(ms)
+                row, start = _empty(), ms + 1
+        row["score"] = max(0, row["score"])
+        self._tail = row
+
+    def _replace(self, added, removed):
+        # Keep only the differences for Undo, including across saved drafts.
+        self._undo.append([added["id"] if added else None, removed])
         self._undo = self._undo[-60:]
+        if removed:
+            ids = {m["id"] for m in removed}
+            self.marks = [m for m in self.marks if m["id"] not in ids]
+        if added:
+            self.marks.append(added)
+            self.marks.sort(key=_order)
+        self._rebuild()
+        return True
+
+    def mark(self, action, *, ms=None, cue=None, **metadata):
+        """Record an explicit action at a frame, independently of playback state."""
+        if action == "new":
+            action = "point"
+        if self.done or not any(action in group for group in GROUPS):
+            return False
+        if ms is None:
+            ms = self.ms
+        if type(ms) is not int or not 0 <= ms < self.media.duration:
+            return False
+        # Choices in the same group replace each other at the exact same
+        # instant. A body part, point and round ending remain independent.
+        conflicts = set().union(*(group for group in GROUPS if action in group))
+        replaced = [m for m in self.marks if m["ms"] == ms and m["action"] in conflicts]
+        if action != "visible" and any(m["action"] == action for m in replaced):
+            return False
+        if cue and (self.index_at(cue["ms"]) != self.index_at(ms) or abs(cue["ms"] - ms) > 125):
+            cue = None
+        label = None
+        if action != "skip":
+            # Never rebind a ball click to the frame of a nearby suggestion.
+            source = cue if cue else lesson_prompts.measure(self.contexts, ms)
+            features = source.get("features", [])
+            if action != "point" or features:
+                label = dict(kind=_kind(action, cue), ms=ms, features=features,
+                             answer="new" if action == "point" else action, manual=True)
+                if source.get("reactionFeatures"):
+                    label["reactionFeatures"] = source["reactionFeatures"]
+                if action == "visible":
+                    label.update({k: metadata[k] for k in ("x", "y", "sample") if k in metadata})
+        return self._replace(self._mark(ms, action, label=label, suggested=bool(cue)), replaced)
 
     def point(self):
-        if self.ms < self.start or self.done:
-            return
-        self._remember()
-        self.current["score"] += 1
-        self.current["taps"].append(self.ms)
-        if self.prompt:
-            self.current["edited"] = True
-
-    def correct(self, score):
-        if self.current["score"] == score or self.done:
-            return
-        self._remember()
-        self.current.update(score=score, edited=True)
-
-    def undo(self):
-        if self.done:
-            return
-        if self._undo:
-            length, self.current, answers = self._undo.pop()
-            del self.rounds[length:]
-            del self.answers[answers:]
-        elif self.rounds and not self.current["score"]:
-            previous = self.rounds.pop()
-            self.current = {k: previous[k] for k in _empty()}
-            self.answers = [a for a in self.answers if a.get("boundary") != previous["end"]]
-        elif self.current["score"]:
-            self.current.update(score=self.current["score"] - 1, edited=True)
-        self.prompt = None
-
-    def _answer(self, cue, answer, **metadata):
-        if cue.get("reactionFeatures"):
-            metadata["reactionFeatures"] = cue["reactionFeatures"]
-        if cue.get("manual"):
-            metadata["manual"] = True
-        self.answers.append(dict(kind=cue["kind"], ms=cue["ms"], answer=answer,
-                                 features=cue["features"], round=len(self.rounds), **metadata))
-
-    def answer(self, answer, **metadata):
-        """Only explicit answers become labels. A skipped question is not a negative."""
-        cue = self.prompt
-        if not cue:
-            return
-        if answer == "skip":
-            self.prompt = None
-            return
-        if answer == "parts":
-            self.prompt = dict(cue, kind="body", parts=True)
-            return
-        if cue["kind"] == "upper" and answer == "hand":
-            self.end("hand")
-            return
-        # Undo a contact and its scoring follow-up together, even across Resume.
-        if not cue.get("confirmed") or not self._undo:
-            self._remember()
-        self._answer(cue, answer, **metadata)
-        if cue["kind"] == "touch" and answer == "new" and not cue["counted"]:
-            self.current.update(score=self.current["score"] + 1, edited=True)
-        # A header or kick can be either a pass or a repeat. Ask for the
-        # scoring consequence only if a tap hasn't already answered it.
-        if (cue["kind"] in CONTACTS and answer in ("foot", "knee", "head", "body", *REACTIONS)
-                and not cue["counted"] and not self._answered(cue["ms"], ("repeat", "lift"))):
-            self.prompt = dict(cue, kind="touch", confirmed=True)
-        else:
-            self.prompt = None
+        return self.mark("point")
 
     def end(self, kind):
-        if self.done or self.ms < self.start or kind not in ENDINGS or kind == "finish":
+        return kind in BOUNDARIES and self.mark(kind)
+
+    def correct(self, score):
+        delta = score - self.current["score"]
+        if self.done or not delta or score < 0 or self.ms < self.start:
             return False
-        self._remember()
-        cue = self.prompt
-        if not cue:
-            # Attach a voluntary end marker only to a nearby unambiguous cue.
-            nearby = [c for c in self.prompts if c["kind"] == "reset"
-                      and self.start <= c["ms"] and abs(c["ms"] - self.ms) <= 850
-                      and _due(c) > self.seen]
-            cue = nearby[0] if len(nearby) == 1 else None
-        if cue and kind != "skip":
-            self._answer(cue, kind, boundary=self.ms + 1)
-        self.rounds.append(dict(self.current, start=self.start, end=self.ms + 1, ending=kind,
-                                suggested=bool(self.prompt)))
-        self.current = _empty()
-        self.prompt = None
+        return self._replace(self._mark(self.ms, "adjust", delta=delta), [])
+
+    def remove(self, mark_id):
+        removed = [m for m in self.marks if m["id"] == mark_id]
+        if self.done or not removed:
+            return False
+        return self._replace(None, removed)
+
+    def undo(self):
+        if not self.can_undo:
+            return False
+        if self._undo:
+            added, removed = self._undo.pop()
+            self.marks = [m for m in self.marks if m["id"] != added] + removed
+            self.marks.sort(key=_order)
+        else:
+            latest = max(m["id"] for m in self.marks)
+            self.marks = [m for m in self.marks if m["id"] != latest]
+        self._rebuild()
         return True
 
     def finish(self):
-        if not self.last or self.done:
+        if self.done or not (self.last or self.reached_end):
             return
-        # A drop just before the end must not create a spurious zero round.
-        if self.current["score"] and self.start < self.media.duration:
-            self.rounds.append(dict(self.current, start=self.start, end=self.media.duration,
+        self.reached_end = True
+        # No phantom zero round after a drop on the last frame.
+        start = self.rounds[-1]["end"] if self.rounds else 0
+        if self._tail["score"] and start < self.media.duration:
+            self.rounds.append(dict(self._tail, start=start, end=self.media.duration,
                                     suggested=False, ending="finish"))
         self.done = True
-        self.prompt = None
 
     def _window(self, row):
         start, end, kind = row["start"], row["end"], row["ending"]
@@ -404,11 +435,16 @@ class Lesson:
         useful = [w for w in windows if w["scored"]]
         # Reflect edits made in the summary, including skipping a round
         # after answering a question. Never teach the discarded answer.
+        # A lower corrected total tells us at least one +1 was mistaken, but
+        # not which one. Retain the total without teaching ambiguous positives.
+        points = Counter(bisect_left(self._ends, m["ms"]) for m in self.marks if m["action"] == "point")
         answers = []
         for a in self.answers:
             if a["round"] < len(self.rounds):
                 r = self.rounds[a["round"]]
                 if r["ending"] == "skip":
+                    continue
+                if a["answer"] == "new" and r["score"] < points[a["round"]]:
                     continue
                 if "boundary" in a:
                     if a["kind"] != "reset" and r["ending"] != a["answer"]:
