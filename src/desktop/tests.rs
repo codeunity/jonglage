@@ -301,6 +301,8 @@ async fn teaching_is_visible_at_minimum_width_and_opening_it_never_enables_captu
     }
     let panel = draw(&mut app, vec![]);
     for item in [
+        "Teach Team scoring",
+        "How to teach your first round",
         "Allow image samples",
         "Review",
         "Pilot",
@@ -309,7 +311,7 @@ async fn teaching_is_visible_at_minimum_width_and_opening_it_never_enables_captu
         "Vision",
         "Current referee",
     ] {
-        assert!(screen.contains_rect(label(&panel, item)));
+        assert!(screen.contains_rect(label(&panel, item)), "Missing {item}");
     }
     let consent = label(&panel, "Allow image samples").center();
     // No laptop running. Clicking the disabled button cannot open one.

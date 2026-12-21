@@ -317,6 +317,30 @@ def choose(title, options):
         i = max(0, min(len(options) - 1, i + {"w": -1, "s": 1, "a": -14, "d": 14}.get(k, 0)))
 
 
+def review_type(path):
+    """Explain what the source can teach without reading any saved calls."""
+    if path.name == "burst.json":
+        return "Vision / mark ball"
+    if path.suffix.lower() == ".webm":
+        return "WebM / total only"
+    if path.suffix.lower() != ".zip":
+        return "Log / no video"
+    try:
+        with ZipFile(path) as archive:
+            if "laptop-frames.json" not in archive.namelist():
+                return "Old ZIP / total only"
+            meta = storage.header(path)
+            if not meta.get("team") or meta.get("model"):
+                return "ZIP / review only"
+            clock = archive.getinfo("laptop-frames.json")
+            if clock.file_size <= 4 * 1024 * 1024 and any(
+                    t is not None for t in json.loads(archive.read(clock))):
+                return "Team ZIP / scoring"
+            return "ZIP / total only"
+    except (OSError, ValueError, TypeError, BadZipFile):
+        return "Unreadable ZIP"
+
+
 def select_path():
     files = [*storage.RECORDINGS.glob("*.zip"), *storage.RECORDINGS.glob("*.tracking.jsonl"),
              *(storage.ROOT / "bursts").glob("*/burst.json")]
@@ -326,8 +350,9 @@ def select_path():
     options = []
     for path in files:
         date = time.strftime("%Y-%m-%d   %H:%M:%S", time.localtime(path.stat().st_mtime))
-        options.append(date + ("      Laptop burst" if path.name == "burst.json" else "      " + path.name))
-    return files[choose("Choose a recording or a teaching burst", options)]
+        name = path.parent.name if path.name == "burst.json" else path.name
+        options.append(f"{date}     {review_type(path):22}    {name}")
+    return files[choose("For scoring, choose a Team ZIP. For Vision, choose a burst.", options)]
 
 
 def log_total(args, path):
@@ -689,13 +714,13 @@ def run(args, media):
             and r.get("sessionStartAt") == media.session_start]
     known = (existing or same or [{}])[-1]
     session = args.session or known.get("session") or prompt(
-        "Physical session ID", "Use one anonymous ID for everything recorded during this session, including other files.")
+        "Name this play session", "Try practice1. Reuse the ID for all files from this session. No names or spaces.")
     split = args.split or known.get("split")
     if not split:
-        split = labels.SPLITS[choose("Assign this entire session once", [
-            "Train     Learning and repeat timing pilot",
-            "Validation     Frozen on first seal",
-            "Test     Frozen on first seal"])]
+        split = labels.SPLITS[choose("How should Jonglage use this session?", [
+            "Train     Start here. Use these examples for practice.",
+            "Validation     A different session to compare models. Locked after saving.",
+            "Test     Reserve for the final check. Locked after saving."])]
     if args.guided or args.reveal:
         args.pass_id = "guided"
     if not args.pass_id and existing:
@@ -722,6 +747,8 @@ def run(args, media):
     saved = review.run()
     print("Sealed", saved["seal"], flush=True)
     choices = ["Finish"]
+    if split == "train" and args.pass_id == "1" and any(w["timed"] for w in saved["windows"]) and not media.burst:
+        choices[0] = "Finish     Keep the calls hidden. Review this ZIP later as pass 2, then run Pilot."
     if split == "train" and args.pass_id != "guided":
         choices.append("Reveal recorded calls and correct as guided training data. Ends blind review of this source.")
     if choose("Sealed locally    " + saved["seal"][:16], choices):

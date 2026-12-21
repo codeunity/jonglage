@@ -148,7 +148,7 @@ class Teaching(unittest.TestCase):
             out.release()
         path = self.root / "take.zip"
         rows = [dict(type="start", at=1000, version=1, score=987, team=True, source="Jonglage desktop"),
-                dict(type="camera", sourceOrder=0 if laptop else 5),
+                dict(type="camera", camera=0, width=480, height=270, sourceOrder=0 if laptop else 5),
                 dict(type="decision", time=1100, kind="ignored", evidence="never display")]
         with ZipFile(path, "w") as archive:
             archive.write(movie, "source.mp4")
@@ -156,6 +156,14 @@ class Teaching(unittest.TestCase):
             if clock is not None:
                 archive.writestr("laptop-frames.json", json.dumps(clock))
         return path
+
+    def test_picker_distinguishes_timed_sources_from_totals_and_ball_labels(self):
+        self.assertIn("no video", review.review_type(self.root / "example.tracking.jsonl"))
+        self.assertIn("total only", review.review_type(self.root / "old.webm"))
+        self.assertIn("Vision", review.review_type(self.root / "burst.json"))
+        self.assertIn("total only", review.review_type(self.mosaic(True)))
+        self.assertIn("total only", review.review_type(self.mosaic(False, [None] * 6)))
+        self.assertIn("scoring", review.review_type(self.mosaic(True, [1000 + t*50 for t in range(6)])))
 
     def test_mosaic_blind_seeking_and_seal(self):
         path = self.mosaic(True, [1000, 1030, 1080, 1120, 1180, 1220])

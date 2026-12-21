@@ -357,7 +357,19 @@ impl Game {
     }
 }
 
-pub fn launch(action: &str, recording: Option<&Path>) -> Result<(), String> {
+// The dashboard calls FreeConsole after startup. Windows can leave stale
+// standard handles in the process, and even reuse them for unrelated objects.
+// Never ask Command::spawn to duplicate those handles for a desktop tool.
+pub fn independent_process(program: &Path) -> Command {
+    use std::process::Stdio;
+    let mut cmd = Command::new(program);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
+}
+
+fn tool_command(action: &str, recording: Option<&Path>) -> Result<Command, String> {
     let python = std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(home)
@@ -365,12 +377,12 @@ pub fn launch(action: &str, recording: Option<&Path>) -> Result<(), String> {
     if !python.is_file() || !Path::new("learning/manage.py").is_file() {
         return Err("Run learning\\install.ps1 from the Jonglage folder first".into());
     }
-    let mut cmd = Command::new(python);
+    let mut cmd = independent_process(&python);
     cmd.arg("learning/manage.py")
         .arg(action)
         .env(
             "JONGLAGE_EXE",
-            std::env::current_exe().map_err(|e| e.to_string())?,
+            std::env::current_exe().map_err(|e| format!("Cannot locate Jonglage. {e}"))?,
         )
         .env("JONGLAGE_INTERACTIVE", "1");
     if let Some(path) = recording {
@@ -379,15 +391,66 @@ pub fn launch(action: &str, recording: Option<&Path>) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // A visible console belongs to the interactive offline tool, never the game loop.
-        cmd.creation_flags(0x00000010);
+        // Review owns a GUI. Text tools reopen their own CONIN$ and CONOUT$.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        cmd.creation_flags(if action == "review" {
+            CREATE_NO_WINDOW
+        } else {
+            CREATE_NEW_CONSOLE
+        });
     }
-    cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
+    Ok(cmd)
+}
+
+pub fn launch(action: &str, recording: Option<&Path>) -> Result<(), String> {
+    tool_command(action, recording)?
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Windows could not start {action}. {e}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn desktop_tools_spawn_without_inheriting_dead_console_handles() {
+        use std::os::windows::process::CommandExt;
+        const CHILD: &str = "JONGLAGE_DETACHED_SPAWN_TEST";
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let exe = std::env::current_exe().unwrap();
+        if std::env::var_os(CHILD).is_none() {
+            // Only the isolated child may modify its process-wide handles.
+            let result = Command::new(exe)
+                .args([
+                    "--exact",
+                    "learning::tests::desktop_tools_spawn_without_inheriting_dead_console_handles",
+                ])
+                .env(CHILD, "1")
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .unwrap();
+            assert!(result.success());
+            return;
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetStdHandle(which: u32, handle: isize) -> i32;
+        }
+        for stream in [-10i32, -11, -12] {
+            // SAFETY: these are STD_INPUT/OUTPUT/ERROR_HANDLE. The test
+            // process exits immediately and never dereferences this value.
+            assert_ne!(unsafe { SetStdHandle(stream as u32, 0x7fff_fffc) }, 0);
+        }
+        let result = independent_process(&exe)
+            .arg("--list")
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .unwrap();
+        assert!(result.success());
+    }
 
     fn model(classifier: Value) -> Model {
         serde_json::from_value(

@@ -85,6 +85,26 @@ def models():
             select(root, "shadow")
 
 
+def explain_pilot(result):
+    print("Timing check passed." if result["passed"] else "Timing check still needs examples.")
+    print(f"Matched scoring contacts    {result['matched']} / 20 required")
+    if result["p95Ms"] is not None:
+        print(f"Agreement within 125 ms     {result['agreement']:.1%} (need 90% or more)")
+        print(f"95th percentile difference  {result['p95Ms']} ms (need under 100 ms)")
+    for reason, count in result["excludedWindows"].items():
+        print(f"Excluded {count} clips. {reason}")
+    if result["passed"]:
+        print("Review another play session as Validation. Reserve two more as Test before "
+              "training a model for live use. Then choose Train.")
+    else:
+        print("\n1. Record Team play with the laptop camera. Choose Video only.")
+        print("2. Open the ZIP in Review. Assign Train and mark contacts. In each clip,")
+        print("   press V only for clear laptop footage, then Enter. Press S to save.")
+        print("3. Check that the summary includes timed clips. Seal and choose Finish.")
+        print("4. Later, open the same ZIP as pass 2. Repeat without revealing the calls.")
+        print("   Pilot uses the first saved copy of each pass. Add new ZIPs if needed.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["review", "footage", "pilot", "diagnose", "train", "models", "rules",
@@ -105,11 +125,18 @@ def main():
     elif action == "pilot":
         import annotations
         result = annotations.pilot()
-        print(json.dumps(result, indent=2))
-        if not result["passed"]:
-            print("Repeat the same blind training windows as pass 2. Need at least 20 matching "
-                  "points, 90% agreement within 125 ms and p95 disagreement under 100 ms.")
+        if os.environ.get("JONGLAGE_INTERACTIVE") == "1":
+            explain_pilot(result)
+        else:
+            print(json.dumps(result, indent=2))
     elif action == "train":
+        if os.environ.get("JONGLAGE_INTERACTIVE") == "1":
+            import annotations
+            result = annotations.pilot()
+            if not result["passed"]:
+                print("Before training, check your timing in Pilot.\n")
+                explain_pilot(result)
+                return
         import train
         train.fit()
     elif action == "models":
@@ -127,27 +154,43 @@ def main():
     else:
         if action == "review" and footage.is_file():
             os.environ.setdefault("JONGLAGE_FOOTAGE", json.loads(footage.read_bytes())["folder"])
+        if action == "review" and os.environ.get("JONGLAGE_INTERACTIVE") == "1":
+            # Run the picker in this process. It owns its own GUI and needs
+            # neither a terminal nor a second Python interpreter.
+            import review
+            return review.main(args.args)
         script = Path(__file__).with_name(action + ".py")
         console = dict(stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr) if os.environ.get("JONGLAGE_INTERACTIVE") == "1" else {}
         return subprocess.run([sys.executable, script, *args.args], **console).returncode
 
 
+def desktop_console():
+    # Rust deliberately passes null streams. The tool has its own new
+    # console and must bind to it before the first prompt or status message.
+    sys.stdin = open("CONIN$", "r", encoding="utf-8")
+    sys.stdout = open("CONOUT$", "w", encoding="utf-8", buffering=1)
+    sys.stderr = sys.stdout
+
+
 if __name__ == "__main__":
-    # The dashboard detaches its original Windows console. Always use the
-    # interactive child's own console handles, including after FreeConsole.
-    if os.name == "nt" and os.environ.get("JONGLAGE_INTERACTIVE") == "1":
-        sys.stdin = open("CONIN$", "r", encoding="utf-8")
-        sys.stdout = open("CONOUT$", "w", encoding="utf-8", buffering=1)
-        sys.stderr = sys.stdout
+    desktop = os.name == "nt" and os.environ.get("JONGLAGE_INTERACTIVE") == "1"
+    console = False
     try:
+        if desktop and sys.argv[1:2] != ["review"]:
+            desktop_console()
+            console = True
         sys.exit(main())
     except EOFError:
         sys.exit(0)
-    except (ValueError, OSError, KeyError, subprocess.SubprocessError) as exc:
-        print("Teaching stopped.", exc)
+    except (ValueError, OSError, KeyError, ImportError, RuntimeError, subprocess.SubprocessError) as exc:
+        if desktop and not console:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(None, str(exc), "Jonglage Teaching", 0x10)
+        else:
+            print("Teaching stopped.", exc)
         sys.exit(1)
     finally:
-        if os.environ.get("JONGLAGE_INTERACTIVE") == "1" and sys.stdin.isatty():
+        if console and sys.stdin.isatty():
             try:
                 input("\nPress Enter to close.")
             except EOFError:
