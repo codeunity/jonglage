@@ -384,29 +384,23 @@ fn tool_command(action: &str, recording: Option<&Path>) -> Result<Command, Strin
             "JONGLAGE_EXE",
             std::env::current_exe().map_err(|e| format!("Cannot locate Jonglage. {e}"))?,
         )
-        .env("JONGLAGE_INTERACTIVE", "1");
+        .env("JONGLAGE_INTERACTIVE", "1")
+        .env("JONGLAGE_DASHBOARD", action);
     if let Some(path) = recording {
         cmd.arg(path);
     }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // Review owns a GUI. Text tools reopen their own CONIN$ and CONOUT$.
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-        cmd.creation_flags(if matches!(action, "review" | "guided") {
-            CREATE_NO_WINDOW
-        } else {
-            CREATE_NEW_CONSOLE
-        });
+        // All dashboard tools own a graphical window.
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     Ok(cmd)
 }
 
-pub fn launch(action: &str, recording: Option<&Path>) -> Result<(), String> {
+pub fn launch(action: &str, recording: Option<&Path>) -> Result<std::process::Child, String> {
     tool_command(action, recording)?
         .spawn()
-        .map(|_| ())
         .map_err(|e| format!("Windows could not start {action}. {e}"))
 }
 

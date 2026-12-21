@@ -229,7 +229,6 @@ struct Dashboard {
     teaching_message: Option<Result<String, String>>,
     phone_error: Option<String>,
     fullscreen: bool,
-    first_frame: bool,
 }
 
 impl Dashboard {
@@ -277,8 +276,7 @@ impl Dashboard {
             message: None,
             quick: teaching::Quick::new(home().join("learning")),
             teaching_message: None,
-            fullscreen: true,
-            first_frame: true,
+            fullscreen: false,
         }
     }
 
@@ -314,12 +312,13 @@ impl Dashboard {
             self.start_laptop(&name);
         }
         let mut stopped = None;
+        let lesson;
         let (board, images, packets) = {
             let mut s = self.worker.live.lock().unwrap();
             if report.is_some() {
                 s.display = report;
             }
-            s.finish_save();
+            lesson = s.finish_save();
             if let Some(message) = s.message.take() {
                 self.message = Some(message);
             }
@@ -331,6 +330,7 @@ impl Dashboard {
         };
         drop(stopped);
         self.board = board;
+        self.poll_teaching(lesson);
         for err in self.worker.errors.try_iter() {
             self.message = Some(err);
         }
@@ -471,14 +471,8 @@ impl Dashboard {
             ctx.request_repaint_after(Duration::from_millis(250));
             return;
         }
-        // Request fullscreen again only if the host overrode the initial
-        // window state. A redundant resize stalls the first visible frame.
         if let Some(full) = ctx.input(|i| i.viewport().fullscreen) {
             self.fullscreen = full;
-            if self.first_frame && !full {
-                self.set_fullscreen(ctx, true);
-            }
-            self.first_frame = false;
         }
         let old = self.settings.clone();
         if let Some(path) = ctx.input(|i| {
@@ -545,10 +539,11 @@ impl eframe::App for Dashboard {
 }
 
 fn initial_viewport() -> egui::ViewportBuilder {
-    // egui-winit applies inner_size again after creating the window. An
-    // explicit windowed size here would shrink a fullscreen window on Windows.
+    // Let Windows choose the work area, including its taskbar and title bar.
     egui::ViewportBuilder::default()
-        .with_fullscreen(true)
+        .with_fullscreen(false)
+        .with_maximized(true)
+        .with_decorations(true)
         .with_min_inner_size([880., 590.])
 }
 

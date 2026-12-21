@@ -23,6 +23,9 @@ learning/vision_models.py learning/test_contacts.py learning/test_experiments.py
 learning/test_proposals.py learning/test_review.py learning/test_timing.py
 learning/test_training.py learning/guided.py learning/guided_ui.py
 learning/test_guided.py learning/test_guided_ui.py
+learning/coach.py learning/test_coach.py learning/test_score_path.py
+learning/ball_guide.py learning/test_ball_guide.py
+learning/experiment_guide.py learning/test_experiment_guide.py
 """.split())
 # Literal machine paths, embedded media, common credential formats, or serialized sessions.
 PRIVATE = re.compile(

@@ -22,7 +22,8 @@ def native(args, data=None):
                        if (p / name).is_file()), None)
     if not binary or not binary.is_file():
         raise ValueError("Build the current native release or set JONGLAGE_EXE first")
-    result = subprocess.run([binary, *args], input=data, capture_output=True, timeout=300)
+    result = subprocess.run([binary, *args], input=data, capture_output=True, timeout=300,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if result.returncode:
         raise ValueError(result.stderr.decode(errors="replace")[:400] or "Native replay failed")
     return json.loads(result.stdout)

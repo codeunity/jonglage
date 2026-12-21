@@ -29,9 +29,10 @@ fn settings_round_trip_and_keep_output_device() {
 #[tokio::test]
 async fn fullscreen_uses_observed_state_and_ignores_repeated_f11() {
     let initial = initial_viewport();
-    assert_eq!(initial.fullscreen, Some(true));
+    assert_eq!(initial.fullscreen, Some(false));
+    assert_eq!(initial.decorations, Some(true));
     assert!(initial.inner_size.is_none());
-    assert_ne!(initial.maximized, Some(true));
+    assert_eq!(initial.maximized, Some(true));
     let server = site::State::laptop(4173, "test".into()).unwrap();
     let (_tx, rx) = tokio::sync::mpsc::channel(10);
     let ctx = egui::Context::default();
@@ -67,7 +68,8 @@ async fn fullscreen_uses_observed_state_and_ignores_repeated_f11() {
                 }
             })
     };
-    assert_eq!(run(true, None), None);
+    assert_eq!(run(false, None), None);
+    assert_eq!(run(false, Some((egui::Key::Escape, false))), None);
     // The host can decline or externally leave fullscreen.
     assert_eq!(run(false, Some((egui::Key::F11, false))), Some(true));
     assert_eq!(run(true, Some((egui::Key::F11, true))), None);
@@ -254,6 +256,8 @@ async fn teaching_is_visible_at_minimum_width_and_opening_it_never_enables_captu
     let (_tx, rx) = tokio::sync::mpsc::channel(10);
     let ctx = egui::Context::default();
     let mut app = Dashboard::new(&ctx, server, rx, None);
+    let root = std::env::temp_dir().join(format!("quick-panel-{}", getrandom::u64().unwrap()));
+    app.quick = teaching::Quick::new(root.clone());
     let screen = area(0., 0., 880., 590.);
     let draw = |app: &mut Dashboard, events| {
         let input = egui::RawInput {
@@ -303,7 +307,7 @@ async fn teaching_is_visible_at_minimum_width_and_opening_it_never_enables_captu
     for item in [
         "Check a score after you play",
         "Review a clip",
-        "Advanced tools",
+        "More ways to teach",
     ] {
         assert!(screen.contains_rect(label(&panel, item)), "Missing {item}");
     }
@@ -314,7 +318,7 @@ async fn teaching_is_visible_at_minimum_width_and_opening_it_never_enables_captu
             .any(|s| matches!(&s.shape, egui::Shape::Text(t)
         if matches!(t.galley.text(), "Train" | "Expert review" | "Allow image samples")))
     );
-    let advanced = label(&panel, "Advanced tools").center();
+    let advanced = label(&panel, "More ways to teach").center();
     for pressed in [true, false] {
         draw(&mut app, click(advanced, pressed));
     }
@@ -322,27 +326,32 @@ async fn teaching_is_visible_at_minimum_width_and_opening_it_never_enables_captu
         draw(&mut app, vec![]);
     }
     let panel = draw(&mut app, vec![]);
-    assert!(screen.contains_rect(label(&panel, "Expert review")));
-    let consent = label(&panel, "Allow image samples").center();
-    // No laptop running. Clicking the disabled button cannot open one.
+    for item in [
+        "Improve scoring",
+        "Record a round",
+        "Find the ball",
+        "Check replays",
+    ] {
+        assert!(screen.contains_rect(label(&panel, item)));
+    }
+    let consent = label(&panel, "Find the ball").center();
     for pressed in [true, false] {
         draw(&mut app, click(consent, pressed));
     }
-    let mut live = app.worker.live.lock().unwrap();
-    assert!(live.capture.is_none());
-    assert!(live.snapshot(now_ms()).0.samples.remaining.is_none());
-    drop(live);
-
-    // Click through an actual check, a correction and a removal. No real
-    // feedback file or video, keyboard interaction, or camera is involved.
-    let root = std::env::temp_dir().join(format!("quick-panel-{}", getrandom::u64().unwrap()));
-    app.quick = teaching::Quick::new(root.clone());
-    app.dialog = None;
-    app.board.teachable = Some(crate::quick::Round {
-        id: 21,
-        score: 6,
-        alternatives: [6, 5, 6, 6],
-    });
+    for _ in 0..5 {
+        draw(&mut app, vec![]);
+    }
+    let panel = draw(&mut app, vec![]);
+    for item in ["Start laptop camera", "Back"] {
+        assert!(screen.contains_rect(label(&panel, item)));
+    }
+    assert!(
+        !panel
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Text(t)
+        if matches!(t.galley.text(), "Mark a photo" | "Compare detectors" | "Save samples")))
+    );
     let press = |app: &mut Dashboard, name: &str| {
         for _ in 0..4 {
             draw(app, vec![]);
@@ -357,6 +366,53 @@ async fn teaching_is_visible_at_minimum_width_and_opening_it_never_enables_captu
             draw(app, click(rect.center(), pressed));
         }
     };
+    press(&mut app, "Back");
+    let burst = root.join("bursts/example");
+    fs::create_dir_all(&burst).unwrap();
+    fs::write(burst.join("burst.json"), "{}").unwrap();
+    press(&mut app, "Find the ball");
+    for _ in 0..5 {
+        draw(&mut app, vec![]);
+    }
+    let panel = draw(&mut app, vec![]);
+    for item in [
+        "Mark a photo",
+        "Compare detectors",
+        "Collect more",
+        "Open samples",
+    ] {
+        assert!(screen.contains_rect(label(&panel, item)));
+    }
+    press(&mut app, "Collect more");
+    app.board.cameras.entry(0).or_default().frame = now_ms();
+    for _ in 0..5 {
+        draw(&mut app, vec![]);
+    }
+    assert!(screen.contains_rect(label(&draw(&mut app, vec![]), "Save samples")));
+    press(&mut app, "Back");
+    press(&mut app, "Back");
+    app.settings.team = false;
+    press(&mut app, "Record a round");
+    press(&mut app, "Switch to Team");
+    app.board.cameras.get_mut(&0).unwrap().frame = now_ms();
+    for _ in 0..5 {
+        draw(&mut app, vec![]);
+    }
+    assert!(screen.contains_rect(label(&draw(&mut app, vec![]), "Record & review")));
+    let mut live = app.worker.live.lock().unwrap();
+    assert!(live.capture.is_none());
+    assert!(live.record_lesson().is_err());
+    assert!(live.snapshot(now_ms()).0.samples.remaining.is_none());
+    drop(live);
+
+    // Click through an actual check, a correction and a removal. No real
+    // feedback file or video, keyboard interaction, or camera is involved.
+    app.dialog = None;
+    app.board.teachable = Some(crate::quick::Round {
+        id: 21,
+        score: 6,
+        alternatives: [6, 5, 6, 6],
+    });
     press(&mut app, "Check score · 6");
     press(&mut app, "Yes, that's right");
     assert_eq!(app.quick.actual(21), Some(6));
@@ -588,7 +644,7 @@ async fn four_feeds_reach_referee_without_rendering_and_dialogs_draw() {
     let (tx, rx) = tokio::sync::mpsc::channel(256);
     let ctx = egui::Context::default();
     let mut app = Dashboard::new(&ctx, server, rx, None);
-    assert!(app.fullscreen);
+    assert!(!app.fullscreen);
     // Keep synthetic camera observations out of the user's recordings.
     app.settings.auto_tracking = false;
     app.worker

@@ -375,6 +375,7 @@ pub(super) struct Live {
     replay: VecDeque<Packet>,
     clock: RoundClock,
     recording: Option<Recording>,
+    teaching_take: bool,
     tracking: Tracking,
     started: f64,
     saving: Option<Saving>,
@@ -462,6 +463,7 @@ impl Worker {
             log: VecDeque::new(),
             clock: RoundClock::default(),
             recording: None,
+            teaching_take: false,
             tracking: Tracking::default(),
             started: 0.,
             saving: None,
@@ -549,7 +551,10 @@ async fn pump(state: Weak<Mutex<Live>>, wake: Arc<Notify>, mut rx: Receiver<Nati
                 s.last_report = now;
                 s.health(now);
             }
-            if s.recording.is_some() && now - s.started >= 900000. {
+            // End a lesson by time, independently of the referee's calls.
+            if s.recording.is_some()
+                && now - s.started >= if s.teaching_take { 20_000. } else { 900_000. }
+            {
                 s.stop_recording();
             }
             wait = Duration::from_millis(if s.sources.is_empty() { 250 } else { 25 });
@@ -745,6 +750,9 @@ impl Live {
     }
 
     pub fn camera(&mut self, next: Option<Capture>) -> Option<Capture> {
+        if self.teaching_take {
+            self.stop_recording();
+        }
         // Consent is bound to this one live laptop camera. Calibration
         // replaces it with an HD stream and must also end the session.
         self.set_sampling(false);
@@ -897,17 +905,20 @@ impl Live {
         };
         (board, images, std::mem::take(&mut self.replay))
     }
-    pub fn finish_save(&mut self) {
+    pub fn finish_save(&mut self) -> Option<PathBuf> {
         if let Some(error) = self.tracking.finish() {
             self.message = Some(format!("Auto-save stopped. {error}"));
         }
         if self.saving.as_ref().is_some_and(|s| s.is_finished()) {
+            let teaching = std::mem::take(&mut self.teaching_take);
             self.message = Some(match self.saving.take().unwrap().join() {
+                Ok(Ok(path)) if teaching => return Some(path),
                 Ok(Ok(path)) => format!("Saved {}", path.display()),
                 Ok(Err(e)) => e,
                 Err(_) => "Saving the recording failed".into(),
             });
         }
+        None
     }
     pub fn stop_recording(&mut self) {
         if let Some(rec) = self.recording.take() {
@@ -920,6 +931,24 @@ impl Live {
         let _ = self.relay.command(Command::Recording { active: true });
         self.recording = Some(rec);
         self.started = now;
+    }
+    pub fn record_lesson(&mut self) -> Result<(), String> {
+        if self.saving.is_some() || self.recording.is_some() {
+            return Err("Finish the current recording first.".into());
+        }
+        if !self.game.team
+            || self.game.paused
+            || self.game.score != 0
+            || self.game.learning.active_id().is_some()
+            || !self.capture.as_ref().is_some_and(|camera| !camera.setup)
+        {
+            return Err("Start the laptop camera and wait for a fresh Team round.".into());
+        }
+        let now = now_ms();
+        let rec = Recording::start(Start::from_game(now, &self.game), None)?;
+        self.start_recording(rec, now);
+        self.teaching_take = true;
+        Ok(())
     }
     fn groin_effect(&self) -> &str {
         if self.settings.groin == "random" {

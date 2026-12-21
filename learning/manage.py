@@ -8,6 +8,8 @@ import sys
 
 import storage
 
+WINDOWS = ("guided", "review", "coach", "balls", "check-vision", "check-replay", "studies")
+
 
 def choices():
     import train
@@ -107,7 +109,7 @@ def explain_pilot(result):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["guided", "review", "footage", "pilot", "diagnose", "train", "models", "rules",
+    parser.add_argument("action", choices=[*WINDOWS, "footage", "pilot", "diagnose", "train", "models", "rules",
                                           "vision", "replay", "contacts", "proposals", "demo", "timing", "totals"])
     parser.add_argument("args", nargs=argparse.REMAINDER)
     args = parser.parse_args()
@@ -152,10 +154,19 @@ def main():
             print(len(result["calls"]), "calls,", len(result["candidates"]), "eligible decisions.")
             print("Exact replay verified." if result["parity"] else "Diagnostic only. Exact replay unavailable.")
     else:
-        if action in ("guided", "review") and footage.is_file():
+        if action in ("guided", "review", "coach") and footage.is_file():
             os.environ.setdefault("JONGLAGE_FOOTAGE", json.loads(footage.read_bytes())["folder"])
-        if action == "guided":
+        if action in WINDOWS and action != "review":
             try:
+                if action == "coach":
+                    import coach
+                    return coach.run(args.args[0] if args.args else None)
+                if action == "balls":
+                    import ball_guide
+                    return ball_guide.run()
+                if action.startswith("check-") or action == "studies":
+                    import experiment_guide
+                    return experiment_guide.run(action.removeprefix("check-"))
                 import guided
                 return guided.main(args.args)
             except ModuleNotFoundError as exc:
@@ -184,7 +195,7 @@ if __name__ == "__main__":
     desktop = os.name == "nt" and os.environ.get("JONGLAGE_INTERACTIVE") == "1"
     console = False
     try:
-        if desktop and sys.argv[1:2] not in (["review"], ["guided"]):
+        if desktop and len(sys.argv) > 1 and sys.argv[1] not in WINDOWS:
             desktop_console()
             console = True
         sys.exit(main())

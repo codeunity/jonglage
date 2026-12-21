@@ -1,12 +1,23 @@
 use super::*;
 use crate::quick::{Feedback, Round};
 
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Score,
+    Choices,
+    Record,
+    Ball,
+    Collect,
+}
+
 pub(super) struct Quick {
     root: PathBuf,
     feedback: Result<Feedback, String>,
     draft: Option<(u64, u32)>,
     video: Option<PathBuf>,
-    advanced: bool,
+    page: Page,
+    photos: bool,
+    guide: Option<std::process::Child>,
 }
 
 impl Quick {
@@ -16,12 +27,24 @@ impl Quick {
             root,
             draft: None,
             video: None,
-            advanced: false,
+            page: Page::Score,
+            photos: false,
+            guide: None,
         }
     }
 
     pub(super) fn actual(&self, id: u64) -> Option<u32> {
         self.feedback.as_ref().ok()?.actual(id)
+    }
+
+    fn open_ball(&mut self) {
+        // Check for previous sessions only when entering this page.
+        self.photos = fs::read_dir(self.root.join("bursts")).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.path().join("burst.json").is_file())
+        });
+        self.page = Page::Ball;
     }
 }
 
@@ -33,7 +56,7 @@ impl Dashboard {
             None
         };
         self.quick.draft = None;
-        self.quick.advanced = false;
+        self.quick.page = Page::Score;
         self.dialog = Some(Dialog::Teaching);
         self.teaching_message = None;
     }
@@ -178,16 +201,88 @@ impl Dashboard {
         ui.weak("Your answer helps compare pass rules locally. It won’t change the game score.");
     }
 
-    pub(super) fn teaching(&mut self, ui: &mut Ui, now: f64) {
-        if self.quick.advanced {
-            if Control::new("Back to score check").button(ui, &self.assets, "back") {
-                self.quick.advanced = false;
-                self.teaching_message = None;
-            }
-            self.advanced_teaching(ui, now);
-            self.teaching_notice(ui);
+    fn start_guide(&mut self, action: &str, path: Option<PathBuf>) {
+        if self.quick.guide.is_some() {
+            self.teaching_message = Some(Ok("Finish or close the open guide first.".into()));
             return;
         }
+        self.teaching_message = Some(crate::learning::launch(action, path.as_deref()).map(
+            |child| {
+                self.quick.guide = Some(child);
+                "Continue in the teaching window.".to_owned()
+            },
+        ));
+    }
+
+    pub(super) fn poll_teaching(&mut self, lesson: Option<PathBuf>) {
+        if let Some(child) = &mut self.quick.guide {
+            let status = child.try_wait();
+            if !matches!(status, Ok(None)) {
+                self.quick.guide = None;
+                self.teaching_message = None;
+                match status {
+                    // A guide can request setup, never consent. Recording and
+                    // sampling each need another click on the dashboard.
+                    Ok(Some(exit)) if matches!(exit.code(), Some(23 | 24)) => {
+                        self.open_teaching();
+                        if exit.code() == Some(23) {
+                            self.quick.page = Page::Record;
+                        } else {
+                            self.quick.open_ball();
+                            if self.quick.photos {
+                                self.quick.page = Page::Collect;
+                            }
+                        }
+                    }
+                    Ok(Some(exit)) if exit.success() => {}
+                    _ => {
+                        self.teaching_message =
+                            Some(Err("The guide closed early. Please try again.".into()))
+                    }
+                }
+            }
+        }
+        if let Some(path) = lesson {
+            if self.quick.guide.is_none() && self.dialog.is_none() {
+                self.open_teaching();
+                self.start_guide("coach", Some(path));
+            } else {
+                self.message = Some("Round saved. Open Improve scoring when you’re ready.".into());
+            }
+        }
+    }
+
+    pub(super) fn teaching(&mut self, ui: &mut Ui, now: f64) {
+        if self.quick.page != Page::Score
+            && Control::new("Back")
+                .kind(Kind::Plain)
+                .button(ui, &self.assets, "teaching-back")
+        {
+            self.quick.page = match self.quick.page {
+                Page::Collect => Page::Ball,
+                Page::Ball | Page::Record => Page::Choices,
+                _ => Page::Score,
+            };
+            self.teaching_message = None;
+        }
+        match self.quick.page {
+            Page::Score => self.score_guide(ui),
+            Page::Choices => self.teaching_choices(ui),
+            Page::Record => self.record_guide(ui, now),
+            Page::Ball | Page::Collect => self.ball_guide(ui, now),
+        }
+        self.teaching_notice(ui);
+        if self.board.samples.remaining.is_some()
+            && !matches!(self.quick.page, Page::Ball | Page::Collect)
+            && Control::new("Stop image sampling")
+                .kind(Kind::Selected)
+                .button(ui, &self.assets, "stop-sampling")
+        {
+            self.worker.live.lock().unwrap().set_sampling(false);
+        }
+    }
+
+    fn score_guide(&mut self, ui: &mut Ui) {
         if let Err(e) = &self.quick.feedback {
             ui.colored_label(WARM, e);
         } else if let Some(round) = self.board.teachable {
@@ -213,10 +308,7 @@ impl Dashboard {
                 .icon("video")
                 .button(ui, &self.assets, "guided")
             {
-                self.teaching_message = Some(
-                    crate::learning::launch("guided", self.quick.video.as_deref())
-                        .map(|()| "Video review opens in a separate window.".to_owned()),
-                );
+                self.start_guide("guided", self.quick.video.clone());
             }
             ui.label(if self.quick.video.is_some() {
                 "Watch a short clip from the selected replay."
@@ -224,21 +316,13 @@ impl Dashboard {
                 "Optional · Watch a saved video and count along."
             });
         });
-        self.teaching_notice(ui);
-        if self.board.samples.remaining.is_some()
-            && Control::new("Stop image sampling")
-                .kind(Kind::Selected)
-                .button(ui, &self.assets, "stop-sampling")
-        {
-            self.worker.live.lock().unwrap().set_sampling(false);
-        }
-        if Control::new("Advanced tools")
+        if Control::new("More ways to teach")
             .kind(Kind::Plain)
             .icon("chevron-right")
-            .size(14.)
-            .button(ui, &self.assets, "advanced")
+            .size(15.)
+            .button(ui, &self.assets, "choices")
         {
-            self.quick.advanced = true;
+            self.quick.page = Page::Choices;
             self.teaching_message = None;
         }
     }
@@ -252,92 +336,176 @@ impl Dashboard {
         }
     }
 
-    fn advanced_teaching(&mut self, ui: &mut Ui, now: f64) {
-        let header = |ui: &mut Ui, text: &str| {
-            ui.label(egui::RichText::new(text).font(bold(17.)).color(WHITE));
-        };
-        let mut open = None;
-        let selected = self.quick.video.as_deref();
-        header(ui, "Detailed review and models");
-        ui.horizontal_wrapped(|ui| {
-            for (action, label, tip) in [
-                (
-                    "review",
-                    "Expert review",
-                    "Mark contacts in a recording or label a ball in an image",
-                ),
-                (
-                    "pilot",
-                    "Pilot",
-                    "After two blind reviews, check how closely your timings agree",
-                ),
-                (
-                    "train",
-                    "Train",
-                    "Compare models after Pilot passes and you have a separate validation session",
-                ),
-                (
-                    "models",
-                    "Models",
-                    "Choose a model for comparison or restore the standard rules",
-                ),
-            ] {
-                if Control::new(label)
-                    .size(15.)
-                    .kind(if action == "review" {
-                        Kind::Primary
-                    } else {
-                        Kind::Normal
-                    })
-                    .tip(tip)
-                    .button(ui, &self.assets, action)
+    fn teaching_choices(&mut self, ui: &mut Ui) {
+        ui.heading("What would you like to work on?");
+        ui.add_space(4.);
+        for (id, name, icon, hint) in [
+            (
+                "coach",
+                "Improve scoring",
+                "chart-no-axes-column",
+                "Continue where you left off.",
+            ),
+            (
+                "record-lesson",
+                "Record a round",
+                "circle-dot",
+                "Make a 20-second clip for scoring.",
+            ),
+            (
+                "ball",
+                "Find the ball",
+                "circle-dot",
+                "Show where the ball is in a photo.",
+            ),
+            (
+                "check-replay",
+                "Check replays",
+                "box",
+                "See how well tracking fills gaps.",
+            ),
+        ] {
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(216., 44.), egui::Sense::hover());
+                if Control::new(name).icon(icon).draw(ui, &self.assets, r, id) {
+                    self.teaching_message = None;
+                    match id {
+                        "ball" => self.quick.open_ball(),
+                        "record-lesson" => self.quick.page = Page::Record,
+                        _ => self.start_guide(id, None),
+                    }
+                }
+                ui.label(hint);
+            });
+        }
+        ui.weak(format!("Live referee · {}", self.worker.model));
+    }
+
+    fn laptop_ready(&mut self, ui: &mut Ui, now: f64) -> bool {
+        if self.board.cameras.get(&0).is_some_and(|c| c.fresh(now)) {
+            return true;
+        }
+        if self.inputs.start_when_ready || self.worker.live.lock().unwrap().capture.is_some() {
+            ui.label("Waiting for the laptop camera…");
+        } else {
+            if let Some(error) = &self.inputs.error {
+                ui.colored_label(WARM, error);
+            }
+            if Control::new("Start laptop camera").icon("video").button(
+                ui,
+                &self.assets,
+                "guide-camera",
+            ) {
+                self.toggle_laptop(ui.ctx());
+            }
+        }
+        false
+    }
+
+    fn record_guide(&mut self, ui: &mut Ui, now: f64) {
+        ui.heading("Record 20 seconds of Team play");
+        if self.board.recording.is_some() || self.board.saving {
+            ui.label("Finish your current recording first.");
+        } else if self.worker.personal {
+            ui.label("Choose standard rules in Improve scoring before recording a teaching round.");
+        } else if self.board.score != 0 || self.board.paused {
+            ui.label("Finish the current round and come back when the game is ready.");
+        } else if !self.settings.team {
+            ui.label("Scoring lessons use Team play.");
+            if Control::new("Switch to Team").button(ui, &self.assets, "guide-team") {
+                self.settings.team = true;
+            }
+        } else {
+            ui.label("Play normally. After 20 seconds the video stops and the guide opens.");
+            if self.laptop_ready(ui, now) {
+                ui.weak("Ask everyone first. All connected camera views stay on this laptop. The mic stays off.");
+                if Control::new("Record & review")
+                    .icon("circle-dot")
+                    .enabled(self.quick.guide.is_none())
+                    .kind(Kind::Primary)
+                    .button(ui, &self.assets, "record-and-review")
                 {
-                    open = Some((
-                        action,
-                        label,
-                        if action == "review" { selected } else { None },
-                    ));
+                    let result = self.worker.live.lock().unwrap().record_lesson();
+                    match result {
+                        Ok(()) => self.dialog = None,
+                        Err(err) => self.teaching_message = Some(Err(err)),
+                    }
+                }
+                if self.quick.guide.is_some() {
+                    ui.weak("Close the open teaching window to start.");
                 }
             }
-        });
-        ui.weak(format!("Live referee · {}", self.worker.model));
+        }
+    }
+
+    fn ball_guide(&mut self, ui: &mut Ui, now: f64) {
+        ui.heading("Find the ball");
+        let photos = self.quick.photos || self.board.samples.random + self.board.samples.hard > 0;
+        let collecting = self.board.samples.remaining.is_some() || self.board.samples.saving;
+        if let Some(error) = &self.board.samples.error {
+            ui.colored_label(WARM, error);
+        }
+        if let Some(left) = self.board.samples.remaining {
+            ui.label(format!(
+                "Keep playing. Saving laptop photos for up to {} more.",
+                view::clock(left.as_secs_f64() * 1000.)
+            ));
+            if Control::new("Stop sampling")
+                .icon("circle-stop")
+                .kind(Kind::Selected)
+                .button(ui, &self.assets, "sample-stop")
+            {
+                self.worker.live.lock().unwrap().set_sampling(false);
+            }
+        } else if self.board.samples.saving {
+            ui.label("Finishing your photos…");
+        } else if !photos || self.quick.page == Page::Collect {
+            ui.label("Play normally. Come back here after a round to mark a photo.");
+            if self.laptop_ready(ui, now) {
+                ui.weak("Ask everyone first. Full laptop photos stay here until deleted. No sound or phone pictures. Stops in 15 minutes or when the camera closes.");
+                if Control::new("Save samples")
+                    .icon("circle-dot")
+                    .kind(Kind::Primary)
+                    .button(ui, &self.assets, "sample-consent")
+                {
+                    self.worker.live.lock().unwrap().set_sampling(true);
+                    self.quick.page = Page::Ball;
+                }
+            }
+            return;
+        } else {
+            ui.label(
+                "Click the centre of the ball, then its edge. Each answer saves automatically.",
+            );
+        }
+        if !photos {
+            return;
+        }
         ui.separator();
-        let samples = &self.board.samples;
-        let available = self.board.cameras.get(&0).is_some_and(|c| c.fresh(now));
-        let on = samples.remaining.is_some();
-        ui.horizontal(|ui| {
-            header(ui, "Laptop image samples · optional");
-            if let Some(left) = samples.remaining {
-                ui.colored_label(
-                    WARM,
-                    format!("On  ·  {} left", view::clock(left.as_secs_f64() * 1000.)),
-                );
-            } else if samples.saving {
-                ui.weak("Finishing save…");
-            } else {
-                ui.weak("Off");
-            }
-        });
-        ui.label("Only for Vision. Ask everyone before saving the full laptop view. No audio or phone images.");
-        ui.weak("Up to 16 random and 16 difficult bursts of 15 images. Stops after 15 minutes or camera closure. Keep up to 128 bursts until deletion.");
         ui.horizontal_wrapped(|ui| {
-            if Control::new(if on {
-                "Stop sampling"
-            } else {
-                "Allow image samples"
-            })
-            .icon(if on { "circle-stop" } else { "circle-dot" })
-            .kind(if on { Kind::Selected } else { Kind::Normal })
-            .enabled(on || (available && !samples.saving))
-            .size(15.)
-            .button(ui, &self.assets, "sample-consent")
+            if Control::new("Mark a photo")
+                .kind(Kind::Primary)
+                .button(ui, &self.assets, "balls")
             {
-                self.worker.live.lock().unwrap().set_sampling(!on);
+                self.start_guide("balls", None);
             }
-            if Control::new("Open samples")
-                .size(15.)
-                .button(ui, &self.assets, "samples-folder")
+            if Control::new("Compare detectors").button(ui, &self.assets, "check-vision") {
+                self.start_guide("check-vision", None);
+            }
+            if !collecting
+                && Control::new("Collect more").kind(Kind::Plain).button(
+                    ui,
+                    &self.assets,
+                    "collect-more",
+                )
             {
+                self.quick.page = Page::Collect;
+            }
+            if Control::new("Open samples").kind(Kind::Plain).button(
+                ui,
+                &self.assets,
+                "samples-folder",
+            ) {
                 let path = sampling::directory();
                 let open = if cfg!(windows) {
                     "explorer.exe"
@@ -353,44 +521,6 @@ impl Dashboard {
                     .err()
                     .map(|e| Err(format!("Could not open samples. {e}")));
             }
-            for (action, label, tip) in [
-                (
-                    "vision",
-                    "Vision",
-                    "Compare ball detectors after marking laptop images in Review",
-                ),
-                (
-                    "replay",
-                    "Replay",
-                    "Compare estimates for missing ball positions in reviewed sessions",
-                ),
-            ] {
-                if Control::new(label)
-                    .size(15.)
-                    .tip(tip)
-                    .button(ui, &self.assets, action)
-                {
-                    open = Some((action, label, None));
-                }
-            }
         });
-        if let Some(error) = &samples.error {
-            ui.colored_label(WARM, error);
-        }
-        if on || samples.saving || samples.random + samples.hard + samples.dropped > 0 {
-            ui.label(format!(
-                "Saved this session  ·  {} random  ·  {} difficult  ·  {} skipped",
-                samples.random, samples.hard, samples.dropped
-            ));
-        } else if !available {
-            ui.weak("Start the laptop camera to allow samples.");
-        }
-        ui.weak("Vision tests ball detection. Replay tests gaps in tracking. Neither changes live scores.");
-        if let Some((action, label, path)) = open {
-            self.teaching_message = Some(
-                crate::learning::launch(action, path)
-                    .map(|()| format!("{label} opened in a separate window.")),
-            );
-        }
     }
 }

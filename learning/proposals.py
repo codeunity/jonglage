@@ -143,12 +143,12 @@ def metrics(windows):
                 falseProposalsPerMinute=ratio((proposals - matched) * 60000, duration))
 
 
-def experiment(trigger=.95):
+def experiment(trigger=.95, *, reviews=None):
     if not 0 <= trigger <= 1:
         raise ValueError("Recall trigger must be in [0,1]")
     # Keep excluded-recording notices separate from the machine-readable report.
     with redirect_stdout(sys.stderr):
-        records = sources(train.study())
+        records = sources(train.study() if reviews is None else reviews)
         training = blind(records, "train")
         validation = blind(records, "validation")
     base = metrics(rules(training))

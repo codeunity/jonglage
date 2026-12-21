@@ -1,4 +1,5 @@
 """Mouse-first teaching. Qt draws the controls at the monitor's own scale."""
+import os
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
@@ -37,6 +38,27 @@ QScrollBar:vertical { width: 10px; background: #151b23; }
 QScrollBar::handle:vertical { min-height: 28px; background: #566473; border-radius: 5px; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
 """
+
+
+def open_guide(tool):
+    """Keep the dashboard connected when a check leads straight into a lesson."""
+    app = QApplication.instance()
+    if tool == "coach":
+        from coach import Coach
+        window = Coach()
+    elif tool == "guided":
+        import guided
+        window = TeachingWindow(guided.Queue())
+    elif tool == "balls":
+        from ball_guide import BallGuide
+        window = BallGuide()
+    elif tool == "check-vision":
+        from experiment_guide import CheckWindow
+        window = CheckWindow("vision")
+    else:
+        raise ValueError("Unknown lesson")
+    app.current_guide = window
+    window.show()
 
 
 def button(text, action, style=""):
@@ -129,11 +151,16 @@ def seconds(ms):
 
 
 class TeachingWindow(QWidget):
+    finished = Signal(str)
+
     def __init__(self, queue):
         super().__init__()
         self.queue = queue
+        self.i = 0
         self.index = 0
         self.clip = self.work = None
+        self.outcome = ""
+        self.reserved = False
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self.advance)
@@ -166,8 +193,10 @@ class TeachingWindow(QWidget):
             item.setAlignment(Qt.AlignmentFlag.AlignCenter)
             info.addWidget(item)
         self.more = button("Another clip", lambda: self.open_video(0))
+        self.confirm = button("Yes, separate session", self.begin, "primary")
+        self.record = button("Set up a recording", lambda: QApplication.exit(23), "primary")
         self.done = button("Done", self.close, "primary")
-        info.addLayout(row(None, self.more, self.done, None))
+        info.addLayout(row(None, self.more, self.confirm, self.record, self.done, None))
         self.pages.addWidget(message)
 
         self.pages.addWidget(self.review_page())
@@ -267,6 +296,9 @@ class TeachingWindow(QWidget):
         self.detail.setText(detail)
         self.detail.setVisible(bool(detail))
         self.more.setVisible(more)
+        self.confirm.hide()
+        self.record.setVisible(not self.work and not self.queue.choices() and not self.queue.count
+                               and bool(os.getenv("JONGLAGE_DASHBOARD")))
         self.done.setVisible(self.work is None)
         self.change.setVisible(self.work is None and bool(self.queue.choices()) and not more)
         self.skip.hide()
@@ -284,8 +316,14 @@ class TeachingWindow(QWidget):
         if work is None:
             return  # The window closed while this signal was queued.
         if work.error:
-            self.message("Couldn’t open this clip" if self.clip is None else "Couldn’t save this clip",
-                         work.error)
+            if self.clip is None:
+                self.message("Couldn’t open this clip", "Choose another video or record a fresh Team round.")
+            elif "timing" in work.error:
+                self.message("The camera timing was unclear", "Nothing was reserved. Try another clip.")
+            elif "changed" in work.error or "reserved" in work.error:
+                self.message("This clip changed", "Reopen the guide to pick a different clip.")
+            else:
+                self.message("Couldn’t save this clip", "Check the free space on this laptop and try again.")
             return
         self.completed(work.result)
 
@@ -300,6 +338,9 @@ class TeachingWindow(QWidget):
         menu.deleteLater()
 
     def skip_video(self):
+        if len(self.queue.choices()) <= 1:
+            self.close()
+            return
         self.queue.skip(self.index)
         self.open_video(0)
 
@@ -313,12 +354,28 @@ class TeachingWindow(QWidget):
 
     def ready(self, clip):
         self.clip = clip
+        self.reserved = clip.purpose in ("validation", "test")
+        if self.reserved:
+            purpose = "the final check" if clip.purpose == "test" else "a comparison"
+            self.message("Was this a separate play session?",
+                         f"{clip.recorded}. Only use this clip if it was a different game session from your other reviews. "
+                         f"It will be set aside for {purpose}.")
+            self.confirm.show()
+            self.done.hide()
+            self.change.setVisible(len(self.queue.choices()) > 1)
+            self.skip.show()
+            return
+        self.begin()
+
+    def begin(self):
+        clip = self.clip
         self.title.setText("Watch again" if clip.repeat else "Teach from video")
         self.pages.setCurrentIndex(1)
         self.change.setVisible(len(self.queue.choices()) > 1)
-        self.skip.setVisible(len(self.queue.choices()) > 1)
+        self.skip.setVisible(self.queue.coach or len(self.queue.choices()) > 1)
         self.slow.setChecked(clip.timed)
         self.reached_end = False
+        self.i = 0
         self.total.setValue(0)
         self.seek.blockSignals(True)
         self.seek.setMaximum(len(clip.times) - 1)
@@ -354,11 +411,11 @@ class TeachingWindow(QWidget):
         self.next.setVisible(timed)
         self.touches.setVisible(timed)
         self.counter.setVisible(not timed)
-        self.switch.setVisible(self.clip.timed)
+        self.switch.setVisible(self.clip.timed and not self.reserved)
         self.switch.setText("Enter just the score" if timed else "Back to touches")
         if timed:
             self.question.setText("Who kicked the ball?")
-            self.guide.setText("Click a player at each kick. Pause for a closer look. Repeats score zero.")
+            self.guide.setText("Click a player at each kick. Repeat kicks count automatically as zero.")
             self.refresh_marks()
         else:
             self.question.setText("How many points?")
@@ -367,13 +424,15 @@ class TeachingWindow(QWidget):
 
     def update_save(self):
         self.save.setEnabled(self.reached_end)
-        prompt = "Watch to the end to save."
+        prompt = "Play the clip to begin." if self.i == 0 and not self.timer.isActive() else "Watch to the end to save."
         action = "Save touches" if self.timed else "Save score"
         if self.reached_end:
             if self.timed:
                 prompt = "All touches clear in the laptop view?" if self.clip.events else (
                     "No touches and a clear laptop view?")
                 action = "Yes, save touches" if self.clip.events else "Yes, save zero touches"
+                if self.reserved:
+                    prompt += " This answer is final."
             else:
                 prompt = ""
                 action = f"Save {self.total.value()} point" + ("" if self.total.value() == 1 else "s")
@@ -425,6 +484,8 @@ class TeachingWindow(QWidget):
         self.play.setText("Pause")
         delay = self.clip.times[self.i + 1] - self.clip.times[self.i]
         self.timer.start(max(1, round(delay * (2 if self.slow.isChecked() else 1))))
+        if not self.reached_end:
+            self.prompt.setText("Watch to the end to save.")
 
     def mark(self, kind, player=None):
         self.clip.mark(self.i, kind, player)
@@ -455,6 +516,10 @@ class TeachingWindow(QWidget):
 
     def saved(self, detail):
         self.clip = None
+        if self.queue.coach:
+            self.outcome = detail
+            self.close()
+            return
         self.message("All done", detail, bool(self.queue.choices()))
 
     def closeEvent(self, event):
@@ -463,6 +528,7 @@ class TeachingWindow(QWidget):
             self.work.wait()
             self.work = None
         self.queue.close()
+        self.finished.emit(self.outcome)
         event.accept()
 
 

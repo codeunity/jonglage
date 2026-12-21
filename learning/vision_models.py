@@ -19,14 +19,16 @@ X, Y = (X + .5) * WIDTH / GRID[0], (Y + .5) * HEIGHT / GRID[1]
 def build_detector(folder):
     helper = Path(__file__).with_name("vision_detector.rs")
     exe = Path(folder) / ("detector.exe" if sys.platform == "win32" else "detector")
-    subprocess.run(["rustc", "--edition=2024", "-O", str(helper), "-o", str(exe)], check=True)
+    subprocess.run(["rustc", "--edition=2024", "-O", str(helper), "-o", str(exe)], check=True,
+                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     return exe
 
 
 def detect(exe, frames, images, hue):
     data = b"".join(struct.pack("<d", f["at"]) + cv2.cvtColor(im, cv2.COLOR_BGR2RGBA).tobytes()
                     for f, im in zip(frames, images))
-    out = subprocess.run([exe, str(hue)], input=data, stdout=subprocess.PIPE, check=True)
+    out = subprocess.run([exe, str(hue)], input=data, stdout=subprocess.PIPE, check=True,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     return np.fromstring(out.stdout, sep=" ").reshape(len(images), 2, 4)
 
 
