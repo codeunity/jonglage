@@ -129,13 +129,19 @@ class LessonVideo(Video):
 QUESTIONS = {
     "touch": ("Was that a point?", "The lift is free. The first kick after it counts.",
               [("First kick or pass  +1", "new"), ("Same player again", "repeat"),
-               ("Opening lift", "lift"), ("No touch", "none")]),
+               ("Opening lift", "lift"), ("No touch", "none"), ("Face or groin hit…", "parts")]),
     "upper": ("What did it hit?", "Look at the high point of the ball’s path.",
               [("Ceiling", "ceiling"), ("Hand or catch", "hand"), ("Header", "head"),
-               ("Nothing", "none")]),
+               ("Face hit", "face"), ("Nothing", "none")]),
     "body": ("What hit the ball?", "Choose the part of the player that touched it.",
-             [("Foot", "foot"), ("Knee or thigh", "knee"), ("Head", "head"),
-              ("Other body contact", "body"), ("No player touched it", "none")]),
+             [("Foot", "foot"), ("Knee or thigh", "knee"), ("Header", "head"),
+              ("Face, groin or other…", "parts"), ("No player touched it", "none")]),
+    "face": ("Where did it hit?", "Was it a hit in the face or a header?",
+             [("Face hit", "face"), ("Header", "head"), ("Other body contact", "body"),
+              ("No player touched it", "none")]),
+    "groin": ("Where did it hit?", "Check whether the ball hit the groin, leg or foot.",
+              [("Groin hit", "groin"), ("Knee or thigh", "knee"), ("Foot", "foot"),
+               ("Other body contact", "body"), ("No player touched it", "none")]),
     "ball": ("Where’s the ball?", "Click the centre of the ball in any clear camera view.",
              [("Ball isn’t visible", "hidden")]),
 }
@@ -335,8 +341,9 @@ class SessionWindow(QWidget):
         self.play.setMinimumWidth(112)
         self.speed = button("½ speed", self.change_speed)
         self.speed.setCheckable(True)
+        self.hit = button("Face or groin hit", self.mark_hit, "quiet")
         self.clock = single("", "note")
-        watch.addLayout(row(self.play, self.speed, None, self.clock))
+        watch.addLayout(row(self.play, self.speed, self.hit, None, self.clock))
         self.side = side = QWidget()
         side.setObjectName("panel")
         side.setFixedWidth(316)
@@ -421,7 +428,7 @@ class SessionWindow(QWidget):
             self.error("Playback stopped. Your saved rounds are safe.", self.later)
             return False
         self.progress.setValue(lesson.ms)
-        self.clock.setText(f"{stamp(lesson.prompt['ms'] if lesson.prompt else lesson.ms)} / {stamp(lesson.media.duration)}")
+        self.clock.setText(f"{stamp(lesson.display_ms)} / {stamp(lesson.media.duration)}")
         return True
 
     def change_speed(self):
@@ -490,12 +497,16 @@ class SessionWindow(QWidget):
         self.video.setCursor(Qt.CursorShape.CrossCursor if kind == "ball" else
                              Qt.CursorShape.ArrowCursor if prompt else Qt.CursorShape.PointingHandCursor)
         self.speed.setVisible(not prompt)
+        self.hit.setVisible(not prompt)
+        self.hit.setEnabled(lesson.start <= lesson.ms)
         for widget in (self.count, self.drop, self.hand, self.ends, self.undo, self.feedback):
             widget.setVisible(not asking)
         for option in self.options:
             option.hide()
         self.unsure.setVisible(asking)
-        moment = f"   ·   Paused at {stamp(lesson.prompt['ms'])}" if prompt else ""
+        self.unsure.setText("Cancel" if asking and lesson.prompt.get("manual")
+                            and not lesson.prompt.get("confirmed") else "Can’t tell")
+        moment = f"   ·   Paused at {stamp(lesson.display_ms)}" if prompt else ""
         self.round.setText(f"Round {len(lesson.rounds) + 1}{moment}")
         self.count.setText(str(lesson.current["score"]))
         if self.side.property("question") != prompt:
@@ -523,10 +534,16 @@ class SessionWindow(QWidget):
         if asking:
             title, tip, options = QUESTIONS[kind]
             if lesson.prompt.get("confirmed"):
-                options = options[:3]
-            if kind == "body" and lesson.prompt["counted"]:
+                tip = "A new pass counts. A repeat or the opening lift scores zero."
+                options = [("New point  +1", "new"), *options[1:3]]
+            elif lesson.prompt.get("parts"):
+                title, tip = "Where did it hit?", "Choose what you saw. This won’t end the round."
+                options = [("Face hit", "face"), ("Groin hit", "groin")]
+                if not lesson.prompt.get("manual"):
+                    options.append(("Other body contact", "body"))
+            if kind in ("body", "face", "groin") and lesson.prompt["counted"]:
                 tip = "You’ve counted it already. Which part made contact?"
-                options = options[:4]
+                options = [(name, value) for name, value in options if value != "none"]
             self.task.setText(title)
             self.tip.setText(tip)
             for widget, (name, value) in zip(self.options, options):
@@ -563,6 +580,15 @@ class SessionWindow(QWidget):
         self.lesson.point()
         self.update_cue()
 
+    def mark_hit(self):
+        self.lesson.mark_hit()
+        if self.lesson.prompt:
+            self.pause()
+            self.checkpoint()
+            self.update_cue()
+        else:
+            self.feedback.setText("Hit already marked.")
+
     def locate(self, x, y):
         import ball_cues
         self.answer("visible", x=x, y=y, sample=ball_cues.sample(self.picture, x, y))
@@ -574,6 +600,8 @@ class SessionWindow(QWidget):
                 self.update_cue()
             else:
                 self.continue_round()
+                if value in ("face", "groin"):
+                    self.feedback.setText(f"{value.capitalize()} hit marked")
 
     def correct(self, delta):
         self.lesson.correct(max(0, self.lesson.current["score"] + delta))

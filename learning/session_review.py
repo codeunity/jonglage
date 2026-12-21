@@ -15,6 +15,8 @@ import video_library
 
 ENDINGS = {"floor": "Ball dropped", "hand": "Hand touch", "other": "Other reset",
            "finish": "Video ended", "skip": "Unclear"}
+REACTIONS = ("face", "groin")
+CONTACTS = ("body", "upper", *REACTIONS)
 
 
 def draft(video):
@@ -29,7 +31,7 @@ def _stamp(path):
 def _due(cue):
     # Show the actual frame for a ball click. Allow time to see the outcome
     # of a touch, and time for a player to mark a drop without interruption.
-    return cue["ms"] + {"ball": 0, "reset": 850}.get(cue["kind"], 360)
+    return cue["ms"] + {"ball": 0, "reset": 850, "face": 150, "groin": 150}.get(cue["kind"], 360)
 
 
 def _empty():
@@ -52,7 +54,8 @@ class Lesson:
         self.video, self.media = video, media
         self.resources = ExitStack()
         self.stamps = {p: _stamp(p) for p in (video.path, media.path)}
-        self.points, self.hints, prompts = lesson_prompts.select(media)
+        self.contexts = {}
+        self.points, self.hints, prompts = lesson_prompts.select(media, contexts=self.contexts)
         self.prompts = sorted(prompts, key=_due)
         self._frames = {c["ms"]: min(bisect_left(media.times, c["ms"]), len(media.times) - 1)
                         for c in prompts}
@@ -81,10 +84,15 @@ class Lesson:
             self.prompt, self.done = data["prompt"], data["done"]
             self.motion = data["motion"]
             self.answers = data["answers"]
+            self._undo = data.get("undo", [])[-1:]
 
     @property
     def ms(self):
         return self.media.times[self.index]
+
+    @property
+    def display_ms(self):
+        return self.prompt["ms"] if self.prompt and not self.prompt.get("manual") else self.ms
 
     @property
     def start(self):
@@ -111,14 +119,15 @@ class Lesson:
             version=1, source=self.media.source, clock=self.media.clock_hash,
             duration=self.media.duration, index=self.index, seen=self.seen, prompt=self.prompt,
             current=self.current, rounds=self.rounds, motion=self.motion, answers=self.answers,
-            done=self.done))
+            done=self.done, undo=self._undo[-1:]))
         self._saved_at = self.ms
 
     def frame(self):
         # A question may wait for a click before interrupting playback. Show
         # the moment it refers to, not a later frame after the ball has gone.
         if self.prompt:
-            target = self._frames.get(self.prompt["ms"], self.index)
+            target = (self.index if self.prompt.get("manual")
+                      else self._frames.get(self.prompt["ms"], self.index))
             if target not in self._recent:
                 self._recent[target] = self.media.frame(target)
             return self._recent[target]
@@ -140,6 +149,29 @@ class Lesson:
             self._prev = gray
         return image
 
+    def _counted(self, ms):
+        return any(abs(t - ms) <= 550 for t in self.current["taps"]) or self._answered(ms, ("new",))
+
+    def _answered(self, ms, values):
+        return any(a["round"] == len(self.rounds) and a["answer"] in values
+                   and abs(a["ms"] - ms) <= 550 for a in self.answers)
+
+    def _marked(self, ms):
+        return self._answered(ms, REACTIONS)
+
+    def mark_hit(self):
+        if self.prompt or self.done or self.ms < self.start:
+            return
+        # Keep the frame the viewer clicked. Nearby measurements are optional,
+        # especially on old recordings with no paired tracking data.
+        context = lesson_prompts.nearby(self.contexts, self.ms)
+        if not context or context["ms"] < self.start:
+            context = dict(ms=self.ms, features=[])
+        if self._marked(context["ms"]):
+            return
+        self.prompt = dict(context, kind="body", manual=True, parts=True,
+                           counted=self._counted(context["ms"]) or self._counted(self.ms))
+
     def advance(self):
         if self.last or self.prompt or self.done:
             return
@@ -147,16 +179,23 @@ class Lesson:
         for cue in self.prompts:
             due = _due(cue)
             if due > self.ms:
-                break
+                if not self.last:
+                    break
+                if cue["kind"] not in REACTIONS:
+                    continue
             if due <= self.seen:
                 continue
             self.seen = due
-            if (self.rounds and cue["ms"] <= self.start + 850) or self.ms >= self.media.duration - 200:
+            if cue["ms"] < self.start or self.ms - due > 600:
                 continue
-            if self.ms - due > 600:
+            if cue["kind"] not in REACTIONS and (
+                    (self.rounds and cue["ms"] <= self.start + 850)
+                    or self.ms >= self.media.duration - 200):
+                continue
+            if (cue["kind"] in CONTACTS or cue["kind"] == "touch") and self._marked(cue["ms"]):
                 continue
             # A point already entered must never be added by a second question.
-            counted = any(abs(t - cue["ms"]) <= 550 for t in self.current["taps"])
+            counted = self._counted(cue["ms"])
             kind = "body" if counted and cue["kind"] == "touch" else cue["kind"]
             self.prompt = dict(cue, kind=kind, counted=counted)
             return
@@ -196,6 +235,10 @@ class Lesson:
         self.prompt = None
 
     def _answer(self, cue, answer, **metadata):
+        if cue.get("reactionFeatures"):
+            metadata["reactionFeatures"] = cue["reactionFeatures"]
+        if cue.get("manual"):
+            metadata["manual"] = True
         self.answers.append(dict(kind=cue["kind"], ms=cue["ms"], answer=answer,
                                  features=cue["features"], round=len(self.rounds), **metadata))
 
@@ -207,17 +250,22 @@ class Lesson:
         if answer == "skip":
             self.prompt = None
             return
+        if answer == "parts":
+            self.prompt = dict(cue, kind="body", parts=True)
+            return
         if cue["kind"] == "upper" and answer == "hand":
             self.end("hand")
             return
-        self._remember()
+        # Undo a contact and its scoring follow-up together, even across Resume.
+        if not cue.get("confirmed") or not self._undo:
+            self._remember()
         self._answer(cue, answer, **metadata)
         if cue["kind"] == "touch" and answer == "new" and not cue["counted"]:
             self.current.update(score=self.current["score"] + 1, edited=True)
         # A header or kick can be either a pass or a repeat. Ask for the
         # scoring consequence only if a tap hasn't already answered it.
-        if (cue["kind"] in ("body", "upper") and answer in ("foot", "knee", "head", "body")
-                and not cue["counted"]):
+        if (cue["kind"] in CONTACTS and answer in ("foot", "knee", "head", "body", *REACTIONS)
+                and not cue["counted"] and not self._answered(cue["ms"], ("repeat", "lift"))):
             self.prompt = dict(cue, kind="touch", confirmed=True)
         else:
             self.prompt = None
@@ -306,7 +354,8 @@ class Lesson:
                        clockSha256=media.clock_hash, startAt=media.start, recordedAt=video.start,
                        sessionStartAt=media.session_start, session=video.session, team=media.team,
                        split="train", passId="guided", windows=windows, balls=[], onePass=True,
-                       motion=self.motion, answers=answers, answerFeatures=list(lesson_prompts.FEATURES))
+                       motion=self.motion, answers=answers, answerFeatures=list(lesson_prompts.FEATURES),
+                       reactionFeatures=list(lesson_prompts.REACTION_FEATURES))
             if media.legacy:
                 row.update(legacy=True, moviePath=str(media.movie))
             annotations.seal(row)

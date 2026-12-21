@@ -50,6 +50,102 @@ class Practice(unittest.TestCase):
                 answers.append(dict(kind=kind, ms=1000 * len(answers), features=x, answer=value))
         return dict(record, answers=answers, answerFeatures=list(fit.FEATURES))
 
+    def reactions(self, name, choices, day=0):
+        record = self.questions(name, choices, day=day)
+        record["reactionFeatures"] = list(fit.REACTION_FEATURES)
+        for a in record["answers"]:
+            # Keep all ordinary tracking features identical. Only the local
+            # geometry distinguishes the two kinds of contact.
+            a["features"] = [1., .8] + [0.] * (len(fit.FEATURES) - 2)
+            geometry = dict(faceViews=1, groinViews=1,
+                            faceDistance=.2 if a["answer"] == "face" else 2.,
+                            groinDistance=.15 if a["answer"] == "groin" else 1.5)
+            a["reactionFeatures"] = [geometry.get(k, 0.) for k in fit.REACTION_FEATURES]
+        return record
+
+    def test_reaction_geometry_and_explicit_near_misses_check_a_fresh_game_once(self):
+        choices = {"face": ["face", "head"], "upper": ["face", "head"],
+                   "groin": ["groin", "knee"], "body": ["groin", "foot"]}
+        annotations.seal(self.reactions("one", choices))
+        result = fit.update()
+        self.assertEqual(set(result["models"]), {fit.FACE, fit.GROIN})
+        self.assertNotIn("Point scored", result["details"])
+        data = train.read(self.artifact)
+        self.assertEqual(data["reactionFeatures"], list(fit.REACTION_FEATURES))
+        self.assertEqual(data["answerModels"][fit.FACE]["classes"], ["face", "head"])
+        self.assertEqual(data["answerModels"][fit.GROIN]["classes"], ["groin", "leg"])
+        self.assertEqual(len(data["answerModels"][fit.FACE]["mean"]),
+                         len(fit.FEATURES) + len(fit.REACTION_FEATURES))
+        for day in [1, 2]:
+            if day == 2:
+                # Do not evaluate a different pose schema as if it were the same model.
+                data = train.read(self.artifact)
+                data["reactionFeatures"].reverse()
+                storage.save(self.artifact, data)
+            annotations.seal(self.reactions(f"new{day}", {"face": ["head", "face"],
+                                                           "groin": ["foot", "groin"]}, day))
+            fit.update()
+            checks = train.read(self.artifact)["answerChecks"]
+            if day == 1:
+                self.assertEqual(checks[fit.FACE], dict(matches=2, total=2))
+                self.assertEqual(checks[fit.GROIN], dict(matches=2, total=2))
+            else:
+                self.assertEqual(checks, {})
+            fit.update()
+            self.assertEqual(train.read(self.artifact)["answerChecks"], {})
+        self.assertFalse((self.root / "selection.json").exists())
+
+    def test_older_and_incomplete_body_labels_never_supply_missing_reaction_negatives(self):
+        positives = self.reactions("new", {"face": ["face"] * 2, "groin": ["groin"] * 2})
+        annotations.seal(positives)
+        choices = {"upper": ["head"] * 2, "body": ["knee", "foot", "head", "body"]}
+        annotations.seal(self.questions("old", choices))
+        stale = self.reactions("stale", choices)
+        stale["reactionFeatures"].reverse()
+        annotations.seal(stale)
+        partial = self.reactions("missing", choices)
+        for a in partial["answers"]:
+            a["reactionFeatures"][fit.REACTION_FEATURES.index("faceViews")] = 0
+            a["reactionFeatures"][fit.REACTION_FEATURES.index("groinViews")] = 0
+        annotations.seal(partial)
+        self.assertNotIn(fit.FACE, fit.update()["models"])
+        data = train.read(self.artifact)
+        self.assertNotIn(fit.GROIN, data["answerModels"])
+        self.assertIn("Body part", data["answerModels"])
+        self.assertNotIn("face", data["answerModels"]["Body part"]["classes"])
+        self.assertNotIn("groin", data["answerModels"]["Body part"]["classes"])
+
+    def test_special_contacts_can_teach_contact_without_counting_a_point_twice(self):
+        record = self.reactions("one", {"face": ["face", "none"], "groin": ["groin", "none"]})
+        for a in record["answers"]:
+            if a["answer"] == "none":
+                a["features"][1] = .25
+        a = record["answers"][0]
+        record["answers"].append(dict(a, kind="touch", answer="repeat"))
+        annotations.seal(record)
+        result = fit.update()
+        self.assertEqual(result["models"], ["Player contact"])
+        self.assertIn("Player contact · 4 answers", result["details"])
+        self.assertIn("Point scored · 1 answer", result["details"])
+        self.assertFalse(train.read(self.artifact)["passModels"])
+
+    def test_marks_without_tracking_do_not_train_reactions_or_contacts(self):
+        record = self.reactions("one", {"face": ["face", "head"] * 2,
+                                        "groin": ["groin", "foot"] * 2,
+                                        "body": ["face", "groin"]})
+        for i, a in enumerate(record["answers"]):
+            a["features"] = [] if i % 2 else [0.] * len(fit.FEATURES)
+            if a["kind"] == "body":
+                a.update(manual=True, features=[])
+                a.pop("reactionFeatures")
+        annotations.seal(record)
+        result = fit.update()
+        self.assertEqual(result["models"], [])
+        self.assertNotIn("Player contact", result["details"])
+        self.assertIn("without tracking", result["details"])
+        self.assertIn("Marks saved", result["status"])
+        self.assertEqual(train.read(self.artifact)["untrackedAnswers"], 10)
+
     def test_questions_alone_train_separate_models_and_check_a_fresh_game_once(self):
         labels = {kind: choices * 2 for kind, choices in fit.ANSWERS.items()}
         record = self.questions("one", labels)

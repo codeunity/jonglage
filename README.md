@@ -199,6 +199,8 @@ MediaPipe runs a **pretrained pose network** on each camera. It estimates body l
 3. **Answer the occasional question** beside the video. If the ball stayed in play, choose **Still playing**. If the view isn’t clear, choose **Can’t tell**. You can pause to correct a count, undo an answer or skip an unclear round.
 4. **Save the rounds** at the end. You can adjust any round on the summary screen. Jonglage learns locally from eligible answers and removes the recording from the list. You won’t be asked to watch it again.
 
+**Face or groin hit?** Teaching can pause to ask you to distinguish a face hit from a header, or a groin hit from a thigh, knee or foot contact. If you spot one it missed, click **Face or groin hit** under the video. Marking a hit keeps the round going. If you haven’t counted the contact yet, the guide asks separately whether it earned a point.
+
 **Save for later** keeps your place, including the current count. **Resume** continues there. Teaching prioritizes recordings with useful motion and tracking. It hides tracking-only files, duplicates, completed reviews and videos reserved for independent checks. Opening Teaching from Replay gives the selected video priority if it qualifies.
 
 **Just finished playing?** The optional **Check score** button under the game lets you confirm or correct the last Team total without a video. It compares four pass rules locally and leaves the official score unchanged. It’s available for standard-referee rounds without manual edits, restores or mode changes.
@@ -222,6 +224,8 @@ The reviewer hides the original score and plays the video silently. A recorded r
 The game stores each round separately along with the reason it ended. A round cut short by the end of the video keeps its count but is excluded from whole-round training. Older browser videos and desktop recordings without a reliable frame clock can still teach an approximate round count from movement. A local gradient-boosted model needs at least four usable complete rounds with different scores. When possible, Jonglage checks the previous estimate against a fresh play session before learning from it.
 
 Answers about individual moments can train small local classifiers once there are contrasting examples. A few consistent clicks on a clearly visible ball can estimate its colour. The reviewer keeps numeric measurements from your clicks. It doesn’t create a photo collection. A separate, optional **Cameras → Laptop photos** tool can save full laptop images with consent.
+
+Recorded sound triggers can suggest moments to check. Only your answers label them. Each special hit model needs at least two confirmed hits and two contrasting contacts with usable ball and body tracking. For example, two face hits and two headers can start the face model. Marks without tracking are saved locally and excluded from these models. The live sound effects stay unchanged.
 
 On newer recordings with reliable laptop timing and exact replay, the app also tries logistic regression, gradient-boosted trees and a small neural network for pass decisions when there are enough positive and negative examples. Corrected totals alone supply no precise touch times. The desktop uses Qt and OpenCV for review and scikit-learn for fitting on the laptop CPU.
 

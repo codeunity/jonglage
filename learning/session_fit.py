@@ -18,7 +18,7 @@ from threadpoolctl import threadpool_limits
 import classifiers
 import ball_cues
 from experiment_guide import _practice, _related, _session
-from lesson_prompts import FEATURES
+from lesson_prompts import FEATURES, REACTION_FEATURES
 import scoring
 import storage
 import train
@@ -32,10 +32,14 @@ UNAVAILABLE = (BadZipFile, OSError, ValueError, KeyError, TypeError, subprocess.
 ANSWERS = {
     "reset": ("floor", "hand", "other", "still"),
     "touch": ("new", "repeat", "lift", "none"),
-    "upper": ("ceiling", "hand", "head", "none"),
-    "body": ("foot", "knee", "head", "body", "none"),
+    "upper": ("ceiling", "hand", "head", "none", "face"),
+    "body": ("foot", "knee", "head", "body", "none", "face", "groin"),
+    "face": ("face", "head", "body", "none"),
+    "groin": ("groin", "knee", "foot", "body", "none"),
     "ball": ("visible", "hidden"),
 }
+FACE = "Face hit or header"
+GROIN = "Groin hit or leg contact"
 
 
 def _stamp(path):
@@ -64,10 +68,20 @@ def _unchanged(record):
     return source == record["sourceId"] and video and video == record["videoSha256"]
 
 
+def _vector(x, schema):
+    return (isinstance(x, list) and len(x) == len(schema)
+            and all(type(v) in (int, float) and math.isfinite(v) for v in x))
+
+
+def _special(a):
+    return a["kind"] in ("face", "groin") or a["answer"] in ("face", "groin")
+
+
 def _confirmed(record, schema):
     """Keep distinct human choices only. Never use a prompt reason or a log call."""
     if record.get("answerFeatures") != schema:
         return []
+    current_geometry = record.get("reactionFeatures") == list(REACTION_FEATURES)
     seen = {}
     for a in record.get("answers", []):
         if not isinstance(a, dict):
@@ -76,10 +90,17 @@ def _confirmed(record, schema):
         if (type(ms) is not int or ms < 0 or not isinstance(kind, str)
                 or a.get("answer") not in ANSWERS.get(kind, ())
                 or a.get("confirmed", True) is not True
-                or any(a.get(k) for k in ("skipped", "unsure", "ambiguous", "unconfirmed"))
-                or not isinstance(x, list) or len(x) != len(schema)
-                or not all(type(v) in (int, float) and math.isfinite(v) for v in x)):
+                or any(a.get(k) for k in ("skipped", "unsure", "ambiguous", "unconfirmed"))):
             continue
+        if not _vector(x, schema) and not (_special(a) and x in (None, [])):
+            continue
+        if _special(a) and (not x or x[FEATURES.index("views")] <= 0):
+            # Keep the person's report even if the ball wasn't tracked.
+            a = dict(a, features=[], reactionFeatures=[])
+        # Older body/head labels did not distinguish reaction hits. They
+        # remain useful for the original questions only.
+        if not current_geometry or not _vector(a.get("reactionFeatures"), REACTION_FEATURES):
+            a = dict(a, reactionFeatures=[])
         key = ms, kind
         if seen.setdefault(key, a) != a:
             seen[key] = None  # Conflicting answers must not become two examples.
@@ -154,25 +175,52 @@ def _count_model(examples):
 
 
 def _tasks(answers):
-    """Separate what happened from whether it scored. A header can be a repeat."""
+    """Project one video's explicit answers onto independent practice questions."""
     tasks = defaultdict(list)
+    moments = {}
+
+    def once(topic, t, x, label):
+        # A follow-up scoring question can confirm the same physical contact.
+        # Don't double-weight it, or guess between inconsistent answers.
+        if moments.setdefault((topic, t), (x, label)) != (x, label):
+            moments[topic, t] = None
+
     for a in answers:
         x, kind, value = a["features"], a["kind"], a["answer"]
+        t = a["ms"]
+        if not x:
+            continue
+        if _special(a):
+            once("Player contact", t, x, "no" if value == "none" else "yes")
+        # Train against the specific near misses, not a mix of unrelated
+        # negatives. Each model needs a view of the relevant anatomy.
+        geometry = a.get("reactionFeatures")
+        if geometry and x[FEATURES.index("views")] > 0:
+            if (kind in ("face", "upper", "body") and value in ("face", "head")
+                    and geometry[REACTION_FEATURES.index("faceViews")] > 0):
+                once(FACE, t, x + geometry, value)
+            if (kind in ("groin", "body") and value in ("groin", "knee", "foot")
+                    and geometry[REACTION_FEATURES.index("groinViews")] > 0):
+                once(GROIN, t, x + geometry, "groin" if value == "groin" else "leg")
         if kind == "reset":
             tasks["Round ended"].append((x, "no" if value == "still" else "yes"))
             if value != "still":
                 tasks["Reason for reset"].append((x, value))
         elif kind == "touch":
-            tasks["Player contact"].append((x, "no" if value == "none" else "yes"))
+            once("Player contact", t, x, "no" if value == "none" else "yes")
             tasks["Point scored"].append((x, "yes" if value == "new" else "no"))
             if value != "none":
                 tasks["Type of touch"].append((x, value))
         elif kind == "upper":
-            tasks["High contacts"].append((x, value))
+            tasks["High contacts"].append((x, "head" if value == "face" else value))
         elif kind == "body":
-            tasks["Body part"].append((x, value))
+            part = {"face": "head", "groin": "body"}.get(value, value)
+            tasks["Body part"].append((x, part))
         elif kind == "ball":
             tasks["Ball visibility"].append((x, value))
+    for (topic, _), row in moments.items():
+        if row:
+            tasks[topic].append(row)
     return tasks
 
 
@@ -228,6 +276,8 @@ def _compare_previous(path, history, examples, records, schema):
         # rather than counting multiple answers to the same question.
         recent = next(r for r in records if r["seal"] == newest["seal"])
         for name, rows in _tasks(recent["answers"]).items():
+            if name in (FACE, GROIN) and previous.get("reactionFeatures") != list(REACTION_FEATURES):
+                continue
             if name in previous["answerModels"]:
                 x, y = zip(*rows)
                 matches = int(np.sum(_predict(previous["answerModels"][name], x) == y))
@@ -290,7 +340,11 @@ def update():
     rounds = sum(len(r["windows"]) for r in records)
     counts = [example for batch in examples.values() for example in batch]
     answers = [a for r in records for a in r["answers"]]
-    tasks = _tasks(answers)
+    untracked = sum(not a["features"] for a in answers)
+    tasks = defaultdict(list)
+    for r in records:
+        for name, rows in _tasks(r["answers"]).items():
+            tasks[name].extend(rows)
     try:
         comparison, checks = _compare_previous(path, history, examples, records, schema)
     except (OSError, ValueError, KeyError, TypeError, IndexError, OverflowError):
@@ -308,9 +362,13 @@ def update():
     storage.save(path, dict(
         version=1, practiceOnly=True, seals=seals, rounds=rounds, countExamples=len(counts),
         passExamples=len(candidates), countModel=count_model, passModels=passes,
-        answerFeatures=schema, answerModels=answer_models, answerExamples=len(answers),
+        answerFeatures=schema, reactionFeatures=list(REACTION_FEATURES),
+        answerModels=answer_models, answerExamples=len(answers), untrackedAnswers=untracked,
         ballCalibration=calibration, answerChecks=checks))
-    if answer_models or calibration:
+    recent = next((r for r in records if r["seal"] == history[-1]["seal"]), None)
+    if recent and not recent["windows"] and not any(a["features"] for a in recent["answers"]):
+        status = "Marks saved. This video had no tracking at those moments."
+    elif answer_models or calibration:
         status = "Updated local estimates. Live scoring stays the same."
     elif passes:
         status = "Updated pass models on this laptop. Live scoring stays the same."
@@ -328,6 +386,8 @@ def update():
         lines.append(f"Round counts · {len(counts)} usable")
     if passes:
         lines.append(f"Pass decisions · {len(candidates)} examples")
+    if untracked:
+        lines.append(f"Saved without tracking · {untracked} {'answer' if untracked == 1 else 'answers'}")
     for name in sorted(tasks):
         n = len(tasks[name])
         note = "updated" if name in answer_models else "collecting examples"

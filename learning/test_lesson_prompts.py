@@ -32,16 +32,32 @@ def decision(t, kind):
     return dict(type="decision", time=START + t, at=START + t + 300, kind=kind)
 
 
+def player(t=10000, *, raised=False):
+    joints = [dict(x=.45, y=.49, visibility=0.) for _ in range(33)]
+    for i, x, y in ((0, .45, .14), (11, .38, .24), (12, .52, .24),
+                    (23, .41, .49), (24, .49, .49), (25, .40, .67), (26, .50, .67),
+                    (27, .45 if raised else .39, .52 if raised else .83), (28, .51, .83)):
+        joints[i] = dict(x=x, y=y, visibility=1.)
+    return dict(type="pose", time=START + t, camera=0, value=[dict(landmarks=joints)])
+
+
 class Cues(unittest.TestCase):
-    def select(self, rows, duration=24000):
+    def select(self, rows, duration=24000, contexts=None):
         media = SimpleNamespace(legacy=False, start=START, duration=duration, path="synthetic.zip")
         with patch.object(storage, "rows", return_value=rows):
-            points, stops, cues = prompts.select(media)
+            points, stops, cues = prompts.select(media, contexts=contexts)
         self.assertEqual(cues, sorted(cues, key=lambda x: x["ms"]))
         for cue in cues:
             self.assertTrue(cue["reason"])
-            self.assertEqual(len(prompts.FEATURES), len(cue["features"]))
+            if not cue["features"]:
+                self.assertIn(cue["kind"], ("face", "groin"))
+                self.assertFalse(cue.get("reactionFeatures"))
+            else:
+                self.assertEqual(len(prompts.FEATURES), len(cue["features"]))
             self.assertTrue(all(type(f) is float and math.isfinite(f) for f in cue["features"]))
+            if "reactionFeatures" in cue:
+                self.assertEqual(len(prompts.REACTION_FEATURES), len(cue["reactionFeatures"]))
+                self.assertTrue(all(type(f) is float and math.isfinite(f) for f in cue["reactionFeatures"]))
         return points, stops, cues
 
     def test_points_and_reset_cues_keep_original_times_and_no_model_answers(self):
@@ -79,6 +95,55 @@ class Cues(unittest.TestCase):
         self.assertLess(cue["features"][prompts.FEATURES.index("foot")], 1)
         _, _, (cue,) = self.select([camera(), ball(8600, .5), ball(9000, .75), ball(9100, .8)])
         self.assertEqual((cue["kind"], cue["ms"]), ("ball", 9000))
+
+    def test_flagged_impacts_take_priority_before_a_drop_even_without_telemetry(self):
+        for effect in ("face", "groin"):
+            rows = [camera(), *reversal(5000), decision(5000, "unknown"),
+                    dict(decision(10000, "repeat"), effect=effect), decision(10350, "floor")]
+            points, stops, cues = self.select(rows)
+            self.assertEqual(points, [])
+            self.assertEqual(stops, [10350])
+            self.assertEqual([c["kind"] for c in cues], [effect, "reset"])
+            self.assertEqual(cues[0]["features"], [])
+            self.assertNotIn("answer", cues[0])
+        _, _, (last,) = self.select([dict(decision(7950, "count"), effect="groin")], duration=8000)
+        self.assertEqual((last["ms"], last["kind"]), (7950, "groin"))
+
+    def test_face_vs_header_and_groin_vs_leg_do_not_require_a_logged_effect(self):
+        face = [camera(), *reversal(10000, upper=True), player(10030)]
+        _, _, (cue,) = self.select(face)
+        self.assertEqual(cue["kind"], "face")
+        f = dict(zip(prompts.REACTION_FEATURES, cue["reactionFeatures"]))
+        self.assertAlmostEqual(f["faceHeight"], -.16)
+        self.assertEqual((f["faceViews"], f["poseAgeMs"]), (1, 30))
+        # A saved effect can nominate a question, never change the pose vector.
+        _, _, (flagged,) = self.select([*face, dict(decision(10000, "count"), effect="groin")])
+        self.assertEqual(flagged["kind"], "groin")
+        self.assertEqual(cue["reactionFeatures"], flagged["reactionFeatures"])
+        hit = [camera(), ball(9900, .36), ball(10000, .52), ball(10100, .39), decision(10000, "count")]
+        _, _, (groin,) = self.select([*hit, player()])
+        self.assertEqual(groin["kind"], "groin")
+        g = dict(zip(prompts.REACTION_FEATURES, groin["reactionFeatures"]))
+        self.assertAlmostEqual(g["groinDistance"], 0.)
+        self.assertEqual((g["groinViews"], g["kneesDown"]), (1, 1))
+        _, _, (kick,) = self.select([*hit, player(raised=True)])
+        self.assertEqual(kick["kind"], "body")
+        self.assertEqual(kick["reactionFeatures"][prompts.REACTION_FEATURES.index("raisedFoot")], 1)
+
+    def test_voluntary_mark_uses_nearby_geometry_even_without_a_scheduled_pause(self):
+        contexts = {}
+        rows = [camera(), player(), ball(10000, .52), decision(10000, "count"), decision(10900, "floor")]
+        _, _, (cue,) = self.select(rows, contexts=contexts)
+        self.assertEqual(cue["kind"], "reset")
+        for t in (9875, 10020, 10550):
+            moment = prompts.nearby(contexts, t)
+            self.assertEqual(set(moment), {"ms", "features", "reactionFeatures"})
+            self.assertEqual(moment["ms"], 10000)
+            self.assertEqual(len(moment["reactionFeatures"]), len(prompts.REACTION_FEATURES))
+        for t in (9874, 10551):
+            self.assertIsNone(prompts.nearby(contexts, t))
+        self.select([camera(), player(9000), *rows[2:]], contexts=contexts)
+        self.assertFalse(contexts)
 
     def test_sparse_diverse_and_clear_of_resets(self):
         rows = [camera(), decision(9000, "hand")]
