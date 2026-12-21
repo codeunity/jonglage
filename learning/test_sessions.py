@@ -1,8 +1,9 @@
-"""Mouse-driven single-pass tests. All movies and training data are temporary."""
+"""Single-pass review tests. All movies and training data are temporary."""
 import json
 import os
 from pathlib import Path
 import tempfile
+from threading import Event
 import time
 import unittest
 from unittest.mock import patch
@@ -122,6 +123,176 @@ class Sessions(unittest.TestCase):
 
     def options(self):
         return [b.value for b in self.w.options if b.isVisible()]
+
+    def key(self, key):
+        QTest.keyClick(self.app.focusWidget() or self.w, key)
+        self.app.processEvents()
+        self.w.timer.stop()
+
+    def test_replay_keys_with_focus_on_point_button_and_across_rounds(self):
+        self.fixture()
+        w = self.window()
+        self.select()
+        self.advance(500)
+        self.click(w.add)
+        self.advance(1050)
+        self.click(w.drop)
+        self.advance(2700)
+        self.click(w.add)
+        self.advance(6000)
+        self.assertTrue(w.side.isAncestorOf(w.hit))
+        w.add.setFocus()
+        self.key(Qt.Key.Key_Space)
+        self.assertFalse(w.playing)
+        self.assertEqual(w.count.text(), "1")
+        self.key(Qt.Key.Key_Left)
+        self.assertEqual(w.lesson.display_ms, 1000)
+        self.assertTrue(w.look.isVisible())
+        self.assertFalse(w.add.isVisible())
+        self.key(Qt.Key.Key_Right)
+        self.assertEqual(w.lesson.display_ms, 6000)
+        self.assertFalse(w.playing)
+        self.assertTrue(w.add.isVisible())
+        self.key(Qt.Key.Key_Space)
+        self.assertTrue(w.playing)
+        self.key(Qt.Key.Key_Left)
+        self.assertTrue(w.playing)
+        for _ in range(160):
+            if w.lesson.preview is None:
+                break
+            w.advance()
+            w.timer.stop()
+        self.assertIsNone(w.lesson.preview)
+        self.assertTrue(w.playing)
+        self.assertTrue(w.add.isVisible())
+        self.assertEqual([r["score"] for r in w.lesson.rounds], [1])
+        self.assertEqual(w.lesson.current["taps"], [2700])
+        self.advance(7950)
+        w.advance()
+        self.app.processEvents()
+        self.assertTrue(w.submit.isVisible())
+        spin = w.rows.itemAt(0).widget().findChild(QSpinBox)
+        spin.setFocus()
+        self.key(Qt.Key.Key_Left)
+        self.assertTrue(w.submit.isVisible())
+        self.assertEqual(w.lesson.ms, 7950)
+
+    def test_seek_during_question_preserves_exact_frame_and_ball_coordinates(self):
+        self.fixture()
+        self.cues((3000, "ball"), (5500, "reset"))
+        w = self.window()
+        self.select()
+        self.advance(3000)
+        image = w.picture.copy()
+        self.key(Qt.Key.Key_Right)
+        self.assertEqual(w.lesson.display_ms, 7950)
+        self.assertFalse(w.video.locating)
+        self.assertTrue(w.return_button.isVisible())
+        self.click(w.return_button)
+        self.assertTrue(np.array_equal(w.picture, image))
+        self.key(Qt.Key.Key_Space)
+        self.assertTrue(w.playing)
+        self.assertLess(w.lesson.display_ms, 3000)
+        for _ in range(160):
+            if not w.playing:
+                break
+            w.advance()
+            w.timer.stop()
+        self.assertFalse(w.playing)
+        self.assertTrue(w.video.locating)
+        self.assertTrue(np.array_equal(w.picture, image))
+        self.click(w.unsure)
+        self.advance(6350)
+        self.assertEqual(w.lesson.display_ms, 5500)
+        self.click(w.back)
+        self.assertEqual(w.lesson.display_ms, 500)
+        self.click(w.later_button)
+        self.select("Resume")
+        self.assertTrue(w.resume.isVisible())
+        self.assertEqual(w.lesson.display_ms, 5500)
+        self.assertEqual(w.lesson.ms, 6350)
+        self.assertFalse(w.lesson.answers)
+        self.click(w.drop)
+        self.assertEqual(w.lesson.rounds[0]["end"], 6351)
+
+    def test_forward_jump_does_not_train_on_an_unwatched_gap(self):
+        v = self.fixture(clock=True)
+        self.cues((5000, "touch"))
+        w = self.window()
+        self.select()
+        self.advance(300)
+        self.click(w.play)
+        self.click(w.forward)
+        self.assertFalse(w.playing)
+        self.assertEqual(w.lesson.display_ms, 5300)
+        self.click(w.later_button)
+        self.select("Resume")
+        self.advance(6200)
+        self.click(w.drop)
+        self.advance(6700)
+        self.click(w.add)
+        self.advance(7750)
+        self.click(w.hand)
+        self.advance(7950)
+        w.advance()
+        self.app.processEvents()
+        self.click(w.submit)
+        a, b = annotations.history()[0]["windows"]
+        self.assertFalse(a["scored"] or a["timed"] or a["complete"])
+        self.assertTrue(b["scored"] and b["timed"] and b["complete"])
+        self.assertFalse(draft(v).exists())
+
+    def test_slow_webm_seek_uses_latest_arrow_and_space_while_decoding(self):
+        self.fixture()
+        w = self.window()
+        self.select()
+        self.advance(500)
+        media = w.lesson.media
+        read = media.frame
+        allow = Event()
+        requested = []
+
+        def delayed(i):
+            requested.append(i)
+            if not allow.wait(5):
+                raise TimeoutError()
+            return read(i)
+
+        with patch.object(media, "legacy", True), patch.object(media, "frame", side_effect=delayed):
+            try:
+                self.key(Qt.Key.Key_Right)
+                self.assertIsNotNone(w.work)
+                self.assertFalse(w.add.isEnabled())
+                self.key(Qt.Key.Key_Right)
+                self.key(Qt.Key.Key_Left)
+                self.key(Qt.Key.Key_Space)
+                self.assertFalse(w.playing)
+                self.assertEqual(w.lesson.ms, 500)
+            finally:
+                allow.set()
+                self.wait()
+        self.assertEqual(requested, [110, 59])
+        self.assertEqual(w.lesson.ms, 2950)
+        self.assertIsNone(w.pending_seek)
+        self.assertTrue(w.add.isEnabled())
+        self.assertFalse(w.playing)
+
+    def test_click_timeline_rewatch_fills_gap_and_preserves_play_state(self):
+        self.fixture()
+        w = self.window()
+        self.select()
+        self.advance(350)
+        slider = w.progress
+        QTest.mouseClick(slider, Qt.MouseButton.LeftButton, pos=slider.rect().center())
+        self.assertTrue(w.playing)
+        self.assertAlmostEqual(w.lesson.display_ms, 4000, delta=70)
+        self.assertFalse(w.lesson.covered(0, 4000))
+        self.key(Qt.Key.Key_Left)
+        self.assertEqual(w.lesson.display_ms, 0)
+        self.advance(4500)
+        self.assertTrue(w.lesson.covered(0, 4500))
+        self.assertTrue(all(b[0] > a[0] for a, b in zip(w.lesson.motion, w.lesson.motion[1:])))
+        self.assertLessEqual(len(w.lesson._recent), 24)
 
     def test_flagged_repeat_is_a_question_and_drop_is_still_separate(self):
         self.fixture(decisions=[(1000, "repeat", "groin"), (1300, "floor")])

@@ -5,12 +5,12 @@ from pathlib import Path
 import time
 
 from PySide6.QtCore import QLockFile, Qt, QTimer, Signal
-from PySide6.QtGui import QIcon, QImage
+from PySide6.QtGui import QIcon, QImage, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QComboBox, QFrame, QHBoxLayout, QLayout,
                                QProgressBar, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget,
                                QVBoxLayout, QWidget)
 
-from guided_ui import STYLE, Video, Work, button, label, row
+from guided_ui import STYLE, Timeline, Video, Work, button, label, row
 from session_review import ENDINGS, Lesson, draft
 import storage
 import video_library
@@ -21,14 +21,14 @@ QLabel#heading { font-size: 30px; font-weight: 700; }
 QLabel#kicker { font-size: 14px; color: #ffae67; font-weight: 600; }
 QLabel#success { font-size: 16px; color: #64dea7; font-weight: 600; }
 QLabel#name { font-size: 17px; font-weight: 600; }
-QLabel#number { font-size: 48px; font-weight: 700; }
+QLabel#number { font-size: 42px; font-weight: 700; }
 QWidget#panel[question="true"] { background: #211e1a; border: 1px solid #995325; }
 QLabel#task { font-size: 22px; font-weight: 700; }
 QFrame#choice, QFrame#next { border-radius: 12px; background: #151b23; border: 1px solid #222b35; }
 QFrame#next { border: 1px solid #854614; background: #201c19; }
 QPushButton#primary, QPushButton#end { padding: 9px 16px; }
 QPushButton#point { background: #ff780d; color: #100d0b; border: none; font-size: 24px;
-                     min-height: 60px; font-weight: 700; }
+                     min-height: 48px; font-weight: 700; }
 QPushButton#point:hover { background: #ff9547; }
 QPushButton#point:pressed { background: #e26300; }
 QPushButton#point:disabled { background: #443426; color: #ae8b70; }
@@ -158,6 +158,7 @@ class SessionWindow(QWidget):
         self.resize(self.size().boundedTo(self.screen().availableSize() * .94))
         self.pages = QStackedWidget()
         self.work = self.lesson = self.lock = None
+        self.pending_seek = None
         self.closing = False
         self.timer = QTimer(self)
         self.timer.setTimerType(Qt.TimerType.PreciseTimer)
@@ -229,6 +230,9 @@ class SessionWindow(QWidget):
         self.wait_title.setText(title)
         self.retry.hide()
         self.loading.show()
+        self.run_work(function, success, failure)
+
+    def run_work(self, function, success, failure):
         self.success, self.failure = success, failure
         self.work = Work(function)
         self.work.finished.connect(self.finished)
@@ -334,32 +338,51 @@ class SessionWindow(QWidget):
         self.video.clicked.connect(self.toggle)
         self.video.selected.connect(self.locate)
         watch.addWidget(self.video, 1)
-        self.progress = QProgressBar()
-        self.progress.setTextVisible(False)
+        self.progress = Timeline(Qt.Orientation.Horizontal)
+        self.progress.setAccessibleName("Replay position")
+        self.progress.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.progress.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.progress.sliderPressed.connect(self.timer.stop)
+        self.progress.sliderReleased.connect(self.scrub)
+        self.progress.valueChanged.connect(self.scrub)
         watch.addWidget(self.progress)
         self.play = button("Pause", self.toggle)
         self.play.setMinimumWidth(112)
+        self.play.setToolTip("Play or pause (Space)")
+        self.back = button("← 5 s", lambda: self.jump(-5000))
+        self.forward = button("5 s →", lambda: self.jump(5000))
+        self.back.setToolTip("Back 5 seconds (Left arrow)")
+        self.forward.setToolTip("Forward 5 seconds (Right arrow)")
         self.speed = button("½ speed", self.change_speed)
         self.speed.setCheckable(True)
-        self.hit = button("Face or groin hit", self.mark_hit, "quiet")
         self.clock = single("", "note")
-        watch.addLayout(row(self.play, self.speed, self.hit, None, self.clock))
-        self.side = side = QWidget()
-        side.setObjectName("panel")
-        side.setFixedWidth(316)
+        watch.addLayout(row(self.back, self.play, self.forward, self.speed, None, self.clock))
+        # A focused point or answer button must never consume Space. Shortcuts
+        # belong to this page only, leaving summary edits and the library alone.
+        for key, action in ((Qt.Key.Key_Space, self.toggle),
+                            (Qt.Key.Key_Left, lambda: self.jump(-5000)),
+                            (Qt.Key.Key_Right, lambda: self.jump(5000))):
+            shortcut = QShortcut(QKeySequence(key), page)
+            shortcut.setAutoRepeat(key != Qt.Key.Key_Space)
+            shortcut.activated.connect(action)
         # Replacing a question must not resize the window as the new controls
         # are shown and the previous ones are retired.
-        side.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Ignored)
-        side.setMinimumHeight(500)
-        body.addWidget(side)
+        self.rails = QStackedWidget()
+        self.rails.setFixedWidth(316)
+        self.rails.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Ignored)
+        self.rails.setMinimumHeight(500)
+        body.addWidget(self.rails)
+        self.side = side = QWidget()
+        side.setObjectName("panel")
+        self.rails.addWidget(side)
         rail = QVBoxLayout(side)
         rail.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
-        rail.setContentsMargins(17, 18, 17, 16)
-        rail.setSpacing(10)
+        rail.setContentsMargins(17, 14, 17, 12)
+        rail.setSpacing(6)
         self.round = single("", "kicker")
         self.task = single("", "task")
         self.tip = label("", "note")
-        self.tip.setMinimumHeight(44)
+        self.tip.setMinimumHeight(40)
         rail.addWidget(self.round)
         rail.addWidget(self.task)
         rail.addWidget(self.tip)
@@ -371,6 +394,8 @@ class SessionWindow(QWidget):
         rail.addLayout(row(self.minus, self.count, self.plus))
         self.add = button("+1 point", self.point, "point")
         rail.addWidget(self.add)
+        self.hit = button("Face or groin hit", self.mark_hit, "quiet")
+        rail.addWidget(self.hit)
         self.resume = button("Still playing", lambda: self.answer("still"), "still")
         self.resume.hide()
         rail.addWidget(self.resume)
@@ -399,6 +424,20 @@ class SessionWindow(QWidget):
         self.unsure.hide()
         rail.addWidget(self.unsure)
         rail.addStretch()
+        self.look = QWidget()
+        self.look.setObjectName("panel")
+        self.rails.addWidget(self.look)
+        replay = QVBoxLayout(self.look)
+        replay.setContentsMargins(17, 18, 17, 16)
+        replay.setSpacing(12)
+        replay.addStretch()
+        self.look_title = label("", "task")
+        self.look_tip = label("", "note")
+        self.return_button = button("", self.return_to_mark, "primary")
+        replay.addWidget(self.look_title)
+        replay.addWidget(self.look_tip)
+        replay.addWidget(self.return_button)
+        replay.addStretch()
 
     def ready(self, lesson):
         self.lesson = lesson
@@ -409,7 +448,9 @@ class SessionWindow(QWidget):
             return
         self.pages.setCurrentWidget(self.player)
         self.title.setText(when(lesson.video))
-        self.progress.setRange(0, lesson.media.duration)
+        self.progress.blockSignals(True)
+        self.progress.setRange(0, lesson.media.times[-1])
+        self.progress.blockSignals(False)
         self.speed.setChecked(lesson.video.timed)
         if not self.display():
             return
@@ -424,15 +465,80 @@ class SessionWindow(QWidget):
             self.picture = lesson.frame()
             self.video.show_frame(self.picture)
         except Exception:
-            self.pause()
-            self.error("Playback stopped. Your saved rounds are safe.", self.later)
+            self.playback_error()
             return False
-        self.progress.setValue(lesson.ms)
-        self.clock.setText(f"{stamp(lesson.display_ms)} / {stamp(lesson.media.duration)}")
+        self.show_position(lesson.display_index)
         return True
 
-    def change_speed(self):
+    def playback_error(self):
+        self.pause()
+        self.error("Playback stopped. Your saved rounds are safe.", self.later)
+
+    def show_position(self, index):
+        lesson = self.lesson
+        position = stamp(lesson.media.times[index])
+        self.clock.setText(f"Seeking…  {position}" if self.pending_seek is not None
+                           else f"{position} / {stamp(lesson.media.duration)}")
+        self.progress.blockSignals(True)
+        self.progress.setValue(lesson.media.times[index])
+        self.progress.blockSignals(False)
+        self.back.setEnabled(index > 0)
+        self.forward.setEnabled(index < len(lesson.media.times) - 1)
+
+    def scrub(self):
+        target = self.progress.value()
+        if self.progress.isSliderDown():
+            self.clock.setText(f"{stamp(target)} / {stamp(self.lesson.media.duration)}")
+            return
+        self.seek(self.lesson.index_at(target))
+
+    def jump(self, delta):
+        lesson = self.lesson
+        ms = lesson.display_ms if self.pending_seek is None else lesson.media.times[self.pending_seek]
+        self.seek(lesson.index_at(ms + delta))
+
+    def seek(self, index):
+        self.timer.stop()
+        lesson = self.lesson
+        # A browser recording without a seek index can require a full decode.
+        # One worker owns the capture. Further jumps replace its destination.
+        if self.pending_seek is not None:
+            self.pending_seek = index
+            self.show_position(index)
+            return
+        if lesson.media.legacy and not lesson.cached(index):
+            self.pending_seek = index
+            self.show_position(index)
+            for widget in (self.rails, self.video, self.later_button):
+                widget.setEnabled(False)
+            self.run_work(lambda: lesson.read_frame(index), self.seek_ready,
+                          lambda: self.seek_ready(None))
+            return
+        lesson.seek(index)
+        if not self.display():
+            return
+        if lesson.prompt and lesson.preview is None:
+            self.pause()
         if self.playing:
+            self.schedule(80)
+        self.update_cue()
+
+    def seek_ready(self, image):
+        target, self.pending_seek = self.pending_seek, None
+        for widget in (self.rails, self.video, self.later_button):
+            widget.setEnabled(True)
+        if self.closing:
+            return
+        if image is None:
+            self.playback_error()
+        elif not self.progress.isSliderDown():
+            self.seek(target)
+
+    def return_to_mark(self):
+        self.seek(self.lesson.anchor)
+
+    def change_speed(self):
+        if self.playing and self.pending_seek is None:
             self.schedule(0)
 
     def schedule(self, delay):
@@ -441,29 +547,34 @@ class SessionWindow(QWidget):
 
     def advance(self):
         lesson = self.lesson
-        if not self.playing or not lesson:
+        if not self.playing or not lesson or self.pending_seek is not None:
             return
-        if lesson.last:
+        if lesson.preview == len(lesson.media.times) - 1:
+            self.pause()
+            self.return_to_mark()
+            return
+        if lesson.last and lesson.preview is None:
             self.pause()
             lesson.finish()
             self.checkpoint()
             self.review_rounds()
             return
-        before = lesson.ms
+        before = lesson.display_ms
+        preview = lesson.preview is not None
         lesson.advance()
         if not self.display():
             return
-        if before < lesson.start <= lesson.ms:
+        if (preview and lesson.preview is None) or before < lesson.start <= lesson.display_ms:
             self.update_cue()
-        if lesson.prompt:
+        if lesson.prompt and lesson.preview is None:
             self.pause()
             self.checkpoint()
             self.update_cue()
             return
-        if lesson.checkpoint_due and not self.checkpoint():
+        if lesson.preview is None and lesson.checkpoint_due and not self.checkpoint():
             return
-        delta = (lesson.ms - before) * (2 if self.speed.isChecked() else 1)
-        if lesson.last:
+        delta = (lesson.display_ms - before) * (2 if self.speed.isChecked() else 1)
+        if lesson.display_index == len(lesson.media.times) - 1:
             delta = max(delta, 900)
         now = time.monotonic()
         self.deadline = max(self.deadline + delta / 1000, now - .1)
@@ -474,13 +585,20 @@ class SessionWindow(QWidget):
         self.timer.stop()
 
     def toggle(self):
-        if self.lesson.prompt:
-            return
-        if self.playing:
+        if self.pending_seek is not None:
+            self.playing = not self.playing
+            self.play.setText("Pause" if self.playing else "Continue")
+        elif self.playing:
             self.pause()
             self.checkpoint()
             self.update_cue()
         else:
+            lesson = self.lesson
+            if lesson.prompt and lesson.preview is None:
+                # Replay the lead-in, then stop on the exact question frame.
+                self.playing = True
+                self.seek(lesson.index_at(lesson.display_ms - 2500))
+                return
             self.continue_round()
 
     def continue_round(self):
@@ -491,12 +609,23 @@ class SessionWindow(QWidget):
     def update_cue(self):
         lesson = self.lesson
         prompt = bool(lesson.prompt)
+        preview = lesson.preview is not None
+        self.play.setText("Pause" if self.playing else "Replay" if prompt and not preview else "Continue")
+        self.rails.setCurrentWidget(self.look if preview else self.side)
+        if preview:
+            self.video.locating = False
+            self.video.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.look_title.setText("Review the moment" if prompt else "Watching again")
+            at = stamp(lesson.media.times[lesson.anchor])
+            self.look_tip.setText(f"Your question is waiting at {at}." if prompt else
+                                  "Your points are saved. No need to count them again.")
+            self.return_button.setText("Back to question" if prompt else f"Back to counting at {at}")
+            return
         kind = lesson.prompt["kind"] if prompt else None
         asking = kind in QUESTIONS
         self.video.locating = kind == "ball"
         self.video.setCursor(Qt.CursorShape.CrossCursor if kind == "ball" else
                              Qt.CursorShape.ArrowCursor if prompt else Qt.CursorShape.PointingHandCursor)
-        self.speed.setVisible(not prompt)
         self.hit.setVisible(not prompt)
         self.hit.setEnabled(lesson.start <= lesson.ms)
         for widget in (self.count, self.drop, self.hand, self.ends, self.undo, self.feedback):
@@ -514,8 +643,6 @@ class SessionWindow(QWidget):
             self.side.style().unpolish(self.side)
             self.side.style().polish(self.side)
             self.side.update()
-        self.play.setText("Pause" if self.playing else "Continue")
-        self.play.setVisible(not prompt)
         self.add.setVisible(not prompt)
         self.add.setEnabled(lesson.start <= lesson.ms)
         self.minus.setEnabled(lesson.current["score"] > 0)
@@ -629,6 +756,8 @@ class SessionWindow(QWidget):
             entry, line = card()
             line.addWidget(single(f"Round {i + 1}", "name"))
             line.addWidget(single(stamp(answer["end"] - 1), "note"))
+            if not self.lesson.covered(answer["start"], answer["end"]):
+                line.addWidget(single("Partial", "kicker"))
             line.addStretch()
             score = QSpinBox()
             score.setRange(0, 100000)
@@ -669,7 +798,8 @@ class SessionWindow(QWidget):
         self.refresh_summary()
 
     def refresh_summary(self):
-        answers = [r for r in self.lesson.rounds if r["ending"] != "skip"]
+        rounds = [r for r in self.lesson.rounds if r["ending"] != "skip"]
+        answers = [r for r in rounds if self.lesson.covered(r["start"], r["end"])]
         if answers:
             self.result.setText(plural(len(answers), "round") + " counted")
             self.explain.setText("Change anything you missed, or save now. You won’t have to watch again.")
@@ -684,6 +814,8 @@ class SessionWindow(QWidget):
             self.result.setText("No clear rounds")
             self.submit.setText("Finish without examples")
             self.explain.setText("This recording will leave your list without teaching the referee.")
+        if len(answers) < len(rounds):
+            self.explain.setText("You skipped some footage. Totals marked Partial stay out of training.")
 
     def save(self):
         if not self.checkpoint():

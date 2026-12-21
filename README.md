@@ -199,7 +199,9 @@ MediaPipe runs a **pretrained pose network** on each camera. It estimates body l
 3. **Answer the occasional question** beside the video. If the ball stayed in play, choose **Still playing**. If the view isn’t clear, choose **Can’t tell**. You can pause to correct a count, undo an answer or skip an unclear round.
 4. **Save the rounds** at the end. You can adjust any round on the summary screen. Jonglage learns locally from eligible answers and removes the recording from the list. You won’t be asked to watch it again.
 
-**Face or groin hit?** Teaching can pause to ask you to distinguish a face hit from a header, or a groin hit from a thigh, knee or foot contact. If you spot one it missed, click **Face or groin hit** under the video. Marking a hit keeps the round going. If you haven’t counted the contact yet, the guide asks separately whether it earned a point.
+**Want another look?** Press **Space** to pause or continue. Use **←** and **→** to jump five seconds or drag the timeline to a specific moment. Your points and answers stay in place. At a question, **Space** replays the lead-in and pauses on the same frame. You can also look ahead and choose **Back to question**. If you skip part of a round, its total stays out of training.
+
+**Face or groin hit?** Teaching can pause to ask you to distinguish a face hit from a header, or a groin hit from a thigh, knee or foot contact. If you spot one it missed, click **Face or groin hit** below **+1 point**. Marking a hit keeps the round going. If you haven’t counted the contact yet, the guide asks separately whether it earned a point.
 
 **Save for later** keeps your place, including the current count. **Resume** continues there. Teaching prioritizes recordings with useful motion and tracking. It hides tracking-only files, duplicates, completed reviews and videos reserved for independent checks. Opening Teaching from Replay gives the selected video priority if it qualifies.
 

@@ -1,5 +1,6 @@
 """A whole recording, with a resumable count and an explicit end for each round."""
 from bisect import bisect_left
+from collections import OrderedDict
 from contextlib import ExitStack
 from copy import deepcopy
 import json
@@ -59,8 +60,9 @@ class Lesson:
         self.prompts = sorted(prompts, key=_due)
         self._frames = {c["ms"]: min(bisect_left(media.times, c["ms"]), len(media.times) - 1)
                         for c in prompts}
-        self._wanted = set(self._frames.values())
-        self._recent = {}
+        self._recent = OrderedDict()
+        self.preview = None
+        self.watched = []
         self.answers = []
         self.rounds = []
         self.current = _empty()
@@ -85,14 +87,25 @@ class Lesson:
             self.motion = data["motion"]
             self.answers = data["answers"]
             self._undo = data.get("undo", [])[-1:]
+            self.watched = data.get("watched", [])
 
     @property
     def ms(self):
         return self.media.times[self.index]
 
     @property
+    def anchor(self):
+        if self.prompt and not self.prompt.get("manual"):
+            return self._frames.get(self.prompt["ms"], self.index)
+        return self.index
+
+    @property
+    def display_index(self):
+        return self.anchor if self.preview is None else self.preview
+
+    @property
     def display_ms(self):
-        return self.prompt["ms"] if self.prompt and not self.prompt.get("manual") else self.ms
+        return self.media.times[self.display_index]
 
     @property
     def start(self):
@@ -119,24 +132,72 @@ class Lesson:
             version=1, source=self.media.source, clock=self.media.clock_hash,
             duration=self.media.duration, index=self.index, seen=self.seen, prompt=self.prompt,
             current=self.current, rounds=self.rounds, motion=self.motion, answers=self.answers,
-            done=self.done, undo=self._undo[-1:]))
+            done=self.done, undo=self._undo[-1:], watched=self.watched))
         self._saved_at = self.ms
 
+    def index_at(self, ms):
+        times = self.media.times
+        i = min(bisect_left(times, ms), len(times) - 1)
+        return i - 1 if i and ms - times[i-1] < times[i] - ms else i
+
+    def _visit(self):
+        # Half-open frame ranges. Watching a skipped section later closes
+        # its gap. A preview around a question never certifies new footage.
+        if not self.watched:
+            return  # Continuous playback until the first seek.
+        lo, hi = self.index, self.index + 1
+        i = bisect_left(self.watched, lo, key=lambda span: span[1])
+        j = i
+        while j < len(self.watched) and self.watched[j][0] <= hi:
+            lo, hi = min(lo, self.watched[j][0]), max(hi, self.watched[j][1])
+            j += 1
+        self.watched[i:j] = [[lo, hi]]
+
+    def covered(self, start, end):
+        first = bisect_left(self.media.times, start)
+        stop = bisect_left(self.media.times, end)
+        return not self.watched or any(lo <= first and stop <= hi for lo, hi in self.watched)
+
+    def _before_mark(self, target):
+        # Never insert a new round boundary ahead of an existing answer.
+        last = max(self.start - 1, self.current["taps"][-1] if self.current["taps"] else -1,
+                   self.answers[-1]["ms"] if self.answers else -1)
+        return self.media.times[target] <= last
+
+    def seek(self, target):
+        if self.done:
+            return
+        target = max(0, min(target, len(self.media.times) - 1))
+        self.preview = None
+        if target == self.anchor:
+            return
+        if self.prompt or (target < self.index and self._before_mark(target)):
+            self.preview = target
+            return
+        if not self.watched:
+            self.watched = [[0, self.index + 1]]
+        if abs(target - self.index) > 1:
+            self._prev = None  # A jump is not ball movement.
+        self.index = target
+        self._visit()
+
+    def cached(self, target):
+        return target in self._recent
+
+    def read_frame(self, target):
+        # Reopening an older WebM for a small step back can require decoding
+        # from the start. Cache only masked frames, bounded to ~64 MiB in RAM.
+        if target not in self._recent:
+            self._recent[target] = self.media.frame(target)
+            if len(self._recent) > 24:
+                self._recent.popitem(last=False)
+        self._recent.move_to_end(target)
+        return self._recent[target]
+
     def frame(self):
-        # A question may wait for a click before interrupting playback. Show
-        # the moment it refers to, not a later frame after the ball has gone.
-        if self.prompt:
-            target = (self.index if self.prompt.get("manual")
-                      else self._frames.get(self.prompt["ms"], self.index))
-            if target not in self._recent:
-                self._recent[target] = self.media.frame(target)
-            return self._recent[target]
-        image = self.media.frame(self.index)
-        if self.index in self._wanted:
-            self._recent[self.index] = image
-        for i in list(self._recent):
-            if self.ms - self.media.times[i] > 1600:
-                del self._recent[i]
+        image = self.read_frame(self.display_index)
+        if self.prompt or self.preview is not None:
+            return image
         # Keep a motion measurement, never a copy of the picture. Sampling in
         # presentation time keeps a change of playback speed out of the model.
         if not self.motion or self.ms >= self.motion[-1][0] + 190:
@@ -173,9 +234,13 @@ class Lesson:
                            counted=self._counted(context["ms"]) or self._counted(self.ms))
 
     def advance(self):
+        if self.preview is not None:
+            self.seek(self.preview + 1)
+            return
         if self.last or self.prompt or self.done:
             return
         self.index += 1
+        self._visit()
         for cue in self.prompts:
             due = _due(cue)
             if due > self.ms:
@@ -186,7 +251,8 @@ class Lesson:
             if due <= self.seen:
                 continue
             self.seen = due
-            if cue["ms"] < self.start or self.ms - due > 600:
+            if (cue["ms"] < self.start or self.ms - due > 600
+                    or not self.covered(cue["ms"], self.ms + 1)):
                 continue
             if cue["kind"] not in REACTIONS and (
                     (self.rounds and cue["ms"] <= self.start + 850)
@@ -302,14 +368,15 @@ class Lesson:
     def _window(self, row):
         start, end, kind = row["start"], row["end"], row["ending"]
         taps = row["taps"]
+        reviewed = kind != "skip" and self.covered(start, end)
         ends = [end - 1] if kind in ("floor", "hand", "other") else []
         events = [dict(ms=end - 1, kind=kind, player="")] if kind in ("floor", "hand") else []
         w = annotations.window(start, end, "guided", events, ends,
-                               total=row["score"], reviewed=kind != "skip")
+                               total=row["score"], reviewed=reviewed)
         # Browser video PTS, manually changed totals and stale camera tiles
         # never become training examples with precise contact times.
         if (self.video.timed and self.media.clock is not None and not row["edited"]
-                and kind != "skip" and len(set(taps)) == len(taps) == row["score"]
+                and reviewed and len(set(taps)) == len(taps) == row["score"]
                 and not set(taps).intersection(ends) and all(start <= t < end for t in taps)):
             # Use real frame timestamps without inventing identities for players.
             # Confirming a suggested end is a category label. The original
@@ -323,7 +390,7 @@ class Lesson:
                 mapped["events"] = [e for e in mapped["events"] if e["kind"] != "point"]
                 mapped["previewEvents"] = exact
                 w = mapped
-        return dict(w, pointTapsMs=taps, ending=kind, complete=kind not in ("finish", "skip"),
+        return dict(w, pointTapsMs=taps, ending=kind, complete=reviewed and kind != "finish",
                     skipped=kind == "skip", edited=row["edited"], prompted=row["suggested"])
 
     def seal(self):
