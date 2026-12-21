@@ -30,6 +30,11 @@ enum Event {
         #[serde(default)]
         score: u32,
         team: Option<bool>,
+        #[serde(rename = "tickVersion")]
+        tick_version: Option<u32>,
+        #[serde(default)]
+        paused: bool,
+        model: Option<String>,
     },
     Camera {
         camera: u32,
@@ -39,6 +44,8 @@ enum Event {
         epoch: u64,
         #[serde(default)]
         name: String,
+        #[serde(rename = "sourceOrder")]
+        source_order: Option<u32>,
     },
     Ball {
         camera: u32,
@@ -53,6 +60,15 @@ enum Event {
         value: Vec<Player>,
     },
     Decision(Decision),
+    Tick {
+        at: f64,
+        #[serde(default)]
+        shadow: Vec<Value>,
+    },
+    Remove {
+        camera: u32,
+        at: f64,
+    },
     Mode {
         at: f64,
         team: bool,
@@ -113,6 +129,9 @@ struct Take {
     score: u32,
     team: bool,
     zip: bool,
+    ticked: bool,
+    paused: bool,
+    personal: bool,
 }
 impl Take {
     fn identify(path: PathBuf) -> Result<Self> {
@@ -121,6 +140,9 @@ impl Take {
             version: 1,
             score,
             team,
+            tick_version,
+            paused,
+            model,
         }) = with_log(&path, |r| next_row(r, &mut Vec::new()))?
         else {
             return Err("Expected native version 1 tracking header".into());
@@ -134,6 +156,9 @@ impl Take {
             score,
             team: team.unwrap_or(true),
             zip,
+            ticked: tick_version == Some(1),
+            paused,
+            personal: model.is_some(),
         })
     }
 }
@@ -153,6 +178,10 @@ struct Replay {
     stop: Option<f64>,
     labels: Vec<Window>,
     manual: usize,
+    ticked: bool,
+    ticks: usize,
+    shadow: Vec<Value>,
+    mixed: bool,
 }
 
 impl Replay {
@@ -163,6 +192,7 @@ impl Replay {
             ..Self::default()
         };
         replay.game.score = take.score;
+        replay.game.paused = take.paused;
         replay.recorded.seed(take.start, take.score);
         replay.replayed.seed(take.start, take.score);
         replay
@@ -179,6 +209,7 @@ impl Replay {
     }
 
     fn play(&mut self, take: &Take) -> Result<()> {
+        self.ticked = take.ticked;
         self.game.team = take.team;
         self.parts.push((take.start - self.start).round() as i64);
         self.cameras.clear();
@@ -194,7 +225,9 @@ impl Replay {
             }
             Ok(())
         })?;
-        if let Some(labels) = Labels::read(&take.path)? {
+        if self.game.learning.trace.is_none()
+            && let Some(labels) = Labels::read(&take.path)?
+        {
             self.labels
                 .extend(labels.absolute(take.start, self.stop.unwrap_or(self.end))?);
         }
@@ -210,6 +243,7 @@ impl Replay {
                 height,
                 epoch,
                 name,
+                source_order,
             } => {
                 if width == 0 || height == 0 {
                     return Err("Invalid camera dimensions".into());
@@ -222,11 +256,12 @@ impl Replay {
                     name
                 };
                 let next = self.ids.len() as u32 + 1;
-                let id =
+                let id = source_order.filter(|_| self.ticked).unwrap_or_else(|| {
                     *self
                         .ids
                         .entry(key.clone())
-                        .or_insert(if key == "Laptop" { 0 } else { next });
+                        .or_insert(if key == "Laptop" { 0 } else { next })
+                });
                 // A reconnected camera may reuse its friendly name but
                 // restart the sender's epoch. Release its prior tracker so
                 // Game does not discard the new stream as out of order.
@@ -257,9 +292,26 @@ impl Replay {
                 );
             }
             Event::Mode { at, team } => {
+                self.mixed |= self.game.team != team;
                 self.before(at);
                 self.game.team = team;
             }
+            Event::Tick { at, shadow } if self.ticked => {
+                self.ticks += 1;
+                self.end = self.end.max(at);
+                self.advance(at);
+                if self.game.learning.trace.is_some() {
+                    self.shadow.extend(shadow);
+                }
+            }
+            Event::Remove { camera, at } if self.ticked => {
+                self.end = self.end.max(at);
+                if let Some((id, _)) = self.cameras.remove(&camera) {
+                    self.game.remove(id);
+                    self.epochs.remove(&id);
+                }
+            }
+            Event::Tick { .. } | Event::Remove { .. } => {}
             Event::Ball {
                 camera,
                 at,
@@ -347,10 +399,16 @@ impl Replay {
     fn input(&mut self, id: u32, at: f64, obs: Observation) {
         self.before(at);
         self.game.input(id, &obs);
-        self.advance(at);
+        if !self.ticked {
+            self.advance(at);
+        }
     }
 
     fn before(&mut self, at: f64) {
+        if self.ticked {
+            self.end = self.end.max(at);
+            return;
+        }
         // Honor timer wakes inside gaps. At equal timestamps, queued input
         // wins, consistent with the desktop pump.
         while let Some(deadline) = self.game.decision_due().filter(|d| *d < at) {
@@ -379,7 +437,9 @@ impl Replay {
     fn finish(mut self, totals: &mut Totals) -> Result<Value> {
         if let Some(stop) = self.stop {
             self.before(stop);
-            self.advance(stop);
+            if !self.ticked {
+                self.advance(stop);
+            }
         }
         // No lookahead past the final captured moment or the end of a
         // still-growing file. Keep unfinished rounds visible as partial.
@@ -395,6 +455,46 @@ impl Replay {
             labels::evaluate(&self.labels, &self.recorded, &self.replayed)?;
         Ok(differences)
     }
+}
+
+/// One full sequential replay per classifier. Stored automatic calls are used
+/// exclusively to verify baseline parity, never to generate input features.
+pub fn export(path: &Path, model: Option<&Path>) -> Result<()> {
+    let take = Take::identify(path.into())?;
+    let mut replay = Replay::new(&take);
+    replay.game.learning.experiment(model)?;
+    replay.play(&take)?;
+    if let Some(stop) = replay.stop
+        && !replay.ticked
+    {
+        replay.before(stop);
+        replay.advance(stop);
+    }
+    let recorded = &replay.recorded.decisions;
+    let calls = &replay.replayed.decisions;
+    let parity = replay.ticks > 0
+        && !take.personal
+        && recorded.len() == calls.len()
+        && recorded.iter().zip(calls).all(|(a, b)| {
+            a.kind == b.kind
+                && a.score == b.score
+                && a.views == b.views
+                && (a.time - b.time).abs() <= 0.001
+                && (a.at - b.at).abs() <= 0.001
+        });
+    let output: Vec<_> = calls.iter().map(|d| {
+        json!({"ms":d.time-take.start,"kind":d.kind,"delay":d.at-d.time,"manual":d.manual()})
+    }).collect();
+    serde_json::to_writer(
+        std::io::stdout().lock(),
+        &json!({
+            "version":1,"features":crate::learning::FEATURES,"start": take.start,
+            "duration":replay.stop.map(|at| at-take.start),"parity":parity,
+            "cleanTeam": take.team && !replay.mixed && replay.manual == 0 && !take.personal,
+            "candidates": replay.game.learning.trace,"calls":output, "shadow":replay.shadow
+        }),
+    )?;
+    Ok(())
 }
 
 fn audit(path: &Path) -> Result<Value> {

@@ -557,6 +557,13 @@ impl Default for Replay {
 }
 
 impl Replay {
+    pub fn review_video(&self) -> Option<&Path> {
+        self.recording.as_deref().filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+        })
+    }
+
     pub fn health(&self, now: f64) -> Option<serde_json::Value> {
         let c = self.live.get(&world::ID)?;
         let last = c.frames.back()?;
@@ -1291,6 +1298,16 @@ fn read_four(html: &str) -> Result<Vec<Clip>, String> {
 mod tests {
     use super::*;
     use std::io::{Cursor, Write};
+
+    #[test]
+    fn teaching_chooses_media_when_the_selected_replay_is_tracking_only() {
+        let mut replay = Replay::default();
+        assert!(replay.review_video().is_none());
+        replay.recording = Some("session.tracking.jsonl".into());
+        assert!(replay.review_video().is_none());
+        replay.recording = Some("session.zip".into());
+        assert_eq!(replay.review_video(), Some(Path::new("session.zip")));
+    }
 
     #[test]
     fn a_folded_fragment_cannot_float_but_one_supporting_leg_allows_a_deep_bend() {

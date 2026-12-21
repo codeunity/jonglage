@@ -355,10 +355,10 @@ mod tests {
             b"{\"type\":\"start\"}\n",
         )
         .unwrap();
-        let path = super::super::pack(&base, Some(&voiced)).unwrap();
+        let path = super::super::pack(&base, Some(&voiced), &[None; 20]).unwrap();
         let mut zip = zip::ZipArchive::new(File::open(&path).unwrap()).unwrap();
         let playback = dir.join("playback.mp4");
-        assert_eq!(zip.len(), 2);
+        assert_eq!(zip.len(), 3);
         std::io::copy(
             &mut zip.by_name("session.mp4").unwrap(),
             &mut File::create_new(&playback).unwrap(),

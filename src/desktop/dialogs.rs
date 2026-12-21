@@ -3,6 +3,7 @@ use super::*;
 impl Dashboard {
     pub(super) fn dialogs(&mut self, ctx: &egui::Context, now: f64) {
         let Some(dialog) = self.dialog else {
+            self.quick.error = None;
             return;
         };
         let (icon, title, width): (&str, &str, f32) = match dialog {
@@ -14,6 +15,8 @@ impl Dashboard {
             Dialog::History => ("history", "Rounds & decisions", 570.),
             Dialog::Audio => ("audio-lines", "Game sounds", 500.),
             Dialog::Replay => ("box", "Replay", 1380.),
+            Dialog::CheckScore => ("chart-no-axes-column", "Check score", 464.),
+            Dialog::Photos => ("video", "Laptop photos", 464.),
             Dialog::Camera(id) => (
                 "video",
                 self.board
@@ -66,6 +69,25 @@ impl Dashboard {
                     centered(header.right_center() - vec2(15., 0.), 34., 34.),
                     "close",
                 );
+            let sampling = self.board.samples.remaining.is_some();
+            if dialog == Dialog::Cameras || (replay && sampling) {
+                let center = header.right_center() - vec2(if replay { 638. } else { 124. }, 0.);
+                if Control::new(if sampling { "Stop photos" } else { "Laptop photos" })
+                    .size(14.)
+                    .selected(sampling)
+                    .tip(if sampling { "Stop saving laptop photos" } else { "Teach ball detection with optional photos" })
+                    .draw(ui, &self.assets, centered(center, if replay { 100. } else { 150. }, 34.), "camera-photos")
+                {
+                    if sampling {
+                        self.worker.live.lock().unwrap().set_sampling(false);
+                    } else {
+                        self.open_photos();
+                    }
+                }
+            }
+            if replay {
+                self.teaching_button(ui, centered(header.right_center() - vec2(520., 0.), 122., 36.));
+            }
             if replay && Control::new("Calibrate room")
                 .size(14.)
                 .icon("box")
@@ -88,6 +110,14 @@ impl Dashboard {
                 self.settings.auto_tracking = !self.settings.auto_tracking;
             }
             ui.add_space(5.);
+            let mut height = height;
+            if matches!(dialog, Dialog::Photos | Dialog::CheckScore | Dialog::Replay)
+                && let Some(message) = &self.quick.error
+            {
+                let before = ui.cursor().top();
+                ui.colored_label(WARM, message);
+                height -= ui.cursor().top() - before;
+            }
             if dialog == Dialog::Cameras {
                 let (r, _) =
                     ui.allocate_exact_size(vec2(width, height.min(630.)), egui::Sense::hover());
@@ -103,6 +133,8 @@ impl Dashboard {
                     .auto_shrink([false, true])
                     .show(ui, |ui| match dialog {
                         Dialog::Room => self.room_setup(ui, now),
+                        Dialog::CheckScore => self.score_check(ui),
+                        Dialog::Photos => self.photos(ui, now),
                         Dialog::Recording => self.record_session(ui, now),
                         Dialog::Pair => self.pair(ui, ctx, now),
                         Dialog::Audio => self.audio(ui, now),
@@ -331,8 +363,12 @@ impl Dashboard {
                 "Space pauses or resumes. M toggles sound. F11 switches fullscreen on or off. Select a camera for timing details.",
             ),
             (
-                "Review a session",
-                "Replay keeps the last 30 seconds. Auto-save tracking is on by default and saves sessions locally without video. Turn it off in Replay. Drag a ZIP or tracking log onto the app to play it.",
+                "Teach from a video",
+                "With everyone’s permission, record a Team session. After you stop, open Teaching and choose a video. Follow the prompts as it plays.",
+            ),
+            (
+                "Replay tracking",
+                "Replay keeps the last 30 seconds. Auto-save tracking saves local logs without video. Turn it off in Replay. Drag a ZIP or tracking log onto the app to play it.",
             ),
         ] {
             ui.label(egui::RichText::new(title).font(bold(17.)).color(WHITE));
@@ -344,6 +380,7 @@ impl Dashboard {
             let s = self.worker.live.lock().unwrap();
             (s.game.history.clone(), s.log.clone())
         };
+        ui.weak(format!("Live referee · {}", self.worker.model));
         ui.label("Completed rounds, newest first");
         if history.is_empty() {
             ui.weak("No completed rounds yet.");
@@ -446,6 +483,10 @@ impl Dashboard {
             stats.insert(3, ("On phone", ms(t.before_send)));
             stats.insert(4, ("Estimated transit", ms(t.transit)));
             stats.insert(5, ("Control RTT", ms(t.rtt)));
+            stats.push((
+                "Preview age",
+                ms(t.preview.map(|p| (now - p.captured_at).max(0.))),
+            ));
         }
         let width = (ui.available_width() - ui.spacing().item_spacing.x * 2.) / 3.;
         for row in stats.chunks(3) {

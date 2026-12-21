@@ -32,12 +32,20 @@ const GAP: usize = 8;
 const LABEL: usize = 25;
 const TICK: Duration = Duration::from_millis(1000 / FPS as u64);
 
+/// Group recordings and optional samples from the same running app. A new
+/// file (including a tracking rotation) is not a new validation session.
+pub fn session_start(at: f64) -> u64 {
+    static START: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *START.get_or_init(|| at as u64)
+}
+
 #[derive(Clone)]
 struct Image {
     width: usize,
     height: usize,
     data: Arc<Vec<u8>>,
     received: Instant,
+    captured_at: Option<f64>,
 }
 
 #[derive(Clone, Default)]
@@ -60,11 +68,48 @@ struct Scene {
 
 type Shared = Arc<Mutex<Scene>>;
 type Outcome = Result<PathBuf, String>;
+
+/// State immediately before the first logged input.
+#[derive(Default)]
+pub struct Start {
+    pub at: f64,
+    pub score: u32,
+    pub team: bool,
+    pub paused: bool,
+    pub model: Option<String>,
+    pub shadow: Option<String>,
+}
+impl Start {
+    pub fn from_game(at: f64, game: &crate::game::Game) -> Self {
+        Self {
+            at,
+            score: game.score,
+            team: game.team,
+            paused: game.paused,
+            model: game.learning.active_id(),
+            shadow: game.learning.shadow_id(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct PreviewTiming {
+    pub epoch: u64,
+    pub captured_at: f64,
+    pub ready_at: f64,
+}
+
+pub struct Arrival {
+    pub received_at: f64,
+    pub preview: Option<PreviewTiming>,
+}
+
 enum Event {
-    Input(f64, u32, String, Observation, Option<Arc<Lens>>, f64),
+    Input(f64, u32, String, Observation, Option<Arc<Lens>>, Arrival),
+    Tick(f64, Vec<serde_json::Value>),
     Call(f64, Call),
     Mode(f64, bool),
-    Remove(u32),
+    Remove(f64, u32),
 }
 
 pub struct Recording {
@@ -75,17 +120,17 @@ pub struct Recording {
 }
 
 impl Recording {
-    pub fn tracking(now: f64, team: bool, score: u32) -> Self {
-        Self::tracking_in(identity::home().join("recordings"), now, team, score)
+    pub fn tracking(initial: Start) -> Self {
+        Self::tracking_in(identity::home().join("recordings"), initial)
     }
 
-    fn tracking_in(dir: PathBuf, now: f64, team: bool, score: u32) -> Self {
+    fn tracking_in(dir: PathBuf, initial: Start) -> Self {
         let start = Instant::now();
-        Self::spawn(score, false, move |shared, rx| {
+        Self::spawn(initial.score, false, move |shared, rx| {
             // This path starts from an observation, so even creating the
             // directory and reserving the file belong on the writer thread.
-            let result = new_tracking_file(&dir, now).and_then(|(path, log)| {
-                write_log(log, rx, start, now, team, score)?;
+            let result = new_tracking_file(&dir, initial.at).and_then(|(path, log)| {
+                write_log(log, rx, start, initial)?;
                 Ok(path)
             });
             let mut state = shared.lock().unwrap();
@@ -101,23 +146,17 @@ impl Recording {
         })
     }
 
-    pub fn start(now: f64, team: bool, score: u32, mic: Option<String>) -> Result<Self, String> {
-        Self::start_in(identity::home().join("recordings"), now, team, score, mic)
+    pub fn start(initial: Start, mic: Option<String>) -> Result<Self, String> {
+        Self::start_in(identity::home().join("recordings"), initial, mic)
     }
 
-    fn start_in(
-        dir: PathBuf,
-        now: f64,
-        team: bool,
-        score: u32,
-        mic: Option<String>,
-    ) -> Result<Self, String> {
+    fn start_in(dir: PathBuf, initial: Start, mic: Option<String>) -> Result<Self, String> {
         let start = Instant::now();
-        let base = dir.join(format!("jonglage-{:.0}", now));
+        let base = dir.join(format!("jonglage-{:.0}", initial.at));
         fs::create_dir_all(&dir).map_err(|e| format!("Cannot create {}. {e}", dir.display()))?;
         let log = File::create_new(base.with_extension("tracking.jsonl"))
             .map_err(|e| format!("Cannot create the tracking log in {}. {e}", dir.display()))?;
-        Ok(Self::spawn(score, true, move |shared, rx| {
+        Ok(Self::spawn(initial.score, true, move |shared, rx| {
             let audio = mic.map(|name| {
                 let state = shared.clone();
                 let stem = base.clone();
@@ -144,7 +183,7 @@ impl Recording {
                 }
                 result
             });
-            let log_result = write_log(log, rx, start, now, team, score);
+            let log_result = write_log(log, rx, start, initial);
             if let Err(e) = &log_result {
                 shared.lock().unwrap().error = Some(format!("Tracking log failed. {e}"));
             }
@@ -163,7 +202,7 @@ impl Recording {
                 .unwrap()
                 .error
                 .clone()
-                .or_else(|| video_result.err());
+                .or_else(|| video_result.as_ref().err().cloned());
             let save = || {
                 if let Some(message) = issue {
                     return Err(message);
@@ -179,7 +218,8 @@ impl Recording {
                             None
                         }
                     });
-                let path = pack(&base, voiced.as_deref()).map_err(|e| e.to_string())?;
+                let path =
+                    pack(&base, voiced.as_deref(), &video_result?).map_err(|e| e.to_string())?;
                 if voiced.is_some()
                     && let Some(track) = track
                 {
@@ -206,8 +246,7 @@ impl Recording {
             score,
             ..Scene::default()
         }));
-        // At four cameras and 30 frames + 10 pose scans per second this
-        // covers over ten seconds of disk stalls. No pixel payloads here.
+        // Bounded queue for observations and referee ticks. No pixels.
         let (tx, rx) = mpsc::sync_channel(2048);
         let shared = scene.clone();
         Self {
@@ -227,7 +266,17 @@ impl Recording {
 
     #[cfg(test)]
     pub fn observe(&self, now: f64, id: u32, name: &str, obs: &Observation) {
-        self.observation(now, id, name, obs, None, now);
+        self.observation(
+            now,
+            id,
+            name,
+            obs,
+            None,
+            Arrival {
+                received_at: now,
+                preview: None,
+            },
+        );
     }
 
     pub fn observation(
@@ -237,7 +286,7 @@ impl Recording {
         name: &str,
         obs: &Observation,
         lens: Option<Arc<Lens>>,
-        received: f64,
+        arrival: Arrival,
     ) {
         if !matches!(obs, Observation::Frame { .. } | Observation::Pose { .. }) {
             return;
@@ -258,11 +307,18 @@ impl Recording {
             name.to_owned(),
             obs.clone(),
             lens,
-            received,
+            arrival,
         ));
     }
 
-    pub fn preview(&self, id: u32, width: usize, height: usize, data: Arc<Vec<u8>>) {
+    pub fn preview(
+        &self,
+        id: u32,
+        width: usize,
+        height: usize,
+        data: Arc<Vec<u8>>,
+        captured_at: Option<f64>,
+    ) {
         if !self.video
             || width == 0
             || height == 0
@@ -270,25 +326,31 @@ impl Recording {
         {
             return;
         }
+        let image = Image {
+            width,
+            height,
+            data,
+            received: Instant::now(),
+            captured_at,
+        };
         self.scene
             .lock()
             .unwrap()
             .tiles
             .entry(id)
             .or_default()
-            .image = Some(Image {
-            width,
-            height,
-            data,
-            received: Instant::now(),
-        });
+            .image = Some(image);
     }
 
-    pub fn remove(&self, id: u32) {
+    pub fn tick(&self, now: f64, shadow: Vec<serde_json::Value>) {
+        self.send(Event::Tick(now, shadow));
+    }
+
+    pub fn remove(&self, now: f64, id: u32) {
         if self.video {
             self.scene.lock().unwrap().tiles.remove(&id);
         }
-        self.send(Event::Remove(id));
+        self.send(Event::Remove(now, id));
     }
 
     pub fn call(&self, now: f64, call: &Call) {
@@ -378,10 +440,16 @@ fn write_log(
     file: File,
     rx: mpsc::Receiver<Event>,
     start: Instant,
-    now: f64,
-    team: bool,
-    score: u32,
+    initial: Start,
 ) -> io::Result<()> {
+    let Start {
+        at: now,
+        score,
+        team,
+        paused,
+        model,
+        shadow,
+    } = initial;
     let mut out = BufWriter::with_capacity(256 * 1024, file);
     let mut cameras = BTreeMap::new();
     let mut next = 0;
@@ -390,17 +458,31 @@ fn write_log(
     let phase = if score == 0 { "waiting" } else { "live" };
     line(
         &mut out,
-        json!({"type":"start","at":now,"version":1,"score":score,"team":team,"phase":phase,"source":"Jonglage desktop"}),
+        json!({"type":"start","at":now,"sessionStartAt":session_start(now),"version":1,"tickVersion":1,"appVersion":env!("CARGO_PKG_VERSION"),
+               "model":model,"shadowModel":shadow,"paused":paused,"score":score,"team":team,"phase":phase,"source":"Jonglage desktop"}),
     )?;
     out.flush()?;
     for event in rx {
         let at = match &event {
-            Event::Input(at, ..) | Event::Call(at, ..) | Event::Mode(at, ..) => *at,
-            Event::Remove(_) => last,
+            Event::Input(at, ..)
+            | Event::Call(at, ..)
+            | Event::Mode(at, ..)
+            | Event::Tick(at, ..)
+            | Event::Remove(at, _) => *at,
         };
         last = last.max(at);
         match event {
-            Event::Input(_, id, name, obs, lens, received_at) => {
+            Event::Input(
+                _,
+                id,
+                name,
+                obs,
+                lens,
+                Arrival {
+                    received_at,
+                    preview,
+                },
+            ) => {
                 let stamp = match &obs {
                     Observation::Frame { stamp, .. } | Observation::Pose { stamp, .. } => stamp,
                     _ => continue,
@@ -450,10 +532,14 @@ fn write_log(
                             && at - c.reported >= 1000.
                         {
                             c.reported = at;
+                            let preview = preview.filter(|p| p.epoch == epoch);
                             line(
                                 &mut out,
                                 json!({"type":"cameraStatus","at":at,"camera":camera,"time":at,"state":"live",
                                 "frameAgeMs":(at-time).max(0.),"poseAgeMs":c.pose.map(|p|(at-p).max(0.)),
+                                "previewCapturedAt":preview.map(|p|p.captured_at),
+                                "previewReadyAt":preview.map(|p|p.ready_at),
+                                "previewAgeMs":preview.map(|p|(at-p.captured_at).max(0.)),
                                 "fps":stats.fps,"poseFps":stats.pose_fps,"poseMs":stats.pose_ms,
                                 "frameMs":stats.frame_ms, "sendAgeMs":stats.send_age_ms, "captureTimeAvailable":stats.capture_time_available}),
                             )?;
@@ -502,8 +588,20 @@ fn write_log(
                 )?;
             }
             Event::Mode(_, team) => line(&mut out, json!({"type":"mode","at":at,"team":team}))?,
-            Event::Remove(id) => {
-                cameras.remove(&id);
+            Event::Tick(_, shadow) => {
+                let mut tick = json!({"type":"tick","at":at});
+                if !shadow.is_empty() {
+                    tick["shadow"] = serde_json::Value::Array(shadow);
+                }
+                line(&mut out, tick)?;
+            }
+            Event::Remove(_, id) => {
+                if let Some(camera) = cameras.remove(&id) {
+                    line(
+                        &mut out,
+                        json!({"type":"remove","camera":camera.number,"at":at}),
+                    )?;
+                }
             }
         }
         if at - last_flush >= 1000. {
@@ -521,7 +619,7 @@ fn write_log(
 
 // Stage the archive beside the originals. Publish it only after the central
 // directory has reached disk. On failure keep both independent files.
-fn pack(base: &Path, voiced: Option<&Path>) -> io::Result<PathBuf> {
+fn pack(base: &Path, voiced: Option<&Path>, laptop: &[Option<f64>]) -> io::Result<PathBuf> {
     let partial = base.with_extension("zip.part");
     let archive = base.with_extension("zip");
     let mut zip = ZipWriter::new(File::create_new(&partial)?);
@@ -545,6 +643,11 @@ fn pack(base: &Path, voiced: Option<&Path>) -> io::Result<PathBuf> {
             return Err(io::Error::other("Incomplete recording archive"));
         }
     }
+    zip.start_file(
+        "laptop-frames.json",
+        SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
+    )?;
+    serde_json::to_writer(&mut zip, laptop)?;
     zip.finish()?.sync_all()?;
     if archive.try_exists()? {
         return Err(io::Error::other(
@@ -568,7 +671,7 @@ fn ffmpeg() -> Command {
     cmd
 }
 
-fn encode(path: &Path, scene: &Shared, start: Instant) -> Result<(), String> {
+fn encode(path: &Path, scene: &Shared, start: Instant) -> Result<Vec<Option<f64>>, String> {
     let fonts = eframe::egui::FontDefinitions::default();
     let font =
         FontArc::try_from_vec(fonts.font_data["Hack"].font.to_vec()).map_err(|e| e.to_string())?;
@@ -614,6 +717,7 @@ fn encode(path: &Path, scene: &Shared, start: Instant) -> Result<(), String> {
     let mut pipe = child.stdin.take().unwrap();
     let mut pixels = vec![0u8; WIDTH * HEIGHT * 4];
     let mut next = start;
+    let mut laptop = Vec::new();
     let written = loop {
         let frame = scene.lock().unwrap().clone();
         if next != start && frame.stop.is_some_and(|stop| next >= stop) {
@@ -623,6 +727,16 @@ fn encode(path: &Path, scene: &Shared, start: Instant) -> Result<(), String> {
             thread::sleep(delay);
             continue;
         }
+        // A mosaic may repeat old tiles, or run behind its nominal 20 Hz
+        // clock. Preserve the actual tracker timestamp for every laptop tile.
+        laptop.push(
+            frame
+                .tiles
+                .get(&0)
+                .and_then(|tile| tile.image.as_ref())
+                .filter(|img| img.received.elapsed() < Duration::from_millis(1500))
+                .and_then(|img| img.captured_at),
+        );
         draw(&mut pixels, &font, &frame, next.duration_since(start));
         if let Err(e) = pipe.write_all(&pixels) {
             break Err(format!("FFmpeg stopped accepting frames. {e}"));
@@ -637,7 +751,7 @@ fn encode(path: &Path, scene: &Shared, start: Instant) -> Result<(), String> {
             "FFmpeg failed ({status}). Check free disk space and the libx264 encoder."
         ));
     }
-    Ok(())
+    Ok(laptop)
 }
 fn text(
     pixels: &mut [u8],
@@ -810,7 +924,17 @@ mod tests {
     fn tracking_drains_replayable_rows_without_video_or_overwriting_a_take() {
         let root = scratch("tracking");
         let dir = root.join("recordings");
-        let rec = Recording::tracking_in(dir.clone(), 1000., true, 4);
+        let rec = Recording::tracking_in(
+            dir.clone(),
+            Start {
+                at: 1000.,
+                team: true,
+                score: 4,
+                paused: false,
+                model: Some("example".into()),
+                shadow: None,
+            },
+        );
         let stamp = Stamp {
             width: 480,
             height: 270,
@@ -845,9 +969,11 @@ mod tests {
         );
         // Even a mistakenly forwarded preview must never be retained.
         let pixels = Arc::new(vec![100; 4]);
-        rec.preview(8, 1, 1, pixels.clone());
+        rec.preview(8, 1, 1, pixels.clone(), None);
         assert_eq!(Arc::strong_count(&pixels), 1);
         assert!(rec.scene.lock().unwrap().tiles.is_empty());
+        rec.tick(1030.2, Vec::new());
+        rec.tick(1040., vec![json!({"candidate":"example"})]);
         rec.call(
             1040.,
             &Call {
@@ -860,6 +986,7 @@ mod tests {
             },
         );
         rec.mode(1045., false);
+        rec.remove(1046., 8);
         let path = rec.stop().join().unwrap().unwrap();
         assert_eq!(path, dir.join("auto-1000.tracking.jsonl"));
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
@@ -873,10 +1000,15 @@ mod tests {
                 .map(|r| r["type"].as_str().unwrap())
                 .collect::<Vec<_>>(),
             [
-                "start", "camera", "ball", "pose", "decision", "roundEnd", "score", "mode", "stop"
+                "start", "camera", "ball", "pose", "tick", "tick", "decision", "roundEnd", "score",
+                "mode", "remove", "stop"
             ]
         );
         assert_eq!(rows[0]["version"], 1);
+        assert_eq!(rows[0]["tickVersion"], 1);
+        assert_eq!(rows[0]["appVersion"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(rows[0]["model"], "example");
+        assert_eq!(rows[0]["paused"], false);
         assert_eq!(rows[0]["score"], 4);
         assert_eq!(rows[0]["team"], true);
         assert_eq!(rows[1]["name"], "Stand");
@@ -884,16 +1016,25 @@ mod tests {
         assert_eq!(rows[2]["receivedAt"], 1020.);
         assert_eq!(rows[2]["time"], 1011.);
         assert_eq!(rows[2]["value"]["hitTime"], 1005.);
-        assert_eq!(rows[5]["kind"], "floor");
-        assert_eq!(rows[6]["score"], 0);
-        assert!(rows[8]["at"].as_f64().unwrap() >= 1045.);
+        assert_eq!(rows[4], json!({"type":"tick","at":1030.2}));
+        assert_eq!(rows[5]["shadow"][0]["candidate"], "example");
+        assert_eq!(rows[7]["kind"], "floor");
+        assert_eq!(rows[8]["score"], 0);
+        assert_eq!(rows[10], json!({"type":"remove","at":1046.0,"camera":0}));
+        assert!(rows[11]["at"].as_f64().unwrap() >= 1046.);
         crate::game::analyze(&path).unwrap();
 
-        let other = Recording::tracking_in(dir.clone(), 1000., false, 0)
-            .stop()
-            .join()
-            .unwrap()
-            .unwrap();
+        let other = Recording::tracking_in(
+            dir.clone(),
+            Start {
+                at: 1000.,
+                ..Start::default()
+            },
+        )
+        .stop()
+        .join()
+        .unwrap()
+        .unwrap();
         assert_ne!(other, path);
         assert_eq!(fs::read_to_string(&path).unwrap(), data);
         fs::remove_file(other).unwrap();
@@ -903,11 +1044,132 @@ mod tests {
     }
 
     #[test]
+    fn camera_stamp_and_referee_tick_round_trip_with_fractional_milliseconds() {
+        let dir = scratch("clock-precision");
+        let start = 1_797_851_575_001.125_f64;
+        let rec = Recording::tracking_in(
+            dir.clone(),
+            Start {
+                at: start,
+                ..Start::default()
+            },
+        );
+        for i in 1..=64 {
+            let time = start + i as f64 * 1000. / 30.;
+            let obs = Observation::Frame {
+                stamp: Stamp {
+                    captured_at: time,
+                    width: 480,
+                    height: 270,
+                    epoch: 1,
+                },
+                result: None,
+                stats: None,
+            };
+            rec.observe(time + 0.125, 0, "Laptop", &obs);
+            rec.tick(time + 0.375, Vec::new());
+        }
+        let path = rec.stop().join().unwrap().unwrap();
+        let data = fs::read_to_string(&path).unwrap();
+        let mut rows = data
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap());
+        assert_eq!(rows.next().unwrap()["at"].as_f64(), Some(start));
+        assert_eq!(rows.next().unwrap()["sourceOrder"], 0);
+        for i in 1..=64 {
+            let time = start + i as f64 * 1000. / 30.;
+            let input = rows.next().unwrap();
+            assert_eq!(input["time"].as_f64(), Some(time));
+            assert_eq!(input["receivedAt"].as_f64(), Some(time + 0.125));
+            let tick = rows.next().unwrap();
+            assert_eq!(tick["type"], "tick");
+            assert_eq!(tick["at"].as_f64(), Some(time + 0.375));
+        }
+        assert_eq!(rows.next().unwrap()["type"], "stop");
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn preview_timing_identifies_stale_phone_previews_without_retaining_images() {
+        let dir = scratch("preview-age");
+        let rec = Recording::tracking_in(
+            dir.clone(),
+            Start {
+                at: 1000.,
+                paused: true,
+                ..Start::default()
+            },
+        );
+        for epoch in [1, 2] {
+            let now = 1100. + epoch as f64 * 5.;
+            let obs = Observation::Frame {
+                stamp: Stamp {
+                    captured_at: now - 8.,
+                    width: 640,
+                    height: 360,
+                    epoch,
+                },
+                result: None,
+                stats: Some(crate::packets::Stats {
+                    wasm: true,
+                    frame_ms: 2.,
+                    readback_ms: None,
+                    pose_ms: 40.,
+                    fps: 30.,
+                    pose_fps: 8.,
+                    send_age_ms: Some(3.),
+                    capture_time_available: Some(true),
+                }),
+            };
+            let preview = PreviewTiming {
+                epoch: 1,
+                captured_at: 1025.,
+                ready_at: 1080.,
+            };
+            rec.observation(
+                now,
+                7,
+                "Phone",
+                &obs,
+                None,
+                Arrival {
+                    received_at: now - 2.,
+                    preview: Some(preview),
+                },
+            );
+        }
+        let path = rec.stop().join().unwrap().unwrap();
+        let data = fs::read_to_string(&path).unwrap();
+        let mut rows = data
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap());
+        let first = rows.next().unwrap();
+        assert_eq!(first["paused"], true);
+        assert!(first["model"].is_null());
+        let status: Vec<_> = rows.filter(|r| r["type"] == "cameraStatus").collect();
+        assert_eq!(status.len(), 2);
+        assert_eq!(status[0]["previewAgeMs"], 80.);
+        assert_eq!(status[0]["previewReadyAt"], 1080.);
+        assert_eq!(status[0]["frameAgeMs"], 8.);
+        assert!(status[1]["previewCapturedAt"].is_null());
+        assert!(status[1]["previewAgeMs"].is_null());
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn tracking_reports_a_worker_creation_error_both_live_and_on_stop() {
         let dir = scratch("tracking-error");
         let blocked = dir.join("recordings");
         fs::write(&blocked, b"preserve").unwrap();
-        let rec = Recording::tracking_in(blocked.clone(), 1000., false, 0);
+        let rec = Recording::tracking_in(
+            blocked.clone(),
+            Start {
+                at: 1000.,
+                ..Start::default()
+            },
+        );
         let deadline = Instant::now() + Duration::from_secs(3);
         while rec.error().is_none() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
@@ -931,7 +1193,7 @@ mod tests {
         fs::write(&log, b"saved log").unwrap();
         fs::write(&movie, b"saved movie").unwrap();
         fs::write(&partial, b"prior take").unwrap();
-        assert!(pack(&base, None).is_err());
+        assert!(pack(&base, None, &[]).is_err());
         assert_eq!(fs::read(&log).unwrap(), b"saved log");
         assert_eq!(fs::read(&movie).unwrap(), b"saved movie");
         assert_eq!(fs::read(&partial).unwrap(), b"prior take");
@@ -947,9 +1209,18 @@ mod tests {
             return;
         }
         let dir = scratch("movie");
-        let rec = Recording::start_in(dir.clone(), 1000., false, 1, None).unwrap();
+        let rec = Recording::start_in(
+            dir.clone(),
+            Start {
+                at: 1000.,
+                score: 1,
+                ..Start::default()
+            },
+            None,
+        )
+        .unwrap();
         let pixels = Arc::new(vec![100; 48 * 27 * 4]);
-        for id in 8..12 {
+        for id in 0..4 {
             let name = format!("Camera {id}");
             let stamp = Stamp {
                 width: 480,
@@ -984,7 +1255,7 @@ mod tests {
                     players: vec![],
                 },
             );
-            rec.preview(id, 48, 27, pixels.clone());
+            rec.preview(id, 48, 27, pixels.clone(), Some(1011.));
         }
         let call = Call {
             time: 1035.,
@@ -999,7 +1270,10 @@ mod tests {
         thread::sleep(Duration::from_millis(115));
         let path = rec.stop().join().unwrap().unwrap();
         let mut zip = ZipArchive::new(File::open(&path).unwrap()).unwrap();
-        assert_eq!(zip.len(), 2);
+        assert_eq!(zip.len(), 3);
+        let stamps: Vec<Option<f64>> =
+            serde_json::from_reader(zip.by_name("laptop-frames.json").unwrap()).unwrap();
+        assert!(stamps.contains(&Some(1011.)));
         let mut text = String::new();
         zip.by_name("jonglage-1000.tracking.jsonl")
             .unwrap()

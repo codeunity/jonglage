@@ -721,8 +721,12 @@ struct Pending {
 }
 #[derive(Default)]
 pub struct Game {
+    pub learning: crate::learning::Learning,
     pub score: u32,
     pub history: Vec<u32>,
+    pub teachable: Option<crate::quick::Round>,
+    alternatives: [u32; crate::quick::VARIANTS.len()],
+    manual: bool,
     pub team: bool,
     pub paused: bool,
     pub can_undo: bool,
@@ -740,6 +744,11 @@ pub struct Game {
 }
 
 impl Game {
+    pub fn switch_team(&mut self, team: bool) {
+        self.manual |= self.team != team && self.score != 0;
+        self.team = team;
+    }
+
     pub fn remove(&mut self, id: u32) {
         self.views.remove(&id);
         self.last.remove(&id);
@@ -769,9 +778,17 @@ impl Game {
     }
     pub fn reset(&mut self, t: f64, reason: &'static str, views: usize) {
         if self.score > 0 {
+            self.teachable = (self.team && !self.manual && self.learning.active_id().is_none())
+                .then_some(crate::quick::Round {
+                    id: t.round() as u64,
+                    score: self.score,
+                    alternatives: self.alternatives,
+                });
             self.history.push(self.score);
             self.can_undo = true;
         }
+        self.alternatives.fill(0);
+        self.manual = false;
         self.call(
             t,
             reason,
@@ -801,6 +818,8 @@ impl Game {
     }
     pub fn undo(&mut self, t: f64) {
         if self.can_undo && self.score == 0 {
+            self.teachable = None;
+            self.manual = true;
             self.can_undo = false;
             self.clear(t);
             self.score = self.history.pop().unwrap_or_default();
@@ -821,6 +840,10 @@ impl Game {
     pub fn adjust(&mut self, t: f64, amount: i32) {
         let opening = self.score == 0;
         self.score = self.score.saturating_add_signed(amount);
+        self.manual = self.score != 0;
+        if self.score == 0 {
+            self.alternatives.fill(0);
+        }
         if opening && self.score > 0 && !self.paused {
             // A manually entered first point starts the same loss clock.
             // Anchor it here even if the first camera connects much later.
@@ -957,7 +980,7 @@ impl Game {
         }
     }
 
-    fn decide(&mut self, group: Pending) {
+    fn decide(&mut self, group: Pending, now: f64) {
         let t = group.time;
         let n = group.votes.len();
         if self.last_time.is_some_and(|last| t <= last + MERGE) {
@@ -1256,19 +1279,97 @@ impl Game {
         // that projection only with measured travel and corroboration.
         // Two direct same-player votes (weight 4) require a second angle
         // showing the pass, even if three cameras saw the new contact.
-        let measured_pass = pass_width >= 9.
-            && (tracked_passes >= 2
-                || (same < 4. && (n >= 3 || changed >= 1.))
-                || (pass_width >= 14. && wide >= 2));
+        let measured = |width: f64| {
+            pass_width >= width
+                && (tracked_passes >= 2
+                    || (same < 4. && (n >= 3 || changed >= 1.))
+                    || (pass_width >= 14. && wide >= 2))
+        };
+        let measured_pass = measured(9.);
         // Conversely, a single weak change of player ID is inconclusive
         // if at least three cameras saw both turns in the same small area.
         let compact = stable_views >= 3 && longest < 4. && same == 0. && changed == 1.;
-        let unresolved = self.team
-            && self.score > 0
-            && self.last_time.is_some()
-            && (compact || (changed <= same && !measured_pass));
+        let eligible = self.team && self.score > 0 && self.last_time.is_some();
+        // Compare four ways of judging these same candidate passes. Keep
+        // only totals in memory. A user's answer never changes live calls.
+        if self.team && !self.manual {
+            for (counter, (margin, width)) in
+                self.alternatives.iter_mut().zip(crate::quick::VARIANTS)
+            {
+                if !eligible || (!compact && (changed > same + margin || measured(width))) {
+                    *counter += 1;
+                }
+            }
+        }
+        let mut unresolved = eligible && (compact || (changed <= same && !measured_pass));
+        let mut personalized = false;
+        if eligible && self.learning.enabled() {
+            let started = std::time::Instant::now();
+            let flag = |x: bool| f64::from(u8::from(x));
+            let mut x = [0.; crate::learning::N];
+            // Only observations already consumed at the live decision boundary.
+            x[..24].copy_from_slice(&[
+                n as f64,
+                same,
+                changed,
+                flag(clear_repeat),
+                pass_width,
+                tracked_passes as f64,
+                stable_views as f64,
+                longest,
+                wide as f64,
+                flag(beyond_reach),
+                flag(passed_in_depth),
+                flag(reliable),
+                flag(compact),
+                flag(kick),
+                flag(header.is_some()),
+                best.map_or(0., |c| c.distance),
+                flag(best.is_none()),
+                best.map_or(0., |c| (c.pose_time - t).abs()),
+                t - self.last_time.unwrap_or(t),
+                arcs.iter().map(|a| a.fall).fold(0., f64::max),
+                arcs.iter().map(|a| a.rise).fold(0., f64::max),
+                arcs.iter().map(|a| a.steps).max().unwrap_or(0) as f64,
+                flag(measured_pass),
+                flag(best.is_some_and(|c| c.part == "hand")),
+            ]);
+            // Short measured trajectory, in ball radii. No replay interpolation.
+            for (pair, offset) in x[24..]
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip([-180., -90., 90., 180.])
+            {
+                let mut count = 0.;
+                for id in group.votes.keys() {
+                    if let Some(p) = points.get(id)
+                        && let Some(q) = self.views[id].point(p.t + offset, 55.)
+                        && p.r > 0.
+                    {
+                        pair[0] += (q.x - p.x).abs() / p.r;
+                        pair[1] += (q.y - p.y) / p.r;
+                        count += 1.;
+                    }
+                }
+                if count > 0. {
+                    pair[0] /= count;
+                    pair[1] /= count;
+                }
+            }
+            let fresh = self
+                .views
+                .values()
+                .filter(|v| v.frame > 0. && (-180.0..=500.).contains(&(now - v.frame)))
+                .count();
+            let count = self.learning.count(t, fresh, !unresolved, x, started);
+            personalized = count == unresolved;
+            unresolved = !count;
+        }
         if unresolved {
-            if compact {
+            if personalized {
+                self.call(t, "unknown", "Personal model withheld pass", n, None);
+            } else if compact {
                 self.call(t, "repeat", "Same position across cameras", n, None);
             } else if same > 0. {
                 self.call(t, "repeat", "Same player", n, None);
@@ -1294,7 +1395,9 @@ impl Game {
             self.call(
                 t,
                 "count",
-                if measured_pass && changed <= same {
+                if personalized {
+                    "Personal model confirmed pass"
+                } else if measured_pass && changed <= same {
                     "Pass confirmed by ball flight"
                 } else {
                     best.map_or("Reversal", |c| {
@@ -1374,7 +1477,7 @@ impl Game {
         }
         while self.decision_due().is_some_and(|deadline| now >= deadline) {
             let group = self.pending.remove(0);
-            self.decide(group);
+            self.decide(group, now);
         }
         if self.score == 0 {
             return;

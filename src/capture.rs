@@ -61,6 +61,15 @@ pub fn devices() -> Result<Vec<String>, String> {
 
 type Pixels = Arc<Vec<u8>>;
 
+/// An optional reference to the exact input of an observation. A preview
+/// fetched later can already show a different frame.
+pub struct DetectorImage {
+    pub sequence: u64,
+    pub pixels: Pixels,
+}
+
+type Event = (Observation, f64, Option<DetectorImage>);
+
 struct Frame {
     stamp: Stamp,
     captured: Instant,
@@ -70,7 +79,9 @@ struct Frame {
 #[derive(Default)]
 struct State {
     wake: Option<Arc<tokio::sync::Notify>>,
-    events: VecDeque<(Observation, f64)>,
+    events: VecDeque<Event>,
+    sampling_since: Option<Instant>,
+    sequence: u64,
     preview: Option<Frame>,
     error: Option<String>,
     pose_ms: f64,
@@ -82,13 +93,32 @@ impl State {
         if self.events.len() >= MAX_PENDING {
             self.events.pop_front();
         }
-        self.events.push_back((data, now_ms()));
+        let image = match (&data, self.sampling_since, &self.preview) {
+            (Observation::Frame { stamp, .. }, Some(since), Some(frame))
+                if frame.captured >= since && frame.stamp.captured_at == stamp.captured_at =>
+            {
+                self.sequence += 1;
+                Some(DetectorImage {
+                    sequence: self.sequence,
+                    pixels: frame.pixels.clone(),
+                })
+            }
+            _ => None,
+        };
+        self.events.push_back((data, now_ms(), image));
         if let Some(wake) = &self.wake {
             wake.notify_one();
         }
     }
 
-    fn next(&mut self, epoch: u64, now: f64) -> Option<(Observation, f64)> {
+    fn sampling(&mut self, enabled: bool) {
+        self.sampling_since = enabled.then(Instant::now);
+        for (_, _, image) in &mut self.events {
+            *image = None;
+        }
+    }
+
+    fn next(&mut self, epoch: u64, now: f64) -> Option<Event> {
         while let Some(event) = self.events.pop_front() {
             let (stamp, deadline) = match &event.0 {
                 Observation::Frame { stamp, .. } => (stamp, 500.),
@@ -226,16 +256,21 @@ impl Capture {
         wake.notify_one();
     }
 
-    pub fn try_recv(&self) -> Option<(Observation, f64)> {
+    pub fn sampling(&self, enabled: bool) {
+        self.state.lock().unwrap().sampling(enabled && !self.setup);
+    }
+
+    pub fn try_recv(&self) -> Option<Event> {
         self.state
             .lock()
             .unwrap()
             .next(self.epoch.load(Ordering::Acquire), now_ms())
     }
 
-    pub fn preview(&self) -> Option<Arc<Vec<u8>>> {
+    pub fn preview(&self) -> Option<(Stamp, Arc<Vec<u8>>)> {
         let frame = self.state.lock().unwrap().preview.take()?;
-        (frame.stamp.epoch == self.epoch.load(Ordering::Acquire)).then_some(frame.pixels)
+        (frame.stamp.epoch == self.epoch.load(Ordering::Acquire))
+            .then_some((frame.stamp, frame.pixels))
     }
 
     pub fn error(&self) -> Option<String> {
@@ -499,7 +534,7 @@ mod tests {
                 players: vec![],
             });
         }
-        let Some((Observation::Pose { stamp, .. }, _)) = state.next(1, 1000.) else {
+        let Some((Observation::Pose { stamp, .. }, _, None)) = state.next(1, 1000.) else {
             panic!("camera dropped the delayed pose")
         };
         assert_eq!(stamp.captured_at, 450.);
@@ -513,6 +548,42 @@ mod tests {
 [dshow @ ???] "Kamera 2" (video)
 Error opening input file dummy."#;
         assert_eq!(device_names(listing), ["Webcam", "Kamera 2"]);
+    }
+
+    #[test]
+    fn sampling_is_off_by_default_and_pairs_pixels_with_the_exact_detector_event() {
+        let state = Shared::default();
+        let epoch = AtomicU64::new(1);
+        let feed = |color| {
+            let (tx, _rx) = mpsc::sync_channel(0);
+            read_frames(Cursor::new(vec![color; FRAME_BYTES]), tx, &state, &epoch);
+        };
+        feed(3);
+        state.lock().unwrap().sampling(true);
+        feed(5);
+        feed(7);
+        {
+            let mut s = state.lock().unwrap();
+            assert_eq!(s.preview.take().unwrap().pixels[0], 7);
+            assert!(s.events.pop_front().unwrap().2.is_none());
+            let image = s.events.pop_front().unwrap().2.unwrap();
+            assert_eq!(image.sequence, 1);
+            assert!(image.pixels.iter().all(|&x| x == 5));
+            // Stopping clears references even for queued observations.
+            s.sampling(false);
+            assert!(s.events.pop_front().unwrap().2.is_none());
+        }
+        feed(9);
+        assert!(
+            state
+                .lock()
+                .unwrap()
+                .events
+                .pop_front()
+                .unwrap()
+                .2
+                .is_none()
+        );
     }
 
     #[test]
@@ -531,7 +602,7 @@ Error opening input file dummy."#;
         let now = frame.stamp.captured_at;
         assert!(matches!(
             state.next(7, now),
-            Some((Observation::Frame { result: None, .. }, _))
+            Some((Observation::Frame { result: None, .. }, _, None))
         ));
         assert!(state.next(8, now).is_none());
         state.push(Observation::Frame {
@@ -560,7 +631,7 @@ Error opening input file dummy."#;
         let started = Instant::now();
         while started.elapsed() < Duration::from_secs(8) {
             assert_eq!(cap.error(), None);
-            while let Some((event, _)) = cap.try_recv() {
+            while let Some((event, _, _)) = cap.try_recv() {
                 match event {
                     Observation::Frame { stamp, result, .. } => {
                         assert_eq!((stamp.width, stamp.height), (480, 270));
@@ -579,7 +650,7 @@ Error opening input file dummy."#;
                     _ => {}
                 }
             }
-            if let Some(pixels) = cap.preview() {
+            if let Some((_, pixels)) = cap.preview() {
                 assert_eq!(pixels.len(), FRAME_BYTES);
                 assert_eq!(&pixels[..4], &[0, 0, 0, 255]);
                 preview = true;

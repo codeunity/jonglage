@@ -29,9 +29,10 @@ fn settings_round_trip_and_keep_output_device() {
 #[tokio::test]
 async fn fullscreen_uses_observed_state_and_ignores_repeated_f11() {
     let initial = initial_viewport();
-    assert_eq!(initial.fullscreen, Some(true));
+    assert_eq!(initial.fullscreen, Some(false));
+    assert_eq!(initial.decorations, Some(true));
     assert!(initial.inner_size.is_none());
-    assert_ne!(initial.maximized, Some(true));
+    assert_eq!(initial.maximized, Some(true));
     let server = site::State::laptop(4173, "test".into()).unwrap();
     let (_tx, rx) = tokio::sync::mpsc::channel(10);
     let ctx = egui::Context::default();
@@ -67,7 +68,8 @@ async fn fullscreen_uses_observed_state_and_ignores_repeated_f11() {
                 }
             })
     };
-    assert_eq!(run(true, None), None);
+    assert_eq!(run(false, None), None);
+    assert_eq!(run(false, Some((egui::Key::Escape, false))), None);
     // The host can decline or externally leave fullscreen.
     assert_eq!(run(false, Some((egui::Key::F11, false))), Some(true));
     assert_eq!(run(true, Some((egui::Key::F11, true))), None);
@@ -246,6 +248,166 @@ fn click(pos: Pos2, pressed: bool) -> Vec<egui::Event> {
             modifiers: egui::Modifiers::NONE,
         },
     ]
+}
+
+#[tokio::test]
+async fn teaching_is_visible_at_minimum_width_and_opening_it_never_enables_capture() {
+    let server = site::State::laptop(4173, "test".into()).unwrap();
+    let (_tx, rx) = tokio::sync::mpsc::channel(10);
+    let ctx = egui::Context::default();
+    let mut app = Dashboard::new(&ctx, server, rx, None);
+    let root = std::env::temp_dir().join(format!("quick-panel-{}", getrandom::u64().unwrap()));
+    app.quick = teaching::Quick::new(root.clone());
+    let screen = area(0., 0., 880., 590.);
+    let draw = |app: &mut Dashboard, events| {
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    if app.dialog != Some(Dialog::Replay) {
+                        app.page(ui, now_ms());
+                    }
+                });
+            app.dialogs(ctx, now_ms());
+        })
+    };
+    // Exercise the real controls while substituting a launcher that cannot
+    // start a GUI, access personal videos or record from a device.
+    app.quick.launch = |action, preferred| {
+        assert_eq!(action, "sessions");
+        Err(match preferred {
+            Some(video) => format!("Selected {}", video.display()),
+            None => "Video library".into(),
+        })
+    };
+    let press = |app: &mut Dashboard, name: &str| {
+        for _ in 0..4 {
+            draw(app, vec![]);
+        }
+        let frame = draw(app, vec![]);
+        let rect = label(&frame, name);
+        assert!(
+            screen.contains_rect(rect),
+            "{name} at {rect:?} outside screen"
+        );
+        for pressed in [true, false] {
+            draw(app, click(rect.center(), pressed));
+        }
+    };
+
+    app.board.recording = Some(now_ms());
+    app.board.microphone = Mic::Live;
+    app.board.samples.remaining = Some(Duration::from_secs(30));
+    let active = draw(&mut app, vec![]);
+    let indicator = label(&active, "Teaching");
+    assert!(indicator.left() > 176.);
+    assert!(indicator.right() < label(&active, "Photos on").left());
+    press(&mut app, "Teaching");
+    assert!(app.dialog.is_none());
+    assert_eq!(app.message.as_deref(), Some("Video library"));
+    app.message = None;
+    app.finish_guide(&ctx, Some(23));
+    assert!(app.dialog.is_none() && app.board.recording.is_some());
+
+    app.dialog = Some(Dialog::Replay);
+    app.replay.open_recording(root.join("recorded.zip"));
+    for _ in 0..5 {
+        draw(&mut app, vec![]);
+    }
+    let replay = draw(&mut app, vec![]);
+    let stop = label(&replay, "Stop photos");
+    let teaching = label(&replay, "Teaching");
+    assert!(stop.left() > label(&replay, "Replay").right());
+    assert!(stop.right() < teaching.left());
+    assert!(teaching.right() < label(&replay, "Calibrate room").left());
+    press(&mut app, "Teaching");
+    assert!(app.dialog == Some(Dialog::Replay));
+    let picked = format!("Selected {}", root.join("recorded.zip").display());
+    assert_eq!(app.quick.error.as_ref(), Some(&picked));
+    app.replay.open_recording(root.join("log.tracking.jsonl"));
+    press(&mut app, "Teaching");
+    assert!(app.dialog == Some(Dialog::Replay));
+    assert_eq!(app.quick.error.as_deref(), Some("Video library"));
+
+    app.board = Snapshot::default();
+    let (_tx, rx) = mpsc::channel();
+    app.inputs.scan = Some(rx);
+    app.finish_guide(&ctx, Some(23));
+    assert!(app.dialog == Some(Dialog::Cameras));
+    press(&mut app, "Laptop photos");
+    assert!(app.dialog == Some(Dialog::Photos));
+    for _ in 0..5 {
+        draw(&mut app, vec![]);
+    }
+    let panel = draw(&mut app, vec![]);
+    assert!(screen.contains_rect(label(&panel, "Start laptop camera")));
+    assert!(!panel.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+        if matches!(t.galley.text(), "Back" | "Mark a photo" | "Save photos" | "Record a round" | "Improve scoring"))));
+
+    let burst = root.join("bursts/example");
+    fs::create_dir_all(&burst).unwrap();
+    fs::write(burst.join("burst.json"), "{}").unwrap();
+    app.board.cameras.entry(0).or_default().frame = now_ms();
+    app.finish_guide(&ctx, Some(24));
+    for _ in 0..5 {
+        draw(&mut app, vec![]);
+    }
+    let panel = draw(&mut app, vec![]);
+    for item in ["Mark a photo", "Open photos", "Save photos"] {
+        assert!(screen.contains_rect(label(&panel, item)));
+    }
+    app.finish_guide(&ctx, Some(23));
+    assert!(app.dialog == Some(Dialog::Recording));
+    app.settings.record_voice = false;
+    for _ in 0..5 {
+        draw(&mut app, vec![]);
+    }
+    let panel = draw(&mut app, vec![]);
+    for item in ["Video only", "Start recording"] {
+        assert!(screen.contains_rect(label(&panel, item)));
+    }
+    let mut live = app.worker.live.lock().unwrap();
+    assert!(live.capture.is_none());
+    let board = live.snapshot(now_ms()).0;
+    assert!(board.samples.remaining.is_none() && board.recording.is_none());
+    drop(live);
+
+    // Click through an actual check, a correction and a removal. No real
+    // feedback file or video, keyboard interaction, or camera is involved.
+    app.dialog = None;
+    app.board.teachable = Some(crate::quick::Round {
+        id: 21,
+        score: 6,
+        alternatives: [6, 5, 6, 6],
+    });
+    press(&mut app, "Check score · 6");
+    press(&mut app, "Yes, that's right");
+    assert_eq!(app.quick.actual(21), Some(6));
+    press(&mut app, "Edit");
+    press(&mut app, "−");
+    press(&mut app, "Save correction");
+    assert_eq!(app.quick.actual(21), Some(5));
+    press(&mut app, "Remove answer");
+    assert_eq!(app.quick.actual(21), None);
+    press(&mut app, "+");
+    app.board.teachable = Some(crate::quick::Round {
+        id: 22,
+        score: 3,
+        alternatives: [3; 4],
+    });
+    press(&mut app, "Yes, that's right");
+    press(&mut app, "Done");
+    assert_eq!(
+        crate::quick::Feedback::load(&root).unwrap().actual(22),
+        Some(3)
+    );
+    assert!(app.dialog.is_none());
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
@@ -454,7 +616,7 @@ async fn four_feeds_reach_referee_without_rendering_and_dialogs_draw() {
     let (tx, rx) = tokio::sync::mpsc::channel(256);
     let ctx = egui::Context::default();
     let mut app = Dashboard::new(&ctx, server, rx, None);
-    assert!(app.fullscreen);
+    assert!(!app.fullscreen);
     // Keep synthetic camera observations out of the user's recordings.
     app.settings.auto_tracking = false;
     app.worker
@@ -505,6 +667,8 @@ async fn four_feeds_reach_referee_without_rendering_and_dialogs_draw() {
         Some(Dialog::Camera(1)),
         Some(Dialog::Audio),
         Some(Dialog::Recording),
+        Some(Dialog::CheckScore),
+        Some(Dialog::Photos),
         Some(Dialog::Replay),
         Some(Dialog::History),
         Some(Dialog::Help),

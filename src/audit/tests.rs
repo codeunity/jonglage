@@ -30,6 +30,7 @@ fn count_reset_and_mode_are_blind_to_automatic_saved_decisions() {
             height: 480,
             epoch: 1,
             name: String::new(),
+            source_order: None,
         })
         .unwrap();
     replay

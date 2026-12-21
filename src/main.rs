@@ -9,7 +9,11 @@ mod desktop;
 #[cfg(feature = "desktop")]
 mod game;
 mod identity;
+#[cfg(feature = "desktop")]
+mod learning;
 mod packets;
+#[cfg(feature = "desktop")]
+mod quick;
 #[cfg(feature = "desktop")]
 mod record;
 mod relay;
@@ -159,6 +163,24 @@ fn find_desktop_assets() -> io::Result<()> {
 
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
+    #[cfg(feature = "desktop")]
+    if let Some(path) = env::args_os()
+        .skip_while(|a| a != "--learning-check")
+        .nth(1)
+    {
+        return learning::check(std::path::Path::new(&path));
+    }
+    #[cfg(feature = "desktop")]
+    if let Some(path) = env::args_os()
+        .skip_while(|a| a != "--learning-export")
+        .nth(1)
+    {
+        let model = env::args_os()
+            .skip_while(|a| a != "--model")
+            .nth(1)
+            .map(std::path::PathBuf::from);
+        return audit::export(std::path::Path::new(&path), model.as_deref());
+    }
     #[cfg(feature = "desktop")]
     if env::args().any(|a| a == "--gpu-info") {
         return desktop::gpu_info();

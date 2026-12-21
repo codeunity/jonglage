@@ -296,6 +296,10 @@ async fn guard(AppState(state): AppState<Arc<State>>, req: Request, next: Next) 
 }
 
 fn media_type(path: &str) -> Option<&'static str> {
+    // Never serve private teaching artifacts, even with a misplaced data home.
+    if path.split('/').any(|p| p.eq_ignore_ascii_case("learning")) {
+        return None;
+    }
     let valid = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_');
     let mut parts = path.rsplit('/');
     let name = parts.next()?;
@@ -339,7 +343,13 @@ async fn file(AppState(state): AppState<Arc<State>>, uri: Uri) -> Result<Respons
     let full = tokio::fs::canonicalize(state.public.join(path))
         .await
         .map_err(|_| missing)?;
-    if !full.starts_with(&state.public) {
+    if !full.starts_with(&state.public)
+        || full.strip_prefix(&state.public).is_ok_and(|relative| {
+            relative
+                .iter()
+                .any(|part| part.eq_ignore_ascii_case("learning"))
+        })
+    {
         return Err(missing);
     }
     let file = File::open(full).await.map_err(|_| missing)?;
@@ -719,6 +729,7 @@ mod tests {
     #[test]
     fn allow_only_public_asset_paths() {
         assert_eq!(media_type("tracker.wasm"), Some("application/wasm"));
+        assert_eq!(media_type("example/LEARNING/bursts/1/000.png"), None);
         assert_eq!(
             media_type("mediapipe/vision_bundle.mjs"),
             Some("text/javascript; charset=utf-8")

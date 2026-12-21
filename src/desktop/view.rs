@@ -101,12 +101,6 @@ impl Dashboard {
         let y = r.center().y;
         let x = r.left();
         self.assets.icon(p, "logo", pos2(x + 77., y), 154., WHITE);
-        p.vline(
-            x + 176.,
-            y - 13.0..=y + 13.,
-            Stroke::new(1_f32, white_overlay(55)),
-        );
-        p.text(pos2(x + 196., y), LEFT, "Jonglage", bold(22.), WHITE);
         let end = r.right();
         if Control::new("")
             .icon(if self.fullscreen {
@@ -174,13 +168,26 @@ impl Dashboard {
         } else {
             110.
         };
+        let teaching = centered(pos2(end - 212. - width - 216., y), 122., 40.);
+        if teaching.left() >= x + 312. {
+            p.vline(
+                x + 176.,
+                y - 13.0..=y + 13.,
+                Stroke::new(1_f32, white_overlay(55)),
+            );
+            p.text(pos2(x + 196., y), LEFT, "Jonglage", bold(22.), WHITE);
+        }
+        self.teaching_button(ui, teaching);
         let n = self
             .board
             .cameras
             .values()
             .filter(|camera| camera.fresh(now))
             .count();
-        let cams = if n == 0 {
+        let sampling = self.board.samples.remaining.is_some();
+        let cams = if sampling {
+            "Photos on".into()
+        } else if n == 0 {
             "Cameras".into()
         } else {
             format!("Cameras  {n}")
@@ -188,8 +195,12 @@ impl Dashboard {
         if Control::new(&cams)
             .icon("video")
             .size(15.)
-            .kind(Kind::Normal)
-            .tip("Cameras, pairing and timing")
+            .selected(sampling)
+            .tip(if sampling {
+                "Open Cameras to stop saving laptop photos"
+            } else {
+                "Cameras, pairing and timing"
+            })
             .draw(
                 ui,
                 &self.assets,
@@ -452,11 +463,8 @@ impl Dashboard {
     }
 
     fn summary(&mut self, ui: &Ui, r: Rect) {
-        let resp = ui
-            .interact(r, ui.make_persistent_id("rounds"), egui::Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
         let p = ui.painter();
-        p.rect_filled(r, 18, if resp.hovered() { SURFACE } else { TILE });
+        p.rect_filled(r, 18, TILE);
         outline(p, r, 18, LINE);
         let width = r.width() / 3.;
         let pad = (width * 0.095).min(38.);
@@ -475,6 +483,48 @@ impl Dashboard {
         .enumerate()
         {
             let x = r.left() + i as f32 * width;
+            let tile = area(x, r.top(), width, r.height());
+            if i == 1
+                && let Some(round) = self.board.teachable
+            {
+                let saved = self.quick.actual(round.id);
+                let button = match saved {
+                    Some(answer) => format!("Checked · {answer}"),
+                    None => format!("Check score · {}", round.score),
+                };
+                let tip = if saved.is_some() {
+                    format!("Edit your answer. The referee counted {}.", round.score)
+                } else {
+                    "Teach Jonglage by confirming or correcting the last Team score".into()
+                };
+                if Control::new(&button)
+                    .icon("chart-no-axes-column")
+                    .tip(&tip)
+                    .draw(
+                        ui,
+                        &self.assets,
+                        centered(tile.center(), (width - 24.).min(280.), 40.),
+                        "check-score",
+                    )
+                {
+                    self.open_score_check();
+                }
+                continue;
+            }
+            let resp = ui
+                .interact(
+                    tile,
+                    ui.make_persistent_id(("rounds", i)),
+                    egui::Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("View rounds and referee decisions");
+            if resp.hovered() {
+                p.rect_filled(tile.shrink(2.), 16, SURFACE);
+            }
+            if resp.clicked() {
+                self.dialog = Some(Dialog::History);
+            }
             if i > 0 {
                 p.vline(x, y - 17.0..=y + 17., Stroke::new(1_f32, LINE));
             }
@@ -482,12 +532,6 @@ impl Dashboard {
                 .icon(p, icon, pos2(x + pad + 12., y), 23., ORANGE);
             p.text(pos2(x + pad + 39., y), LEFT, title, regular(18.), LIGHT);
             p.text(pos2(x + width - pad, y), RIGHT, value, bold(29.), WHITE);
-        }
-        if resp
-            .on_hover_text("View rounds and referee decisions")
-            .clicked()
-        {
-            self.dialog = Some(Dialog::History);
         }
     }
 }
