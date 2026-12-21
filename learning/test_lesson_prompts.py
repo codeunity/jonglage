@@ -1,0 +1,116 @@
+"""Sparse, question-only cues from synthetic recordings and trajectory rows."""
+import math
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import cv2 as cv
+import numpy as np
+
+import lesson_prompts as prompts
+import storage
+
+
+START = 1234567
+
+
+def camera(n=0):
+    return dict(type="camera", camera=n, width=480, height=270)
+
+
+def ball(t, y, *, x=.45, camera=0):
+    return dict(type="ball", time=START + t, camera=camera,
+                value=dict(x=x, y=y, r=.022, confidence=.9))
+
+
+def reversal(t, upper=False):
+    y = [.40, .25, .10, .25, .40] if upper else [.5, .65, .78, .65, .5]
+    return [ball(t + j * 100, v) for j, v in enumerate(y, -2)]
+
+
+def decision(t, kind):
+    return dict(type="decision", time=START + t, at=START + t + 300, kind=kind)
+
+
+class Cues(unittest.TestCase):
+    def select(self, rows, duration=24000):
+        media = SimpleNamespace(legacy=False, start=START, duration=duration, path="synthetic.zip")
+        with patch.object(storage, "rows", return_value=rows):
+            points, stops, cues = prompts.select(media)
+        self.assertEqual(cues, sorted(cues, key=lambda x: x["ms"]))
+        for cue in cues:
+            self.assertTrue(cue["reason"])
+            self.assertEqual(len(prompts.FEATURES), len(cue["features"]))
+            self.assertTrue(all(type(f) is float and math.isfinite(f) for f in cue["features"]))
+        return points, stops, cues
+
+    def test_points_and_reset_cues_keep_original_times_and_no_model_answers(self):
+        rows = [camera(), *reversal(10000), decision(10000, "floor"), decision(10000, "lost"),
+                decision(5600, "count"), decision(1500, "count"), decision(-1, "count"),
+                dict(type="decision", kind="retrieved", at=START + 16000),
+                decision(24000, "hand")]
+        points, stops, cues = self.select(rows)
+        self.assertEqual(points, [1500, 5600])
+        self.assertEqual(stops, [10000, 16000])
+        self.assertEqual([(c["ms"], c["kind"]) for c in cues], [(10000, "reset"), (16000, "reset")])
+        for row in rows:
+            if row["type"] == "decision":
+                row.update(score=80, scores=dict(hand=10.), views=99, evidence="private", kind="hand")
+        changed = next(c for c in self.select(rows)[2] if c["ms"] == 10000)
+        self.assertEqual(changed, cues[0])
+
+    def test_missed_touches_upper_balls_and_opening_lifts(self):
+        for upper in (True, False):
+            _, _, (cue,) = self.select([camera(), *reversal(10000, upper)])
+            self.assertEqual(cue["kind"], "upper" if upper else "touch")
+            self.assertEqual(cue["ms"], 10000)
+        _, _, (cue,) = self.select([camera(), ball(7000, .8), ball(7100, .65), decision(7000, "toss")])
+        self.assertEqual((cue["kind"], cue["ms"]), ("touch", 7000))
+        # A camera restart must not join two unrelated arcs.
+        rows = reversal(10000)
+        self.assertEqual(self.select([camera(), *rows[:3], camera(), *rows[3:]])[2], [])
+
+    def test_pose_near_plausible_contact_and_gap_reacquisition(self):
+        joints = [dict(x=.1, y=.1, visibility=.1)] * 33
+        joints[27] = dict(x=.45, y=.79, visibility=.8)
+        pose = dict(type="pose", time=START + 9950, camera=0, value=[dict(landmarks=joints)])
+        _, _, (cue,) = self.select([camera(), pose, *reversal(10000), decision(10000, "count")])
+        self.assertEqual(cue["kind"], "body")
+        self.assertLess(cue["features"][prompts.FEATURES.index("foot")], 1)
+        _, _, (cue,) = self.select([camera(), ball(8600, .5), ball(9000, .75), ball(9100, .8)])
+        self.assertEqual((cue["kind"], cue["ms"]), ("ball", 9000))
+
+    def test_sparse_diverse_and_clear_of_resets(self):
+        rows = [camera(), decision(9000, "hand")]
+        for i in range(0, 120000, 1500):
+            rows.extend(reversal(i, upper=i % 3000 == 0))
+            rows.append(decision(i, "ceiling" if i % 3000 == 0 else "unknown"))
+        _, _, cues = self.select(rows, 120000)
+        extra = [c for c in cues if c["kind"] != "reset"]
+        self.assertTrue(2 <= len(extra) <= 5)
+        self.assertEqual(set(c["kind"] for c in extra), {"touch", "upper"})
+        self.assertTrue(all(abs(c["ms"] - 9000) > 1800 for c in extra))
+        self.assertTrue(all(b["ms"] - a["ms"] >= 19000 for a, b in zip(extra, extra[1:])))
+        self.assertEqual(self.select([camera(), ball(5000, float("nan")), decision(5000, "count")])[2], [])
+
+    def test_untracked_video_asks_about_motion_only_and_never_scans_whole_movie(self):
+        seen = []
+        def image(i):
+            seen.append(i)
+            frame = np.zeros((720, 1280, 3), np.uint8)
+            cv.circle(frame, (200 + 20 * (i % 28) * moving, 350), 19, (245, 160, 10), -1)
+            cv.circle(frame, (295, 350), 19, (245, 160, 10), -1)
+            return frame
+
+        media = SimpleNamespace(legacy=True, path="test.webm", movie="test.webm", duration=90000,
+                                times=range(0, 90000, 50), frame=image)
+        moving = False
+        self.assertEqual(prompts.select(media), ([], [], []))
+        self.assertLessEqual(len(seen), 32)
+        moving = True
+        points, stops, (cue,) = prompts.select(media)
+        self.assertFalse(points or stops)
+        self.assertEqual(cue["kind"], "ball")
+        self.assertEqual(cue["features"][-1], 1.)
+        self.assertEqual(len(cue["features"]), len(prompts.FEATURES))
+        self.assertLess(cue["ms"], 20000)

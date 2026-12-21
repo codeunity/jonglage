@@ -139,7 +139,8 @@ enum Dialog {
     Audio,
     History,
     Replay,
-    Teaching,
+    CheckScore,
+    Photos,
     Camera(u32),
     Help,
 }
@@ -226,7 +227,6 @@ struct Dashboard {
     qr: Option<egui::TextureHandle>,
     message: Option<String>,
     quick: teaching::Quick,
-    teaching_message: Option<Result<String, String>>,
     phone_error: Option<String>,
     fullscreen: bool,
 }
@@ -275,7 +275,6 @@ impl Dashboard {
             qr: None,
             message: None,
             quick: teaching::Quick::new(home().join("learning")),
-            teaching_message: None,
             fullscreen: false,
         }
     }
@@ -312,13 +311,12 @@ impl Dashboard {
             self.start_laptop(&name);
         }
         let mut stopped = None;
-        let lesson;
         let (board, images, packets) = {
             let mut s = self.worker.live.lock().unwrap();
             if report.is_some() {
                 s.display = report;
             }
-            lesson = s.finish_save();
+            s.finish_save();
             if let Some(message) = s.message.take() {
                 self.message = Some(message);
             }
@@ -330,7 +328,7 @@ impl Dashboard {
         };
         drop(stopped);
         self.board = board;
-        self.poll_teaching(lesson);
+        self.poll_teaching(ctx);
         for err in self.worker.errors.try_iter() {
             self.message = Some(err);
         }

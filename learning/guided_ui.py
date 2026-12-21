@@ -43,7 +43,10 @@ QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
 def open_guide(tool):
     """Keep the dashboard connected when a check leads straight into a lesson."""
     app = QApplication.instance()
-    if tool == "coach":
+    if tool in ("guided", "coach") and os.getenv("JONGLAGE_DASHBOARD"):
+        from sessions import SessionWindow
+        window = SessionWindow()
+    elif tool == "coach":
         from coach import Coach
         window = Coach()
     elif tool == "guided":
@@ -103,14 +106,17 @@ class Video(QWidget):
         self.image = QImage(bgr.data, w, h, bgr.strides[0], QImage.Format.Format_BGR888).copy()
         self.update()
 
+    def image_rect(self):
+        target = self.image.rect()
+        target.setSize(target.size().scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio))
+        target.moveCenter(self.rect().center())
+        return target
+
     def paintEvent(self, event):
         with QPainter(self) as painter:
             painter.fillRect(self.rect(), Qt.GlobalColor.black)
-            target = self.image.rect()
-            target.setSize(target.size().scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio))
-            target.moveCenter(self.rect().center())
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-            painter.drawImage(target, self.image)
+            painter.drawImage(self.image_rect(), self.image)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:

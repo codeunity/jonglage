@@ -172,7 +172,9 @@ def seal(record):
     if any(s["startAt"] != record["startAt"] or (s.get("videoSha256") and movie and
            (s["videoSha256"] != movie or s.get("clockSha256") != record.get("clockSha256"))) for s in same):
         raise ValueError("Recording content or clock changed")
-    if not record["balls"] and not any(w["scored"] or w["events"] for w in record["windows"]):
+    answered = (record.get("onePass") and record["passId"] == "guided"
+                and record["split"] == "train" and record.get("answers"))
+    if not record["balls"] and not answered and not any(w["scored"] or w["events"] for w in record["windows"]):
         raise ValueError("Mark contacts, confirm an empty window or label a ball")
     if any((w["stratum"] == "guided") != (record["passId"] == "guided")
            for w in record["windows"]):

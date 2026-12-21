@@ -45,7 +45,9 @@ FOLLOWUP = {"balls": "Mark a photo", "guided": "Review a clip", "coach": "Improv
 
 
 def _session(record):
-    return record.get("sessionStartAt"), datetime.fromtimestamp(record["startAt"] / 1000).date()
+    # Browser tracking clocks are relative to the browser's own startup.
+    stamp = record.get("recordedAt", record["startAt"])
+    return record.get("sessionStartAt"), datetime.fromtimestamp(stamp / 1000).date()
 
 
 def _related(a, b):
@@ -177,9 +179,9 @@ def _vision():
                           next_tool="balls")
         if state["marked"]:
             return Result("Try photos from a second game",
-                          "Next time you play, reopen Jonglage and collect more in Find the ball.")
+                          "Next time you play, reopen Jonglage and save more laptop photos in Cameras.")
         return Result("Save a few photos first",
-                      "In Find the ball, choose Save samples if everyone in the room agrees.",
+                      "In Cameras, open Laptop photos and choose Save photos if everyone agrees.",
                       next_tool="photos" if os.environ.get("JONGLAGE_DASHBOARD") else "")
     if not shutil.which("rustc"):
         return Result("The detector needs Rust", "You can keep marking photos on this laptop.",
@@ -330,6 +332,7 @@ class CheckWindow(QWidget):
         self.category = label("", "title")
         self.category.setWordWrap(False)
         self.choose = button("Other checks", self.show_menu, "quiet")
+        self.choose.setVisible(not bool(os.getenv("JONGLAGE_DASHBOARD")))
         layout.addLayout(row(self.category, None, self.choose))
 
         panel = QWidget()

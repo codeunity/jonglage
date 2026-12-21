@@ -8,7 +8,7 @@ import sys
 
 import storage
 
-WINDOWS = ("guided", "review", "coach", "balls", "check-vision", "check-replay", "studies")
+WINDOWS = ("sessions", "guided", "review", "coach", "balls", "check-vision", "check-replay", "studies")
 
 
 def choices():
@@ -158,6 +158,10 @@ def main():
             os.environ.setdefault("JONGLAGE_FOOTAGE", json.loads(footage.read_bytes())["folder"])
         if action in WINDOWS and action != "review":
             try:
+                if action == "sessions" or (
+                        os.environ.get("JONGLAGE_DASHBOARD") and action in ("guided", "coach")):
+                    import sessions
+                    return sessions.run(args.args[0] if args.args else None)
                 if action == "coach":
                     import coach
                     return coach.run(args.args[0] if args.args else None)

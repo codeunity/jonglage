@@ -20,7 +20,7 @@ cargo run --release --locked
 
 Choose **Team** for player changes or **Solo** for individual touches. Use **+ / −** to correct a point, **F / H** to call a floor or hand, **R** to save and reset, **Space** to pause and **M** to mute. **Undo reset** restores the last nonzero round until the next point. **Sounds** remembers the Windows device name, mute state and reactions independently of browser storage. Browser speaker IDs cannot select a Windows device. Pick the output once in the desktop app.
 
-The app opens in a maximized window with the title bar and taskbar visible with the counter on the left and **Live 3D** on the right. Use **F11** or the top-right button to switch between fullscreen and a maximized window. **Esc** closes the current dialog or leaves fullscreen. The round clock starts on the first point and excludes pauses. Choose **Cameras** for all previews, laptop input selection and pairing. A thumbnail under the 3D scene opens the detailed timing for that camera.
+The app opens in a maximized window with the Windows title bar and taskbar visible. The counter is on the left and **Live 3D** is on the right. Use **F11** or the top-right button to switch between fullscreen and a maximized window. **Esc** closes the current dialog or leaves fullscreen. The round clock starts on the first point and excludes pauses. Choose **Cameras** for all previews, laptop input selection and pairing. A thumbnail under the 3D scene opens the detailed timing for that camera.
 
 The referee can call a low rebound, a rollout or a ball settling after a descent. A clear stationary landing needs several consecutive observations over at least 330 ms, or 500 ms without a visible shoe line. When the evidence is unclear, three seconds of live video without meaningful ball motion end the round. The loss timer pauses during a camera outage. Use **Undo reset** if a long obstruction caused a wrong call.
 
@@ -192,28 +192,16 @@ Copy-Item -LiteralPath tracker/target/wasm32-unknown-unknown/release/tracker.was
 
 MediaPipe runs a **pretrained pose network** on each camera. It estimates body landmarks for the current players. The ball detector uses colour, shape and motion. The Rust referee combines these observations across cameras. Tracking a shirt or adjusting to the light during play leaves the pretrained weights unchanged. Playing on one laptop teaches no other laptop.
 
-### Teach your laptop
+### Teach from one recording
 
-**Play a Team round. When it ends, click Check score below the game.** If the score is right, click **Yes, that's right**. Otherwise use **−** or **+** and click **Save correction**. You're done. You can skip any round or edit your last answer. This works without Python, video or image samples.
+1. **Record a Team game** with everyone’s permission. Choose **Record → Video only → Start recording**, then stop when you’re done. You can also use an existing video.
+2. **Open Teaching and click Review** on the suggested recording. The video starts playing. Tap **+1 point** for each point and mark how each round ends. The starting lift and repeated touches by the same player score zero. The first legal kick after a lift counts.
+3. **Answer the occasional question** beside the video. If the ball stayed in play, choose **Still playing**. If the view isn’t clear, choose **Can’t tell**. You can pause to correct a count, undo an answer or skip an unclear round.
+4. **Save the rounds** at the end. You can adjust any round on the summary screen. Jonglage learns locally from eligible answers and removes the recording from the list. You won’t be asked to watch it again.
 
-Jonglage compares your total with four variations of the pass rules on the same contacts. Each check updates the comparison on this laptop. After at least five other checks, the saved result may show a second opinion if one setting has reduced total error and improved at least three rounds. The official score and live referee stay unchanged. A total alone cannot identify which contact went wrong or approve a neural model.
+**Save for later** keeps your place, including the current count. **Resume** continues there. Teaching prioritizes recordings with useful motion and tracking. It hides tracking-only files, duplicates, completed reviews and videos reserved for independent checks. Opening Teaching from Replay gives the selected video priority if it qualifies.
 
-The check is available for the latest completed Team round scored by the standard referee during this run. Manually edited, restored or mixed-mode rounds are excluded. Your answers and the counts for each rule stay in `learning/quick.json` in the local app folder.
-
-### Optional guided lessons
-
-Open **Teaching → Review a clip** to count along with a saved Team video. Press **Play** and follow the question beside the video. On older footage, just count the points. On timed clips, click a player at each kick. Jonglage works out repeat kicks. Mark the starting **Lift** and use **Floor** or **Hand** when a round ends. You can stop after one clip.
-
-For anything else, open **Teaching → More ways to teach**. Pick one goal. You can leave the others alone.
-
-| Choose | What happens next |
-| --- | --- |
-| **Improve scoring** | Jonglage finds a suitable clip or helps you make one. It remembers your answers, tells you when to take a break and offers to compare scoring methods when there are enough examples. |
-| **Record a round** | Get everyone's permission, then choose **Record & review**. Play normally for 20 seconds. Jonglage saves all connected camera views locally with the microphone off, stops automatically and opens the guide. |
-| **Find the ball** | With everyone's permission, choose **Save samples** and play. Come back after a round and choose **Mark a photo**. Click the centre of the ball, then its edge. Choose **No ball** if it's absent or **Skip** if unsure. Each answer saves automatically. Take a break after three photos. |
-| **Check replays** | Start a check. Jonglage finds suitable recordings and explains the result. **Other checks** covers scores, players, missed touches, camera timing and more. **Show details** is optional. |
-
-These lessons use local files. Photo sampling is off by default. It saves full laptop images until you delete them, with no phone pictures or audio. Collection stops after 15 minutes or when the laptop camera closes. Click **Samples on** to stop sooner. Tracking-only auto-save contains no images or audio.
+**Just finished playing?** The optional **Check score** button under the game lets you confirm or correct the last Team total without a video. It compares four pass rules locally and leaves the official score unchanged. It’s available for standard-referee rounds without manual edits, restores or mode changes.
 
 <details>
 <summary>One-time setup if the guides are missing</summary>
@@ -227,13 +215,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\learning\install.ps1
 </details>
 
 <details>
-<summary>How scoring comparisons work</summary>
+<summary>What does the laptop learn?</summary>
 
-The guides use Qt, OpenCV for video decoding and scikit-learn for offline CPU training. The laptop compares standard Team rules with adjusted pass thresholds, logistic regression, gradient-boosted decision trees and a small neural network. The network sees short ball trajectories and evidence of a player change. A selected model can change pass decisions after the first counted touch. Solo play, opening touches, hand and floor calls remain under rule control.
+The reviewer hides the original score and plays the video silently. A recorded reset can trigger a question. Your answer determines whether a round ended. Ball movement, gaps in tracking and nearby players help select a few other moments for review. The guide can ask whether a touch counted, which body part made contact, what happened overhead, or where the ball is in a frame. If you’ve already added a point, answering a question about that contact won’t add it again.
 
-Jonglage picks a time window of up to 20 seconds, hides the scoreboard and mutes playback. The lift scores zero. The first legal kick after it counts even for the same player. Older clips or views without reliable laptop timing can supply totals. A second review of the same timed clip can appear after six hours. The timing check needs at least 20 matching scoring contacts, 90% agreement within 125 ms and a 95th-percentile difference under 100 ms. This measures your consistency. It cannot establish independent ground truth.
+The game stores each round separately along with the reason it ended. A round cut short by the end of the video keeps its count but is excluded from whole-round training. Older browser videos and desktop recordings without a reliable frame clock can still teach an approximate round count from movement. A local gradient-boosted model needs at least four usable complete rounds with different scores. When possible, Jonglage checks the previous estimate against a fresh play session before learning from it.
 
-**Improve scoring** groups recordings from the same app run. When asked for a separate session, use a genuinely different play session and restart Jonglage between sessions. Confirm before reviewing a clip reserved for comparison or final testing. Once enough examples are saved, **Compare methods** trains on this laptop. If the results look promising, **Compare while playing** logs predictions alongside the standard referee after a restart. **Run final check** uses the reserved games once. Only an approved referee can be selected for Team play. Use **Saved referees** to revisit results or restore the standard rules. Restart Jonglage after changing the referee.
+Answers about individual moments can train small local classifiers once there are contrasting examples. A few consistent clicks on a clearly visible ball can estimate its colour. The reviewer keeps numeric measurements from your clicks. It doesn’t create a photo collection. A separate, optional **Cameras → Laptop photos** tool can save full laptop images with consent.
+
+On newer recordings with reliable laptop timing and exact replay, the app also tries logistic regression, gradient-boosted trees and a small neural network for pass decisions when there are enough positive and negative examples. Corrected totals alone supply no precise touch times. The desktop uses Qt and OpenCV for review and scikit-learn for fitting on the laptop CPU.
+
+The models trained by **Teaching** stay in the local practice folder. They never replace the live referee. The separate research tools can evaluate a candidate for live use with independently reserved recordings. The single guided review is for practice and cannot serve as an independent test.
 
 Only complete, reproducible Team recordings qualify for scoring comparisons. Replay must match the live call order, timing, scores and camera votes. A candidate needs a validation gain, 100 matching live shadow comparisons with four fresh cameras, and p95 scoring overhead at most 1 ms. The final session-level 95% interval must support at least 10% fewer misses, with no increase in extra points, reset errors or aggregate count error, no loss of exact rounds and at most 1 ms additional p95 decision delay. Two test sessions are a minimum. A small or inconsistent sample can still leave activation disabled. Results describe the reviewed setup.
 
@@ -242,9 +234,9 @@ Only complete, reproducible Team recordings qualify for scoring comparisons. Rep
 <details>
 <summary>Optional research tools and manual controls</summary>
 
-Ball sampling saves up to 16 randomly timed and 16 difficult bursts of 15 laptop detector frames each, including empty scenes. The 128-burst limit stops collection until you remove samples. **Compare detectors** and the replay and camera checks report measurements only. They leave live scoring, camera settings and replay unchanged.
+**Cameras → Laptop photos → Save photos** requires permission from everyone in view. It saves up to 16 randomly timed and 16 difficult bursts of 15 full laptop frames each. No phone pictures or audio are sampled. Sampling stops after 15 minutes or when the laptop camera closes. **Stop photos** ends it sooner. The 128-burst limit stops collection until you remove samples. Use **Mark a photo** to click the centre and edge of the ball. **No ball** labels an empty frame and **Skip** leaves an unclear image unlabelled.
 
-For command-line use, set `$python = "$env:LOCALAPPDATA\Jonglage\learning-env\Scripts\python.exe"` in PowerShell. Run `& $python .\learning\manage.py` with `review` for manual labels, `pilot` for timing agreement, `train` for a local model comparison or `models` to manage selections. The guided lessons handle these steps for everyday use.
+For command-line use, set `$python = "$env:LOCALAPPDATA\Jonglage\learning-env\Scripts\python.exe"` in PowerShell. Run `& $python .\learning\manage.py` with `sessions` for the one-pass reviewer, `review` for manual labels, `pilot` for timing agreement, `train` for an independent study or `models` to manage selections. The separate research protocol uses blind repeat reviews and reserved sessions. None of those steps are part of everyday Teaching.
 
 For older browser captures, run `& $python .\learning\manage.py footage "D:\My clips"` with your own folder. This adds a local shortcut to both review tools. Run `footage` without a folder to remove it. WebM review uses the video's own timestamps for navigation. When the matching tracking log is present, **totals** compares the recorded browser count separately. These recordings lack the per-tile timing needed for event-level scoring.
 
@@ -263,7 +255,7 @@ For older browser captures, run `& $python .\learning\manage.py footage "D:\My c
 
 ### Local files and deletion
 
-The teaching vault is `%LOCALAPPDATA%\Jonglage\learning`, or `learning` under `JONGLAGE_HOME`. Keep that home outside the checkout. The vault contains images, review revisions, model data, session assignments and evaluations. A review temporarily extracts the movie, including any existing mic track, under `work` and removes this copy on normal exit. Close the tools before deleting files. **Open samples** opens the burst folder. Remove individual burst folders as needed. To erase all teaching data, close the app and remove the teaching vault. To erase the original recordings too, remove them separately from `recordings`. Keep review revisions together because each seal refers to its predecessor.
+The teaching vault is `%LOCALAPPDATA%\Jonglage\learning`, or `learning` under `JONGLAGE_HOME`. Keep that home outside the checkout. The vault contains images, review revisions, model data, session assignments and evaluations. A review temporarily extracts the movie, including any existing mic track, under `work` and removes this copy on normal exit. Close the tools before deleting files. **Open photos** opens the burst folder. Remove individual burst folders as needed. To erase all teaching data, close the app and remove the teaching vault. To erase the original recordings too, remove them separately from `recordings`. Keep review revisions together because each seal refers to its predecessor.
 
 The game checks the model, schema, receipt and source files when loading a selection. Missing or changed evidence restores standard rules. Rechecking large recordings can add startup time. The app has no model upload, sharing service or training endpoint. Keep all personal examples, reviews, learned weights and local thresholds private. Other installations receive only published code and generic defaults.
 

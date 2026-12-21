@@ -328,7 +328,7 @@ class BallGuide(QWidget):
         try:
             open_guide("check-vision")
         except (OSError, ValueError, ImportError):
-            self.note.setText("Couldn’t start the comparison. Try again in Teaching.")
+            self.note.setText("Couldn’t start the comparison. Reopen Laptop photos in Cameras.")
             return
         self.close()
 

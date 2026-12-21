@@ -184,7 +184,10 @@ impl Dashboard {
             .values()
             .filter(|camera| camera.fresh(now))
             .count();
-        let cams = if n == 0 {
+        let sampling = self.board.samples.remaining.is_some();
+        let cams = if sampling {
+            "Photos on".into()
+        } else if n == 0 {
             "Cameras".into()
         } else {
             format!("Cameras  {n}")
@@ -192,8 +195,12 @@ impl Dashboard {
         if Control::new(&cams)
             .icon("video")
             .size(15.)
-            .kind(Kind::Normal)
-            .tip("Cameras, pairing and timing")
+            .selected(sampling)
+            .tip(if sampling {
+                "Open Cameras to stop saving laptop photos"
+            } else {
+                "Cameras, pairing and timing"
+            })
             .draw(
                 ui,
                 &self.assets,
@@ -500,7 +507,7 @@ impl Dashboard {
                         "check-score",
                     )
                 {
-                    self.open_teaching();
+                    self.open_score_check();
                 }
                 continue;
             }

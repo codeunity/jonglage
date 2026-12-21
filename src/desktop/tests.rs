@@ -276,82 +276,15 @@ async fn teaching_is_visible_at_minimum_width_and_opening_it_never_enables_captu
             app.dialogs(ctx, now_ms());
         })
     };
-    app.board.recording = Some(now_ms());
-    app.board.microphone = Mic::Live;
-    app.board.samples.remaining = Some(Duration::from_secs(30));
-    let active = draw(&mut app, vec![]);
-    let indicator = label(&active, "Samples on");
-    assert!(indicator.left() > 176.);
-    assert!(indicator.right() < label(&active, "Cameras").left());
-    app.dialog = Some(Dialog::Replay);
-    for _ in 0..3 {
-        draw(&mut app, vec![]);
-    }
-    let replay = draw(&mut app, vec![]);
-    let indicator = label(&replay, "Samples on");
-    assert!(indicator.left() > label(&replay, "Replay").right());
-    assert!(indicator.right() < label(&replay, "Calibrate room").left());
-    app.dialog = None;
-    app.board = Snapshot::default();
-    draw(&mut app, vec![]);
-    let dashboard = draw(&mut app, vec![]);
-    let open = label(&dashboard, "Teaching").center();
-    for pressed in [true, false] {
-        draw(&mut app, click(open, pressed));
-    }
-    assert!(app.dialog == Some(Dialog::Teaching));
-    for _ in 0..3 {
-        draw(&mut app, vec![]);
-    }
-    let panel = draw(&mut app, vec![]);
-    for item in [
-        "Check a score after you play",
-        "Review a clip",
-        "More ways to teach",
-    ] {
-        assert!(screen.contains_rect(label(&panel, item)), "Missing {item}");
-    }
-    assert!(
-        !panel
-            .shapes
-            .iter()
-            .any(|s| matches!(&s.shape, egui::Shape::Text(t)
-        if matches!(t.galley.text(), "Train" | "Expert review" | "Allow image samples")))
-    );
-    let advanced = label(&panel, "More ways to teach").center();
-    for pressed in [true, false] {
-        draw(&mut app, click(advanced, pressed));
-    }
-    for _ in 0..15 {
-        draw(&mut app, vec![]);
-    }
-    let panel = draw(&mut app, vec![]);
-    for item in [
-        "Improve scoring",
-        "Record a round",
-        "Find the ball",
-        "Check replays",
-    ] {
-        assert!(screen.contains_rect(label(&panel, item)));
-    }
-    let consent = label(&panel, "Find the ball").center();
-    for pressed in [true, false] {
-        draw(&mut app, click(consent, pressed));
-    }
-    for _ in 0..5 {
-        draw(&mut app, vec![]);
-    }
-    let panel = draw(&mut app, vec![]);
-    for item in ["Start laptop camera", "Back"] {
-        assert!(screen.contains_rect(label(&panel, item)));
-    }
-    assert!(
-        !panel
-            .shapes
-            .iter()
-            .any(|s| matches!(&s.shape, egui::Shape::Text(t)
-        if matches!(t.galley.text(), "Mark a photo" | "Compare detectors" | "Save samples")))
-    );
+    // Exercise the real controls while substituting a launcher that cannot
+    // start a GUI, access personal videos or record from a device.
+    app.quick.launch = |action, preferred| {
+        assert_eq!(action, "sessions");
+        Err(match preferred {
+            Some(video) => format!("Selected {}", video.display()),
+            None => "Video library".into(),
+        })
+    };
     let press = |app: &mut Dashboard, name: &str| {
         for _ in 0..4 {
             draw(app, vec![]);
@@ -366,43 +299,82 @@ async fn teaching_is_visible_at_minimum_width_and_opening_it_never_enables_captu
             draw(app, click(rect.center(), pressed));
         }
     };
-    press(&mut app, "Back");
-    let burst = root.join("bursts/example");
-    fs::create_dir_all(&burst).unwrap();
-    fs::write(burst.join("burst.json"), "{}").unwrap();
-    press(&mut app, "Find the ball");
+
+    app.board.recording = Some(now_ms());
+    app.board.microphone = Mic::Live;
+    app.board.samples.remaining = Some(Duration::from_secs(30));
+    let active = draw(&mut app, vec![]);
+    let indicator = label(&active, "Teaching");
+    assert!(indicator.left() > 176.);
+    assert!(indicator.right() < label(&active, "Photos on").left());
+    press(&mut app, "Teaching");
+    assert!(app.dialog.is_none());
+    assert_eq!(app.message.as_deref(), Some("Video library"));
+    app.message = None;
+    app.finish_guide(&ctx, Some(23));
+    assert!(app.dialog.is_none() && app.board.recording.is_some());
+
+    app.dialog = Some(Dialog::Replay);
+    app.replay.open_recording(root.join("recorded.zip"));
+    for _ in 0..5 {
+        draw(&mut app, vec![]);
+    }
+    let replay = draw(&mut app, vec![]);
+    let stop = label(&replay, "Stop photos");
+    let teaching = label(&replay, "Teaching");
+    assert!(stop.left() > label(&replay, "Replay").right());
+    assert!(stop.right() < teaching.left());
+    assert!(teaching.right() < label(&replay, "Calibrate room").left());
+    press(&mut app, "Teaching");
+    assert!(app.dialog == Some(Dialog::Replay));
+    let picked = format!("Selected {}", root.join("recorded.zip").display());
+    assert_eq!(app.quick.error.as_ref(), Some(&picked));
+    app.replay.open_recording(root.join("log.tracking.jsonl"));
+    press(&mut app, "Teaching");
+    assert!(app.dialog == Some(Dialog::Replay));
+    assert_eq!(app.quick.error.as_deref(), Some("Video library"));
+
+    app.board = Snapshot::default();
+    let (_tx, rx) = mpsc::channel();
+    app.inputs.scan = Some(rx);
+    app.finish_guide(&ctx, Some(23));
+    assert!(app.dialog == Some(Dialog::Cameras));
+    press(&mut app, "Laptop photos");
+    assert!(app.dialog == Some(Dialog::Photos));
     for _ in 0..5 {
         draw(&mut app, vec![]);
     }
     let panel = draw(&mut app, vec![]);
-    for item in [
-        "Mark a photo",
-        "Compare detectors",
-        "Collect more",
-        "Open samples",
-    ] {
+    assert!(screen.contains_rect(label(&panel, "Start laptop camera")));
+    assert!(!panel.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+        if matches!(t.galley.text(), "Back" | "Mark a photo" | "Save photos" | "Record a round" | "Improve scoring"))));
+
+    let burst = root.join("bursts/example");
+    fs::create_dir_all(&burst).unwrap();
+    fs::write(burst.join("burst.json"), "{}").unwrap();
+    app.board.cameras.entry(0).or_default().frame = now_ms();
+    app.finish_guide(&ctx, Some(24));
+    for _ in 0..5 {
+        draw(&mut app, vec![]);
+    }
+    let panel = draw(&mut app, vec![]);
+    for item in ["Mark a photo", "Open photos", "Save photos"] {
         assert!(screen.contains_rect(label(&panel, item)));
     }
-    press(&mut app, "Collect more");
-    app.board.cameras.entry(0).or_default().frame = now_ms();
+    app.finish_guide(&ctx, Some(23));
+    assert!(app.dialog == Some(Dialog::Recording));
+    app.settings.record_voice = false;
     for _ in 0..5 {
         draw(&mut app, vec![]);
     }
-    assert!(screen.contains_rect(label(&draw(&mut app, vec![]), "Save samples")));
-    press(&mut app, "Back");
-    press(&mut app, "Back");
-    app.settings.team = false;
-    press(&mut app, "Record a round");
-    press(&mut app, "Switch to Team");
-    app.board.cameras.get_mut(&0).unwrap().frame = now_ms();
-    for _ in 0..5 {
-        draw(&mut app, vec![]);
+    let panel = draw(&mut app, vec![]);
+    for item in ["Video only", "Start recording"] {
+        assert!(screen.contains_rect(label(&panel, item)));
     }
-    assert!(screen.contains_rect(label(&draw(&mut app, vec![]), "Record & review")));
     let mut live = app.worker.live.lock().unwrap();
     assert!(live.capture.is_none());
-    assert!(live.record_lesson().is_err());
-    assert!(live.snapshot(now_ms()).0.samples.remaining.is_none());
+    let board = live.snapshot(now_ms()).0;
+    assert!(board.samples.remaining.is_none() && board.recording.is_none());
     drop(live);
 
     // Click through an actual check, a correction and a removal. No real
@@ -695,7 +667,8 @@ async fn four_feeds_reach_referee_without_rendering_and_dialogs_draw() {
         Some(Dialog::Camera(1)),
         Some(Dialog::Audio),
         Some(Dialog::Recording),
-        Some(Dialog::Teaching),
+        Some(Dialog::CheckScore),
+        Some(Dialog::Photos),
         Some(Dialog::Replay),
         Some(Dialog::History),
         Some(Dialog::Help),

@@ -177,6 +177,14 @@ class LegacyWebM:
         self.team = meta.get("team") is True
         self.video_hash = storage.source_id(movie)
         self.source = storage.source_id(log) if self.path == log else self.video_hash
+        from video_library import webm_clock
+        self.times, self.duration = webm_clock(movie)
+        self.video = cv.VideoCapture(str(movie), cv.CAP_FFMPEG)
+        self.next = 0
+
+    @staticmethod
+    def decoded_clock(movie):
+        """Fallback for WebMs without a verified one-packet-per-frame clock."""
         probe = subprocess.run([
             "ffprobe", "-v", "error", "-protocol_whitelist", "file", "-select_streams", "v:0",
             "-show_frames", "-show_entries",
@@ -189,13 +197,11 @@ class LegacyWebM:
         if not frames or any((f["width"], f["height"]) != (1280, 720) for f in frames):
             raise ValueError("Expected a 1280 x 720 browser recording")
         pts = [float(f["best_effort_timestamp_time"]) for f in frames]
-        self.times = [round((t - pts[0]) * 1000) for t in pts]
-        if any(b < a for a, b in zip(self.times, self.times[1:])):
+        times = [round((t - pts[0]) * 1000) for t in pts]
+        if any(b < a for a, b in zip(times, times[1:])):
             raise ValueError("WebM presentation times are out of order")
         tail = frames[-1].get("duration_time", frames[-1].get("pkt_duration_time", 0))
-        self.duration = self.times[-1] + max(1, round(float(tail) * 1000))
-        self.video = cv.VideoCapture(str(movie), cv.CAP_FFMPEG)
-        self.next = 0
+        return times, times[-1] + max(1, round(float(tail) * 1000))
 
     def frame(self, i):
         # A VFR WebM can lack both cues and duration. OpenCV estimates a seek

@@ -53,7 +53,10 @@ impl Dashboard {
     pub(super) fn record_session(&mut self, ui: &mut Ui, now: f64) {
         self.microphones.poll();
         ui.spacing_mut().item_spacing.y = 12.;
-        ui.label("Save all camera views and tracking together for up to 15 minutes.");
+        ui.label("Ask everyone first. All camera views and tracking stay on this laptop. Recording stops after 15 minutes.");
+        if self.settings.team {
+            ui.weak("When you finish, open Teaching to review the video.");
+        }
         ui.horizontal(|ui| {
             for (voice, label) in [(true, "Video + mic"), (false, "Video only")] {
                 if Control::new(label)
@@ -116,7 +119,7 @@ impl Dashboard {
                     ui.colored_label(GREEN, "Laptop microphone selected");
                 }
             }
-            ui.label("The microphone records everyone in the room. Make sure everyone agrees before starting.");
+            ui.label("The microphone records everyone in the room.");
             ui.weak(
                 "Mute game sounds to hear your own count more clearly. Phone microphones stay off.",
             );
