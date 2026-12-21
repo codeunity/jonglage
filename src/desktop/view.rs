@@ -753,6 +753,14 @@ impl Dashboard {
         let count = self.board.cameras.len();
         let active = self.board.cameras.values().filter(|c| c.fresh(now)).count();
         if pending.is_none() {
+            if Control::new("Calibrate room").size(14.).icon("box").draw(
+                ui,
+                &self.assets,
+                area(inner.right() - 244., inner.top() - 4., 147., 34.),
+                "calibrate-room",
+            ) {
+                self.dialog = Some(Dialog::Room);
+            }
             p.text(
                 pos2(x, y),
                 LEFT,

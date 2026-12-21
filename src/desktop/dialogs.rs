@@ -6,13 +6,14 @@ impl Dashboard {
             return;
         };
         let (icon, title, width): (&str, &str, f32) = match dialog {
+            Dialog::Room => ("box", "Calibrate the room", 640.),
             Dialog::Recording => ("circle-dot", "Record session", 472.),
             Dialog::Cameras => ("video", "Camera setup", 634.),
             Dialog::Pair => ("smartphone", "Add phone camera", 394.),
             Dialog::Help => ("circle-help", "How to play", 456.),
             Dialog::History => ("history", "Rounds & decisions", 570.),
             Dialog::Audio => ("audio-lines", "Game sounds", 500.),
-            Dialog::Replay => ("box", "3D view & replay", 1380.),
+            Dialog::Replay => ("box", "Replay", 1380.),
             Dialog::Camera(id) => (
                 "video",
                 self.board
@@ -65,6 +66,14 @@ impl Dashboard {
                     centered(header.right_center() - vec2(15., 0.), 34., 34.),
                     "close",
                 );
+            if replay && Control::new("Calibrate room")
+                .size(14.)
+                .icon("box")
+                .tip("Combine cameras in Live 3D and future recordings. Existing sessions keep their saved views.")
+                .draw(ui, &self.assets, centered(header.right_center() - vec2(370., 0.), 160., 36.), "replay-calibrate")
+            {
+                self.dialog = Some(Dialog::Room);
+            }
             if replay && Control::new(if self.settings.auto_tracking {
                 "Auto-save tracking · On"
             } else {
@@ -93,6 +102,7 @@ impl Dashboard {
                     .max_height(height)
                     .auto_shrink([false, true])
                     .show(ui, |ui| match dialog {
+                        Dialog::Room => self.room_setup(ui, now),
                         Dialog::Recording => self.record_session(ui, now),
                         Dialog::Pair => self.pair(ui, ctx, now),
                         Dialog::Audio => self.audio(ui, now),
@@ -285,6 +295,24 @@ impl Dashboard {
     }
 
     fn help(&mut self, ui: &mut Ui) {
+        if !self.adapter.is_empty() {
+            ui.label(
+                egui::RichText::new("3D graphics")
+                    .font(bold(17.))
+                    .color(WHITE),
+            );
+            ui.label(&self.adapter);
+            #[cfg(windows)]
+            if Control::new("Windows graphics preference")
+                .size(14.)
+                .button(ui, &self.assets, "gpu-preference")
+                && let Err(e) = std::process::Command::new("explorer.exe")
+                    .arg("ms-settings:display-advancedgraphics")
+                    .spawn()
+            {
+                self.message = Some(format!("Unable to open graphics settings. {e}"));
+            }
+        }
         for (title, tip) in [
             (
                 "Set up your cameras",

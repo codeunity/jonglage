@@ -1,6 +1,8 @@
 #[cfg(feature = "desktop")]
 mod audit;
 #[cfg(feature = "desktop")]
+mod calibration;
+#[cfg(feature = "desktop")]
 mod capture;
 #[cfg(feature = "desktop")]
 mod desktop;
@@ -32,6 +34,15 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+// Standard hybrid GPU hints for this process. Windows per-app overrides
+// still work, including on laptops with only an integrated adapter.
+#[cfg(all(windows, feature = "desktop"))]
+#[unsafe(no_mangle)]
+pub static NvOptimusEnablement: u32 = 1;
+#[cfg(all(windows, feature = "desktop"))]
+#[unsafe(no_mangle)]
+pub static AmdPowerXpressRequestHighPerformance: u32 = 1;
 
 fn configured_port(name: &str, default: u16) -> Result<u16> {
     let value = match env::var(name) {
@@ -148,9 +159,21 @@ fn find_desktop_assets() -> io::Result<()> {
 
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
+    #[cfg(feature = "desktop")]
+    if env::args().any(|a| a == "--gpu-info") {
+        return desktop::gpu_info();
+    }
     let port = configured_port("PORT", 4173)?;
     let phone_port = configured_port("PHONE_PORT", port.saturating_add(1))?;
     let web = !cfg!(feature = "desktop") || env::args().any(|a| a == "--web");
+    #[cfg(feature = "desktop")]
+    if let Some(path) = env::args_os().skip_while(|a| a != "--fusion").nth(1) {
+        return replay::fusion_report(&std::path::PathBuf::from(path));
+    }
+    #[cfg(feature = "desktop")]
+    if let Some(path) = env::args_os().skip_while(|a| a != "--shadow").nth(1) {
+        return replay::shadow_report(&std::path::PathBuf::from(path));
+    }
     #[cfg(feature = "desktop")]
     if let Some(path) = env::args_os().skip_while(|a| a != "--audit").nth(1) {
         return audit::run(&std::path::PathBuf::from(path));

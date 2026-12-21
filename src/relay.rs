@@ -18,8 +18,10 @@ use tokio::{
     sync::{mpsc, oneshot},
     time::{Instant, timeout},
 };
+mod calibration;
 mod datagrams;
 mod heartbeat;
+pub use calibration::Profile;
 #[cfg(test)]
 mod tests;
 
@@ -81,6 +83,8 @@ struct Hub {
 }
 
 struct Phone {
+    profile: Option<Profile>,
+    still: Option<calibration::Pending>,
     name: String,
     link: Client,
     status: Option<(Observation, f64)>,
@@ -150,7 +154,7 @@ impl Phone {
         let transport = self.datagrams.offer(hash.filter(|_| connected));
         self.link
             .send(text(json!({"type":"peer","id":id,"name":self.name,
-            "connected":connected,"binary":1,"timing":1,"readback":1,"transport":transport})));
+            "connected":connected,"binary":1,"timing":1,"readback":1,"calibration":1,"transport":transport})));
     }
 
     fn notify(&self, id: &str, tx: &mpsc::Sender<NativeEvent>, connected: bool) {
@@ -214,6 +218,8 @@ impl Hub {
                     .or_insert_with(|| format!("Phone {number}"))
                     .clone();
                 let mut phone = Phone {
+                    profile: None,
+                    still: None,
                     name,
                     link: client,
                     status: None,
@@ -394,9 +400,16 @@ impl Relay {
             }
             (Endpoint::Phone(id), data) => {
                 let now = now_ms();
+                if let Message::Text(payload) = &data
+                    && self.calibration_message(id, tx, payload)?
+                {
+                    return Ok(None);
+                }
                 let observation: Observation = match data {
-                    Message::Text(data) => serde_json::from_str(&data).map_err(|_| ())?,
-                    Message::Binary(data) => Observation::decode(&data)?,
+                    Message::Text(data) if data.len() <= 32768 => {
+                        serde_json::from_str(&data).map_err(|_| ())?
+                    }
+                    Message::Binary(data) if data.len() <= 32768 => Observation::decode(&data)?,
                     _ => return Err(()),
                 };
                 if let Observation::Clock { sent_at } = observation {

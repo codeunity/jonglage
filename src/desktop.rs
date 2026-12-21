@@ -35,6 +35,7 @@ use tokio::sync::mpsc::Receiver;
 mod dialogs;
 mod live;
 mod recording;
+mod room;
 #[cfg(test)]
 mod tests;
 pub(crate) mod theme;
@@ -129,6 +130,7 @@ pub(crate) fn append_log(name: &str, data: &serde_json::Value) -> io::Result<()>
 
 #[derive(Clone, Copy, PartialEq)]
 enum Dialog {
+    Room,
     Recording,
     Cameras,
     Pair,
@@ -204,6 +206,8 @@ struct Feed {
 struct Dashboard {
     frame_times: VecDeque<f64>,
     last_sample: f64,
+    adapter: String,
+    setup: room::Setup,
     server: site::State,
     worker: Worker,
     board: Snapshot,
@@ -249,6 +253,8 @@ impl Dashboard {
         Self {
             frame_times: VecDeque::new(),
             last_sample: 0.,
+            adapter: String::new(),
+            setup: room::Setup::default(),
             server,
             worker,
             phone_error,
@@ -290,8 +296,10 @@ impl Dashboard {
             let p95 = (deltas.len() * 95).div_ceil(100) - 1;
             let interval = *deltas.select_nth_unstable_by(p95, f64::total_cmp).1;
             let fps = deltas.len() as f64 * 1000. / (now - self.frame_times[0]).max(1.);
-            Some(serde_json::json!({"at":now as u64,"updateFps":fps.round(),
-                "uiP95Ms":(interval*10.).round()/10., "reviewing":self.dialog==Some(Dialog::Replay)}))
+            Some(
+                serde_json::json!({"at":now as u64,"adapter":self.adapter,"updateFps":fps.round(),
+                "uiP95Ms":(interval*10.).round()/10., "reviewing":self.dialog==Some(Dialog::Replay),"room":self.replay.health(now)}),
+            )
         } else {
             None
         };
@@ -347,9 +355,10 @@ impl Dashboard {
                 }
             }
         }
-        for (id, name, obs) in packets {
-            self.replay.observe(id, &name, &obs);
+        for (id, name, obs, lens, at) in packets {
+            self.replay.input(id, &name, &obs, lens, at);
         }
+        self.poll_setup();
     }
     fn toggle_laptop(&mut self, ctx: &egui::Context) {
         if std::mem::take(&mut self.inputs.start_when_ready) {
@@ -490,6 +499,9 @@ impl Dashboard {
                 }
             });
         self.dialogs(ctx, now);
+        if self.dialog != Some(Dialog::Room) && self.setup.hd {
+            self.setup_mode(false);
+        }
         if old != self.settings {
             if self.settings.muted && !old.muted {
                 self.sound.stop();
@@ -555,9 +567,43 @@ pub fn run(
         Box::new(move |cc| {
             let mut app = Dashboard::new(&cc.egui_ctx, server, rx, error);
             if let Some(gl) = cc.gl.as_deref() {
+                app.adapter = gpu_name(gl);
                 app.replay.initialize_gl(gl);
             }
             Ok(Box::new(app))
+        }),
+    )?;
+    Ok(())
+}
+
+fn gpu_name(gl: &eframe::glow::Context) -> String {
+    use eframe::glow::{self, HasContext};
+    // SAFETY: called only from the app creator on the current GL thread.
+    unsafe { gl.get_parameter_string(glow::RENDERER) }
+}
+
+/// Exercise the actual installed executable's driver selection without
+/// acquiring devices, opening sockets or writing a settings file.
+pub fn gpu_info() -> crate::Result<()> {
+    struct Probe;
+    impl eframe::App for Probe {
+        fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_visible(false)
+            .with_inner_size([64., 64.]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Jonglage",
+        options,
+        Box::new(|cc| {
+            let gl = cc.gl.as_deref().ok_or("Missing OpenGL context")?;
+            println!("{}", gpu_name(gl));
+            Ok(Box::new(Probe))
         }),
     )?;
     Ok(())

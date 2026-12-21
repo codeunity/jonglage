@@ -33,7 +33,7 @@
         </div>
         <button id="dim" type="button" hidden>Dim &amp; lock controls</button>
         <button id="reload" type="button" hidden>Reload page</button>
-        <small>Video and tracking go to your laptop over Wi-Fi. Your phone’s microphone stays off. Recordings can include the laptop microphone. Keep this page open.</small>
+        <small>Video and tracking go to your laptop over Wi-Fi. During calibration, the laptop can request full-resolution photos. Your phone’s microphone stays off. Recordings can include the laptop microphone. Keep this page open.</small>
       </div>
       <div id="preview">
         <video playsinline muted aria-label="Live phone camera preview"></video>
@@ -48,6 +48,7 @@
           <span id="diagnostics" hidden></span>
           <span id="recording" role="status" hidden>Recording on laptop</span>
         </div>
+        <span id="calibrationNotice" role="status" hidden></span>
         <div id="status" hidden>
           <span id="tracking">Looking for the ball</span>
           <span id="players">Starting player detection</span>
@@ -60,6 +61,7 @@
       <strong id="guardTitle">Controls locked</strong>
       <p id="guardState" role="status"></p>
       <p id="guardRecording" hidden>Recording on laptop</p>
+      <p id="guardCalibration" role="status" hidden></p>
       <p id="guardHelp">Leave this page open. The power button pauses the camera.</p>
       <p id="guardWake" role="status"></p>
       <button id="unlock" type="button">Unlock controls</button>

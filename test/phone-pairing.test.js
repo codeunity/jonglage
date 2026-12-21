@@ -224,3 +224,59 @@ for (const flow of ['legacy cookie','laptop approval']) {
     assert.equal(sockets.length,4,'Stop must also cancel delayed reconnects')
   })
 }
+
+test('only an opted-in paired laptop can request one calibration still per capture',async t=>{
+  t.mock.timers.enable({apis:['setTimeout','setInterval']})
+  const {global} = setup(t,()=>reply(204))
+  const track = {readyState:'live',stop(){this.readyState='ended'},getSettings:()=>({deviceId:'rear'})}
+  const element = phonePage(global,async()=>({getTracks:()=>[track],getVideoTracks:()=>[track]}))
+  Object.assign(element('video'),{play:async()=>{},requestVideoFrameCallback:()=>1,cancelVideoFrameCallback(){},
+    videoWidth:1280,videoHeight:720,style:{},readyState:4})
+  Object.assign(element('#preview'),{clientWidth:320,clientHeight:180})
+  const packets=[],sockets=[]
+  const packet = type=>new Promise(resolve=>{
+    wait.set(type,resolve)
+  })
+  const wait = new Map()
+  global('WebSocket',class {
+    static OPEN = 1
+    readyState=1
+    constructor(url) { this.url=url.href; sockets.push(this) }
+    send(json) {
+      const data=JSON.parse(json)
+      packets.push(data)
+      wait.get(data.type)?.(data)
+    }
+    close() {this.readyState=3}
+    receive(data) { this.onmessage({data:JSON.stringify(data)}) }
+  })
+  await import('../public/phone.js?calibration')
+  await next()
+  document.createElement=()=>({
+    getContext:()=>({translate(){},scale(){},rotate(){},drawImage(){}}),
+    toBlob(fn) {fn({type:'image/jpeg',size:128})}
+  })
+  global('FileReader',class {
+    readAsDataURL() {this.result='data:image/jpeg;base64,/9j/AA==';this.onload()}
+  })
+  const toggle=element('#toggle')
+  toggle.dispatchEvent(new Event('click'))
+  await next()
+  const ws=sockets[0], connected={type:'peer',connected:true,name:'Phone 1',binary:1}
+  ws.onopen()
+  ws.receive(connected)
+  ws.receive({type:'calibrate',request:1})
+  assert.ok(!packets.some(({type})=>type==='profile' || type==='calibration'))
+  const profile=packet('profile')
+  ws.receive({...connected,calibration:1})
+  const {lens}=await profile
+  const still=packet('calibration')
+  ws.receive({type:'calibrate',request:2})
+  assert.deepEqual(await still,{type:'calibration',request:2,lens,width:1280,height:720,jpeg:'/9j/AA=='})
+  ws.receive({type:'calibrate',request:2})
+  ws.receive({...connected,connected:false})
+  ws.receive({type:'calibrate',request:3})
+  toggle.dispatchEvent(new Event('click'))
+  assert.equal(packets.filter(p=>p.type==='calibration').length,1)
+  assert.equal(track.readyState,'ended')
+})

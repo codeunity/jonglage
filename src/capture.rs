@@ -15,6 +15,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tracker::NativeDetector;
+mod outfit;
 
 pub const WIDTH: usize = 480;
 pub const HEIGHT: usize = 270;
@@ -113,6 +114,8 @@ fn now_ms() -> f64 {
 }
 
 pub struct Capture {
+    pub device: String,
+    pub setup: bool,
     child: Child,
     state: Shared,
     epoch: Arc<AtomicU64>,
@@ -120,6 +123,10 @@ pub struct Capture {
 
 impl Capture {
     pub fn start(name: &str, epoch: Arc<AtomicU64>) -> Result<Self, String> {
+        Self::start_mode(name, epoch, false)
+    }
+
+    pub fn start_mode(name: &str, epoch: Arc<AtomicU64>, setup: bool) -> Result<Self, String> {
         if name.trim().is_empty() {
             return Err("Choose a laptop camera first.".to_owned());
         }
@@ -136,14 +143,21 @@ impl Capture {
             "-i",
         ])
         .arg(format!("video={name}"));
-        Self::spawn(cmd, epoch)
+        let mut cap = Self::spawn_mode(cmd, epoch, setup)?;
+        cap.device = name.to_owned();
+        Ok(cap)
     }
 
-    fn spawn(mut cmd: Command, epoch: Arc<AtomicU64>) -> Result<Self, String> {
+    #[cfg(test)]
+    fn spawn(cmd: Command, epoch: Arc<AtomicU64>) -> Result<Self, String> {
+        Self::spawn_mode(cmd, epoch, false)
+    }
+    fn spawn_mode(mut cmd: Command, epoch: Arc<AtomicU64>, setup: bool) -> Result<Self, String> {
         // Keep the sensor aspect ratio. Avoid software frame duplication,
         // which corrupts the timing of reversals on a slow camera.
+        let (w, h) = if setup { (1280, 720) } else { (WIDTH, HEIGHT) };
         let filter = format!(
-            "scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2"
+            "scale={w}:{h}:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
         );
         let mut child = cmd
             .args([
@@ -186,13 +200,21 @@ impl Capture {
         let reader = state.clone();
         let current = epoch.clone();
         thread::spawn(move || {
-            read_frames(stdout, tx, &reader, &current);
+            if setup {
+                // Same DirectShow input and framing, larger output only while
+                // setting up. Keep full-size pixels off the gameplay path.
+                read_setup(stdout, &reader, &current);
+            } else {
+                read_frames(stdout, tx, &reader, &current);
+            }
             reader.lock().unwrap().error = Some(
                 "Laptop camera stopped. Check Windows camera access and close other apps using it."
                     .to_owned(),
             );
         });
         Ok(Self {
+            device: String::new(),
+            setup,
             child,
             state,
             epoch,
@@ -218,6 +240,30 @@ impl Capture {
 
     pub fn error(&self) -> Option<String> {
         self.state.lock().unwrap().error.clone()
+    }
+}
+
+fn read_setup(mut input: impl Read, state: &Shared, epoch: &AtomicU64) {
+    loop {
+        let mut pixels = vec![0; 1280 * 720 * 4];
+        if input.read_exact(&mut pixels).is_err() {
+            break;
+        }
+        let frame = Frame {
+            stamp: Stamp {
+                width: 1280,
+                height: 720,
+                captured_at: now_ms(),
+                epoch: epoch.load(Ordering::Acquire),
+            },
+            captured: Instant::now(),
+            pixels: Arc::new(pixels),
+        };
+        let mut s = state.lock().unwrap();
+        s.preview = Some(frame);
+        if let Some(wake) = &s.wake {
+            wake.notify_one();
+        }
     }
 }
 
@@ -335,6 +381,7 @@ fn read_frames(
 
 fn pose_loop(rx: mpsc::Receiver<Frame>, state: &Shared, epoch: &AtomicU64) -> Result<(), String> {
     let mut pose = Pose::new()?;
+    let mut outfits = outfit::Outfits::default();
     state.lock().unwrap().push(Observation::PoseStatus {
         state: Status::Ready,
         detail: String::new(),
@@ -361,7 +408,7 @@ fn pose_loop(rx: mpsc::Receiver<Frame>, state: &Shared, epoch: &AtomicU64) -> Re
             .map(|p| Player {
                 id: p.id,
                 shirt: p.shirt,
-                appearance: None,
+                appearance: outfits.observe(&p, &pixels, captured),
                 landmarks: p
                     .landmarks
                     .into_iter()

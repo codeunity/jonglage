@@ -1,6 +1,7 @@
 //! The referee is woken by observations, independently of paint, JPEG
 //! decoding and window focus. Only a snapshot crosses into the renderer.
 use super::*;
+use crate::calibration::{self, Lens, Rig};
 use std::sync::{Mutex, Weak};
 use tokio::sync::Notify;
 
@@ -186,6 +187,8 @@ impl Camera {
 
 #[derive(Default)]
 struct Source {
+    profile: Option<relay::Profile>,
+    lens: Option<Arc<Lens>>,
     camera: Camera,
     ages: VecDeque<(f64, u16)>,
     preview: Option<Pixels>,
@@ -289,7 +292,7 @@ pub(super) enum Action {
 }
 
 type Saving = thread::JoinHandle<Result<PathBuf, String>>;
-type Packet = (u32, String, Observation);
+type Packet = (u32, String, Observation, Option<Arc<Lens>>, f64);
 
 /// The video recorder already includes all observations,
 /// so never run both writers for the same frames. Finish segments off the
@@ -344,6 +347,8 @@ impl Tracking {
 
 pub(super) struct Live {
     pub display: Option<serde_json::Value>,
+    pub rig: Rig,
+    pub setup_still: Option<(f64, Arc<Vec<u8>>)>,
     pub wake: Arc<Notify>,
     pub ctx: egui::Context,
     pub relay: relay::Relay,
@@ -424,6 +429,8 @@ impl Worker {
         let wake = Arc::new(Notify::new());
         let live = Arc::new(Mutex::new(Live {
             display: None,
+            rig: Rig::load(),
+            setup_still: None,
             wake: wake.clone(),
             ctx,
             relay,
@@ -535,6 +542,14 @@ async fn pump(state: Weak<Mutex<Live>>, wake: Arc<Notify>, mut rx: Receiver<Nati
 }
 
 impl Live {
+    pub fn install_rig(&mut self, rig: Rig) {
+        self.rig = rig;
+        for s in self.sources.values_mut() {
+            s.profile = None;
+            s.lens = None;
+        }
+        self.replay.clear();
+    }
     fn number(&self, remote: &str) -> Option<u32> {
         self.sources
             .iter()
@@ -606,14 +621,51 @@ impl Live {
         }
         self.game.input(id, &data);
         source.observe(&data, arrival, now, &self.relay);
+        let camera = &source.camera;
+        let profile = if id == 0 {
+            Some(calibration::laptop_profile())
+        } else {
+            self.relay.profile(&camera.remote)
+        };
+        if source.profile != profile {
+            source.lens = profile.as_ref().and_then(|p| {
+                let device = if id == 0 {
+                    &self.capture.as_ref()?.device
+                } else {
+                    &camera.remote
+                };
+                self.rig
+                    .cameras
+                    .get(&calibration::key(device, p))
+                    .cloned()
+                    .map(Arc::new)
+            });
+            if id != 0
+                && source.lens.is_some()
+                && let Some(p) = &profile
+            {
+                self.relay.hold_profile(&camera.remote, p);
+            }
+            source.profile = profile;
+        }
+        let lens = source
+            .lens
+            .as_ref()
+            .filter(|l| match &data {
+                Observation::Frame { stamp, .. } | Observation::Pose { stamp, .. } => {
+                    l.matches(stamp.width.into(), stamp.height.into())
+                }
+                _ => false,
+            })
+            .cloned();
         let name = &source.camera.name;
         if let Some(rec) = self.recording.as_ref().or(self.tracking.current.as_ref()) {
-            rec.observe(now, id, name, &data);
+            rec.observation(now, id, name, &data, lens.clone(), arrival);
         }
         if self.replay.len() >= 512 {
             self.replay.pop_front();
         }
-        self.replay.push_back((id, name.clone(), data));
+        self.replay.push_back((id, name.clone(), data, lens, now));
     }
     fn pixels(&mut self, id: u32, frame: Option<Pixels>) {
         let Some(source) = self.sources.get_mut(&id) else {
@@ -638,6 +690,7 @@ impl Live {
         }
     }
     pub fn camera(&mut self, next: Option<Capture>) -> Option<Capture> {
+        self.setup_still = None;
         self.remove(0);
         if let Some(c) = &next {
             self.sources.insert(
@@ -659,6 +712,19 @@ impl Live {
             self.input(0, obs, arrived);
         }
         if let Some(rgba) = self.capture.as_ref().and_then(Capture::preview) {
+            if self.capture.as_ref().is_some_and(|c| c.setup) {
+                let now = now_ms();
+                self.setup_still = Some((now, rgba.clone()));
+                if let Some(s) = self.sources.get_mut(&0) {
+                    s.camera.frame = now;
+                    s.preview = Some(Pixels {
+                        size: [1280, 720],
+                        rgba,
+                        mark: None,
+                    });
+                }
+                return;
+            }
             let mark = self.sources.get(&0).and_then(|s| s.camera.ball);
             self.pixels(
                 0,

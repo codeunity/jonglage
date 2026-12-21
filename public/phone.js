@@ -1,7 +1,7 @@
 import { phoneLink } from './phone-link.js'
 import { CameraStart } from './camera-start.js'
 import { cameraTabs } from './camera-tabs.js'
-import { PhoneVideo } from './phone-video.js'
+import { CalibrationFeed, PhoneVideo, uprightCanvas } from './phone-video.js'
 import { FramingGuide, telemetry } from './framing.js'
 import { Tracker } from './vision.js'
 import { Preview, previewFrame } from './preview.js'
@@ -20,6 +20,8 @@ const guard = document.querySelector('#guard')
 const guardState = document.querySelector('#guardState')
 const guardWake = document.querySelector('#guardWake')
 const guardRecording = document.querySelector('#guardRecording')
+const calibrationNotice = document.querySelector('#calibrationNotice')
+const guardCalibration = document.querySelector('#guardCalibration')
 const unlock = document.querySelector('#unlock')
 const connection = document.querySelector('#connection')
 const cameraName = document.querySelector('#cameraName')
@@ -107,6 +109,7 @@ async function checkLink(join = false) {
 }
 
 let stream, socket, reconnectTimer, wakeLock, cancelFrames, watchdog
+let calibration, calibrationTimer
 let peerConnected = false
 const trackingLink = new TrackingLink()
 let frameAt = 0
@@ -136,6 +139,28 @@ function warn(message) {
 
 function send(message) {
   if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message))
+}
+
+function calibrationMessage(message) {
+  clearTimeout(calibrationTimer)
+  for (const notice of [calibrationNotice,guardCalibration]) {
+    notice.hidden = !message
+    notice.textContent = message
+  }
+  if (message) calibrationTimer = setTimeout(()=>calibrationMessage(''),1800)
+}
+
+function calibrationFeed(client) {
+  const active = stream
+  const current = ()=>client===socket && client.readyState===WebSocket.OPEN &&
+    peerConnected && active===stream && calibration===feed
+  const feed = new CalibrationFeed({
+    video,track:active.getVideoTracks()[0],
+    live:()=>current() && !document.hidden && performance.now()-frameAt<1000,
+    send:message=>{ if (current()) send(message) },
+    announce:message=>{ if (current()) calibrationMessage(message) }
+  })
+  return feed
 }
 
 function sendFrame(type, capturedAt, data, capture) {
@@ -213,6 +238,8 @@ function disconnect() {
   trackingLink.close()
   preview.close()
   encoding = previewCanvas = null
+  calibration = null
+  calibrationMessage('')
   socket?.close()
   socket = null
   setConnection('Camera paused')
@@ -249,7 +276,20 @@ function connect() {
       setConnection(message.connected ? 'Connected to laptop' : 'Waiting for laptop…', message.connected)
       if (peerConnected) preview.open(client, link.id)
       else preview.close()
+      calibration = peerConnected && message.calibration===1 ? calibrationFeed(client) : null
+      calibration?.refresh(turns)
       resetView()
+    }
+    if (message.type === 'calibrated' && calibration) {
+      const source = videoLoad
+      Promise.resolve(calibration.refresh(turns)).then(lens=>{
+        if (lens && lens===message.lens && source===videoLoad) source.fixedSource = true
+      })
+    }
+    if (message.type === 'calibrate' && calibration) {
+      // Keep exactly this capture mode for the remaining shots and gameplay.
+      videoLoad.fixedSource = true
+      calibration.capture(message.request,turns)
     }
     if (message.type === 'reset') {
       // Start a new flight on every phone, even without a laptop feed.
@@ -268,6 +308,8 @@ function connect() {
   client.onclose = event => {
     if (client !== socket) return
     socket = null
+    calibration = null
+    calibrationMessage('')
     clearTimeout(clockTimer)
     trackingLink.close()
     preview.close()
@@ -310,13 +352,9 @@ function updateGeometry(force = false) {
   height = h
   if (turns) {
     // Neither tracker nor the outgoing preview needs a full-resolution copy.
-    const scale = Math.min(1, PREVIEW_EDGE / Math.max(width, height))
-    upright.width = Math.round(width * scale)
-    upright.height = Math.round(height * scale)
-    rotated.translate(upright.width / 2, upright.height / 2)
-    rotated.scale(upright.width / width, upright.height / height)
-    rotated.rotate(turns * Math.PI / 2)
+    uprightCanvas(upright,video,turns,PREVIEW_EDGE)
   }
+  calibration?.refresh(turns)
   layout()
   resetView()
   updateDiagnostics()
@@ -439,6 +477,7 @@ function processFrame(frame, now, capture) {
   }
   frameCount++
   if (frameAt - fpsStart >= 1000) {
+    calibration?.refresh(turns)
     stats = telemetry(tracker,pose,frameCount * 1000 / (frameAt - fpsStart))
     if (peerConnected) pose.observeCamera(stats)
     updateDiagnostics(Math.round(stats.fps))

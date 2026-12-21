@@ -1,7 +1,16 @@
-//! Camera-local depth estimates for review only. The scorer sees the original
-//! observations. Combined views are used only when saved with a calibration.
-use crate::desktop::theme::{Assets, Control, Kind};
+//! Calibrated live and recorded views share a capture-time world tracker.
+//! Older takes and uncalibrated angles retain camera-local depth estimates.
+use crate::calibration::Lens;
+use std::sync::Arc;
+mod estimate;
+mod fusion_report;
+pub(crate) use fusion_report::report as fusion_report;
+mod library;
+mod panel;
+mod world;
+use crate::desktop::theme::{Assets, Control};
 use crate::packets::{Appearance, Ball, Observation, Player, Stamp};
+pub(crate) use world::report as shadow_report;
 mod ball_shader;
 mod office;
 mod people;
@@ -20,6 +29,10 @@ use std::{
 };
 
 const HISTORY: f64 = 30_000.;
+// At 3-4 pose scans/second a single slow scan used to erase every player
+// for part of the interval. Bound the hold independently of ball timing.
+const POSE_GAP: f64 = 550.;
+const BALL_RADIUS: f32 = 0.082;
 const JOINTS: [usize; 17] = [
     0, 11, 12, 23, 24, 13, 14, 15, 16, 19, 20, 25, 26, 27, 28, 31, 32,
 ];
@@ -40,6 +53,8 @@ struct Skeleton {
 #[derive(Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Frame {
+    #[serde(skip)]
+    views: world::Views,
     t: f64,
     players: Vec<Skeleton>,
     ball: Option<[f32; 4]>,
@@ -52,10 +67,139 @@ struct Rally {
     start: f64,
     stop: f64,
     points: Vec<f64>,
+    // Rotation can split a rally. Earlier points have no timestamps in
+    // this file and must never be treated as new contacts by the 3D audit.
+    #[serde(skip)]
+    carried: usize,
+    #[serde(skip)]
+    unfinished: bool,
+}
+
+impl Rally {
+    fn total(&self) -> usize {
+        self.carried + self.points.len()
+    }
+
+    fn score_at(&self, time: f64) -> String {
+        let count = self.carried + self.points.partition_point(|t| *t <= time);
+        let total = self.total();
+        let noun = if total == 1 { "touch" } else { "touches" };
+        if self.unfinished {
+            let unit = if count == 1 { "touch" } else { "touches" };
+            return format!("{count} {unit} so far");
+        }
+        if count < total {
+            format!("{count} of {total} {noun}")
+        } else {
+            format!("{total} {noun}")
+        }
+    }
+}
+
+// A single clipped ankle can bias a distant ball's height by more than
+// half a metre. Require consistent support across separate pose frames.
+#[derive(Clone, Default)]
+struct Horizon {
+    samples: VecDeque<(f64, f32)>,
+    estimate: Option<(f64, f32)>,
+}
+
+impl Horizon {
+    fn observe(&mut self, time: f64, value: f32) {
+        if self.samples.back().is_some_and(|p| p.0 >= time) {
+            return;
+        }
+        while self.samples.len() >= 9 || self.samples.front().is_some_and(|p| time - p.0 > 3000.) {
+            self.samples.pop_front();
+        }
+        self.samples.push_back((time, value));
+        if self.samples.len() < 3 {
+            return;
+        }
+        let mut values = [0.; 9];
+        let recent = &mut values[..self.samples.len()];
+        for (out, sample) in recent.iter_mut().zip(&self.samples) {
+            *out = sample.1;
+        }
+        recent.sort_unstable_by(f32::total_cmp);
+        let median = recent[recent.len() / 2];
+        if recent
+            .iter()
+            .filter(|v| (**v - median).abs() < 0.06)
+            .count()
+            >= 3
+        {
+            let previous = self.at(time);
+            self.estimate = Some((time, previous + 0.12 * (median - previous)));
+        }
+    }
+
+    fn at(&self, time: f64) -> f32 {
+        let Some((last, value)) = self.estimate else {
+            return 0.5;
+        };
+        // A brief occlusion is normal. After four seconds without support,
+        // blend back to the neutral camera instead of freezing a stale fit.
+        let weight = ((last + 8000. - time) / 4000.).clamp(0., 1.) as f32;
+        0.5 + weight * (value - 0.5)
+    }
+}
+
+// Display only. A quarter pixel of radius noise on a distant 4 px ball
+// can otherwise turn into tens of centimetres of apparent depth motion.
+#[derive(Clone, Copy)]
+struct StillBall {
+    since: f64,
+    last: f64,
+    count: u32,
+    origin: [f32; 3],
+    mean: [f32; 3],
+}
+
+impl StillBall {
+    fn sample(state: &mut Option<Self>, b: &Ball, t: f64, aspect: f32) -> Option<[f32; 3]> {
+        let current = [b.x as f32, b.y as f32, b.r as f32];
+        if let Some(s) = state {
+            let [x, y, r] = s.origin;
+            // Compare against a fixed anchor. Comparing only the previous
+            // frame would make a slowly rolling ball stick indefinitely.
+            if !b.hit
+                && t - s.last <= 150.
+                && (current[0] - x).hypot((current[1] - y) / aspect) < r * 0.4
+                && (current[2] - r).abs() < r * 0.15
+            {
+                s.last = t;
+                if s.count >= 5 && t - s.since >= 250. {
+                    return Some(s.mean);
+                }
+                s.count += 1;
+                for (mean, v) in s.mean.iter_mut().zip(current) {
+                    *mean += (v - *mean) / s.count as f32;
+                }
+                return None;
+            }
+        }
+        *state = Some(Self {
+            since: t,
+            last: t,
+            count: 1,
+            origin: current,
+            mean: current,
+        });
+        None
+    }
 }
 
 #[derive(Clone, Default)]
 struct Clip {
+    // Recording-local order associates a raw feed with its measured room contributions.
+    camera_ids: Vec<u32>,
+    composite: bool,
+    local_people: world::LocalPeople,
+    fused: bool,
+    estimated: bool,
+    drift: bool,
+    checks: VecDeque<world::Check>,
     name: String,
     // Only angles from one take in the current archive share a timeline.
     angle_group: Option<usize>,
@@ -66,10 +210,11 @@ struct Clip {
     rallies: Vec<Rally>,
     geometry: (u16, u16, u64),
     cut_next: bool,
-    horizon: Option<f32>,
+    horizon: Horizon,
     room: Option<RoomPose>,
     pose_lag: Option<f64>,
     depth: Option<(f64, f32)>,
+    still: Option<StillBall>,
 }
 
 impl Clip {
@@ -81,17 +226,22 @@ impl Clip {
         }
         let geometry = (stamp.width, stamp.height, stamp.epoch);
         if geometry != self.geometry {
-            // A reset, pause or rotation changes the tracker epoch. Keep the
-            // rally on the original timeline, but never blend across the cut.
+            // Flight stops at every score reset. Relearn the room and
+            // players only on a real image-geometry change.
+            let resized = (stamp.width, stamp.height) != (self.geometry.0, self.geometry.1);
             self.cut_next = !self.frames.is_empty();
             self.geometry = geometry;
             self.depth = None;
-            self.horizon = None;
-            self.pose_lag = None;
-            if let Some((last, _)) = self.poses.back()
-                && *last < t
-            {
-                self.poses.push_back((t.next_down(), vec![]));
+            self.still = None;
+            if resized {
+                self.horizon = Horizon::default();
+                self.pose_lag = None;
+                self.local_people = Default::default();
+                if let Some((last, _)) = self.poses.back()
+                    && *last < t
+                {
+                    self.poses.push_back((t.next_down(), vec![]));
+                }
             }
         }
         let aspect = stamp.width as f32 / stamp.height as f32;
@@ -108,10 +258,11 @@ impl Clip {
                             .map_or(lag, |previous| previous * 0.85 + lag * 0.15),
                     );
                 }
-                let poses = players
+                let mut poses = players
                     .iter()
-                    .filter_map(|p| self.project(p, aspect, focal))
+                    .filter_map(|p| self.project(p, aspect, focal, t))
                     .collect();
+                self.local_people.update(&mut poses, t);
                 self.poses.push_back((t, poses));
             }
             Observation::Frame { result, .. } => {
@@ -122,6 +273,8 @@ impl Clip {
                     .as_ref()
                     .filter(|b| b.r > 0.)
                     .map(|b| self.ball(b, t, aspect, focal));
+                // Preserve the anchor through brief missed reads. A new
+                // measurement outside its tolerance releases it immediately.
                 if let Some(end) = ball
                     && !self.cut_next
                     && self.frames.back().is_some_and(|f| f.ball.is_none())
@@ -164,6 +317,18 @@ impl Clip {
         };
         let Some(start) = first.ball else { return };
         let dt = (t - first.t) as f32;
+        if self.still.is_some_and(|s| t - s.since >= 250.)
+            && start[..3] == end[..3]
+            && start[3].min(end[3]) >= 0.6
+        {
+            // Same settled position on both sides. A flight arc across a
+            // missed sample would show a bounce that never happened.
+            for f in self.frames.range_mut(i + 1..) {
+                f.ball = Some(end);
+                f.ball_estimated = true;
+            }
+            return;
+        }
         if !(1.0..=150.).contains(&dt)
             || start[3].min(end[3]) < 0.6
             || start[1].min(end[1]) < 0.18
@@ -185,7 +350,7 @@ impl Clip {
         }
     }
 
-    fn project(&mut self, p: &Player, aspect: f32, focal: f32) -> Option<Skeleton> {
+    fn project(&mut self, p: &Player, aspect: f32, focal: f32, t: f64) -> Option<Skeleton> {
         let visible = |i: usize| p.landmarks.get(i).filter(|v| v.visibility >= 0.3);
         let midpoint = |i| match (visible(i), visible(i + 1)) {
             (Some(a), Some(b)) => Some([
@@ -201,33 +366,100 @@ impl Clip {
         if size < 0.035 || sy - hy > size * 0.5 {
             return None;
         }
-        // Approximate metric scale from the torso and support height from
-        // the lowest visible foot. Preserve measured depth relative to hips.
-        let depth = (0.51 * focal / size).clamp(1.05, 9.);
+        // A foreground object at the bottom edge can also produce very
+        // confident ankles at the image boundary. Don't use those ankles
+        // to validate an inverted upper body confined to the bottom fifth.
+        if sy >= hy && hy > 0.80 && visible(0).is_none_or(|head| head.y > 0.80) {
+            return None;
+        }
+        // MediaPipe gives depth in metres relative to the hips. A torso
+        // leaning toward or away from the camera occupies less of the
+        // image, even though its actual length has not changed.
+        let pair_z = |i| Some(((visible(i)?.z? + visible(i + 1)?.z?) * 0.5) as f32);
+        let lean = pair_z(11)
+            .zip(pair_z(23))
+            .map_or(0., |(s, h)| (s - h).clamp(-0.43, 0.43));
+        let projected = (0.51_f32.powi(2) - lean * lean).sqrt();
+        let scale = (projected / size).clamp(1.05 / focal, 9. / focal);
         let sole = (27..33)
             .filter_map(visible)
             .map(|p| p.y as f32)
             .reduce(f32::max);
-        let mut height = 0.94;
-        if let Some(y) = sole {
-            let support = (y - hy) * depth / focal + 0.045;
-            if (0.60..1.18).contains(&support) {
+        // The detector can fit a whole, high-confidence body to a narrow
+        // strip of the image. Never place a sideways torso with its feet
+        // beside its head at the default standing height. A supporting
+        // leg still permits a deep bend, a seated lean or a high kick.
+        let support = sole.map(|y| (y - hy) * scale + 0.045);
+        if hy - sy < 0.45 * size
+            && support.is_none_or(|h| h < 0.28)
+            && !(25..=26)
+                .filter_map(visible)
+                .any(|k| k.visibility >= 0.5 && (k.y as f32 - hy) * scale > 0.28)
+        {
+            return None;
+        }
+        let raw_depth = scale * focal;
+        // A brief occlusion in a crowd can obscure one hip or one entire
+        // scan. An empty set also marks a camera cut, so never cross it.
+        let previous = self
+            .poses
+            .iter()
+            .rev()
+            .take_while(|(time, people)| {
+                !people.is_empty() && (0.0..=POSE_GAP).contains(&(t - time))
+            })
+            .find_map(|(time, people)| {
+                let k = &people.iter().find(|q| q.id == p.id)?.k;
+                let (a, b) = (k[23]?, k[24]?);
+                Some(((t - time) as f32, (a[1] + b[1]) * 0.5, (a[2] + b[2]) * 0.5))
+            });
+        // Torso pixel noise causes much larger errors along the viewing
+        // axis than across it. Smooth only range, with a shorter response
+        // for sparse phone scans. Preserve lean, limb lengths and kicks.
+        let depth = previous.map_or(raw_depth, |(dt, _, last)| {
+            let limit = 0.07 + 0.0035 * dt;
+            last + (raw_depth - last).clamp(-limit, limit) * (dt / (dt + 95.))
+        });
+        let mut height = previous.map_or(0.94, |(_, h, _)| h);
+        if let Some((y, support)) = sole.zip(support) {
+            // In a chair the knees are near hip level with the feet well
+            // below them. Never use that posture to calibrate the room.
+            let seated = (0.28..0.72).contains(&support)
+                && (25..=26).filter_map(visible).any(|k| {
+                    k.visibility >= 0.5
+                        && (k.y as f32 - hy).abs() * scale < 0.22
+                        && (y - k.y as f32) * scale > 0.22
+                });
+            if seated || (0.60..1.18).contains(&support) {
                 height = support;
-                if hy - sy > size * 0.86 {
-                    let horizon = (y - 0.93 * size / 0.51).clamp(-0.65, 1.1);
-                    self.horizon =
-                        Some(self.horizon.map_or(horizon, |v| v * 0.93 + horizon * 0.07));
+                // A partly visible person can still be drawn, but should
+                // not set the floor for all other objects in this camera.
+                let foot = |side: usize| {
+                    (27 + side..33)
+                        .step_by(2)
+                        .filter_map(visible)
+                        .any(|q| q.visibility >= 0.55 && y - (q.y as f32) < size * 0.45)
+                };
+                if lean.abs() < 0.17
+                    && hy - sy > size * 0.86
+                    && y < 0.985
+                    && (0.72..1.12).contains(&support)
+                    && foot(0)
+                    && foot(1)
+                {
+                    let horizon = (y - 0.93 / scale).clamp(-0.65, 1.1);
+                    self.horizon.observe(t, horizon);
                 }
             }
         }
         let mut k = vec![None; 33];
         for i in JOINTS {
             if let Some(q) = visible(i) {
-                let z = depth + (q.z.unwrap_or_default() as f32).clamp(-1.2, 1.2);
+                let dz = (q.z.unwrap_or_default() as f32).clamp(-1.2, 1.2);
                 k[i] = Some([
-                    (q.x as f32 - 0.5) * aspect * z / focal,
-                    (height + (hy - q.y as f32) * depth / focal).max(0.03),
-                    z,
+                    (hx - aspect * 0.5) * depth / focal + (q.x as f32 * aspect - hx) * scale,
+                    (height + (hy - q.y as f32) * scale).max(0.03),
+                    depth + dz,
                 ]);
             }
         }
@@ -236,7 +468,7 @@ impl Clip {
             .as_ref()
             .and_then(|a| a.shirt)
             .or_else(|| p.shirt.map(|rgb| rgb.map(|c| c as u8)))
-            .map(shirt);
+            .map(people::cloth);
         Some(Skeleton {
             id: p.id,
             k,
@@ -247,8 +479,11 @@ impl Clip {
     }
 
     fn ball(&mut self, b: &Ball, t: f64, aspect: f32, focal: f32) -> [f32; 4] {
-        let mut z = (0.082 * focal / (b.r as f32 * aspect)).clamp(1., 9.);
-        if let Some((last, depth)) = self.depth
+        let steady = StillBall::sample(&mut self.still, b, t, aspect);
+        let [x, y, r] = steady.unwrap_or([b.x as f32, b.y as f32, b.r as f32]);
+        let mut z = (BALL_RADIUS * focal / (r * aspect)).clamp(1., 9.);
+        if steady.is_none()
+            && let Some((last, depth)) = self.depth
             && t - last < 260.
         {
             let step = 0.18 + 0.007 * (t - last) as f32;
@@ -256,23 +491,11 @@ impl Clip {
         }
         self.depth = Some((t, z));
         [
-            (b.x as f32 - 0.5) * aspect * z / focal,
-            (0.93 + (self.horizon.unwrap_or(0.5) - b.y as f32) * z / focal).max(0.082),
+            (x - 0.5) * aspect * z / focal,
+            (0.93 + (self.horizon.at(t) - y) * z / focal).max(BALL_RADIUS),
             z,
             b.confidence as f32,
         ]
-    }
-
-    fn players(&self, index: usize) -> &[Skeleton] {
-        let frame = &self.frames[index];
-        if self.poses.is_empty() {
-            return &frame.players;
-        }
-        let i = self.poses.partition_point(|(t, _)| *t <= frame.t);
-        i.checked_sub(1)
-            .map(|i| &self.poses[i])
-            .filter(|(t, _)| frame.t - t <= 360.)
-            .map_or(&[], |(_, p)| p.as_slice())
     }
 }
 
@@ -282,17 +505,19 @@ enum Source {
     Saved(usize),
 }
 
+#[derive(Default)]
 struct Archive {
     clips: Vec<Clip>,
     errors: Vec<String>,
 }
 
 pub struct Replay {
+    world: world::World,
     live: BTreeMap<u32, Clip>,
     frozen: Option<BTreeMap<u32, Clip>>,
     archive: Archive,
     loading: Option<mpsc::Receiver<Archive>>,
-    files: Vec<PathBuf>,
+    panel: panel::Panel,
     recording: Option<PathBuf>,
     source: Option<Source>,
     follow: bool,
@@ -308,6 +533,7 @@ pub struct Replay {
 impl Default for Replay {
     fn default() -> Self {
         Self {
+            world: world::World::default(),
             live: BTreeMap::new(),
             frozen: None,
             archive: Archive {
@@ -315,7 +541,7 @@ impl Default for Replay {
                 errors: vec![],
             },
             loading: None,
-            files: vec![],
+            panel: panel::Panel::default(),
             recording: None,
             source: None,
             follow: true,
@@ -331,6 +557,48 @@ impl Default for Replay {
 }
 
 impl Replay {
+    pub fn health(&self, now: f64) -> Option<serde_json::Value> {
+        let c = self.live.get(&world::ID)?;
+        let last = c.frames.back()?;
+        if now - last.t >= 900. {
+            return None;
+        }
+        let (mut measured, mut estimated, mut missing) = (0, 0, 0);
+        for f in c.frames.iter().rev().take(150) {
+            if f.ball.is_none() {
+                missing += 1;
+            } else if f.ball_estimated {
+                estimated += 1;
+            } else {
+                measured += 1;
+            }
+        }
+        Some(
+            serde_json::json!({"delayMs":world::DELAY, "measured":measured,"estimated":estimated,
+            "missing":missing,"checkCalibration":c.drift,"players":last.players.len()}),
+        )
+    }
+    pub fn reset_room(&mut self) {
+        self.world = world::World::default();
+        self.live.remove(&world::ID);
+    }
+    pub fn input(
+        &mut self,
+        id: u32,
+        name: &str,
+        obs: &Observation,
+        lens: Option<Arc<Lens>>,
+        at: f64,
+    ) {
+        self.observe(id, name, obs);
+        if self.world.push(id, obs, lens, at) {
+            let clip = self
+                .live
+                .entry(world::ID)
+                .or_insert_with(|| world::clip("Live"));
+            self.world.draw(clip, at, true);
+        }
+    }
     pub fn observe(&mut self, id: u32, name: &str, obs: &Observation) {
         let stamp = match obs {
             Observation::Frame { stamp, .. } | Observation::Pose { stamp, .. } => stamp,
@@ -351,6 +619,7 @@ impl Replay {
             .entry(id)
             .or_insert_with(|| Clip {
                 name: format!("Live · {name}"),
+                camera_ids: vec![id],
                 room: (id == 0).then(RoomPose::default),
                 ..Clip::default()
             })
@@ -364,349 +633,11 @@ impl Replay {
             let _ = tx.send(read());
         });
     }
-
-    pub fn open(&mut self) {
-        self.last = None;
-        let dir = crate::identity::home().join("recordings");
-        self.files = recordings(&[&dir, Path::new("recordings")]);
-        if self.loading.is_none() && self.archive.clips.is_empty() {
-            if let Some(path) = self.files.first()
-                && self.live.is_empty()
-            {
-                self.open_recording(path.clone());
-            } else {
-                self.open_sessions();
-            }
-        }
-    }
-
-    fn open_sessions(&mut self) {
-        self.recording = None;
-        self.load(|| load_archive(Path::new("recordings")));
-    }
-
-    pub fn open_recording(&mut self, path: PathBuf) {
-        self.recording = Some(path.clone());
-        self.load(move || match read_desktop(&path) {
-            Ok(clips) => Archive {
-                clips,
-                errors: vec![],
-            },
-            Err(e) => Archive {
-                clips: vec![],
-                errors: vec![format!("Could not read recording ({e})")],
-            },
-        });
-    }
-
-    fn select(&mut self, source: Option<Source>) {
-        let previous = self.source;
-        self.source = source;
-        if let (Some(Source::Saved(from)), Some(Source::Saved(to))) = (previous, source)
-            && let Some(group) = self.archive.clips[from].angle_group
-            && self.archive.clips[to].angle_group == Some(group)
-        {
-            return;
-        }
-        if self.frozen.is_some() && matches!(source, Some(Source::Live(_))) {
-            // Compare another angle at the same instant, even if the live
-            // ring buffer has already rolled past the paused rally.
-            return;
-        }
-        self.frozen = None;
-        self.follow = matches!(source, Some(Source::Live(_)));
-        self.playing = matches!(source, Some(Source::Saved(_)));
-        // The first sample is 0:00 even when its timestamp is an absolute
-        // camera time. Do not advance it by the previous session's last tick.
-        self.last = None;
-        self.time = if let Some(Source::Saved(i)) = source {
-            self.archive.clips[i].frames.front().map_or(0., |f| f.t)
-        } else {
-            0.
-        };
-    }
-
-    pub fn show(&mut self, ui: &mut Ui, now: f64, assets: &Assets) {
-        if let Some(rx) = &self.loading {
-            match rx.try_recv() {
-                Ok(archive) => {
-                    self.loading = None;
-                    self.archive = archive;
-                    self.source = None;
-                    self.select((!self.archive.clips.is_empty()).then_some(Source::Saved(0)));
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.loading = None;
-                    self.archive.errors.push("Replay reader stopped".into());
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    ui.ctx().request_repaint_after(Duration::from_millis(50))
-                }
-            }
-        }
-        let sources: Vec<_> = self
-            .frozen
-            .as_ref()
-            .unwrap_or(&self.live)
-            .iter()
-            .filter(|(_, c)| !c.frames.is_empty())
-            .map(|(&id, c)| (Source::Live(id), c.name.clone()))
-            .chain(
-                self.archive
-                    .clips
-                    .iter()
-                    .enumerate()
-                    .map(|(i, c)| (Source::Saved(i), c.name.clone())),
-            )
-            .collect();
-        if !sources.iter().any(|(s, _)| Some(*s) == self.source) {
-            self.select(sources.first().map(|s| s.0));
-        }
-        let mut selected = self.source;
-        let mut file = None;
-        ui.spacing_mut().item_spacing = vec2(7., 8.);
-        ui.spacing_mut().interact_size.y = 36.;
-        ui.horizontal_wrapped(|ui| {
-            let label = sources
-                .iter()
-                .find(|(s, _)| Some(*s) == selected)
-                .map_or("Choose a session", |s| s.1.as_str());
-            egui::ComboBox::from_id_salt("replay-source")
-                .width(273.)
-                .truncate()
-                .selected_text(label)
-                .show_ui(ui, |ui| {
-                    for (s, name) in &sources {
-                        ui.selectable_value(&mut selected, Some(*s), name);
-                    }
-                    if !self.files.is_empty() {
-                        ui.separator();
-                        ui.weak("Recordings on this laptop");
-                        for path in &self.files {
-                            let name = recording_label(path);
-                            if ui
-                                .selectable_label(self.recording.as_ref() == Some(path), name)
-                                .clicked()
-                            {
-                                file = Some(path.clone());
-                                ui.close_menu();
-                            }
-                        }
-                    }
-                });
-            if self.loading.is_some() {
-                ui.spinner();
-                ui.label("Reading…");
-            } else if self.recording.is_some()
-                && Control::new("Saved sessions")
-                    .size(14.)
-                    .button(ui, assets, "sessions")
-            {
-                self.open_sessions();
-            }
-            if Control::new("Front").size(14.).button(ui, assets, "front") {
-                self.orbit = Orbit {
-                    yaw: 0.,
-                    ..Orbit::default()
-                };
-            }
-            if Control::new("Top").size(14.).button(ui, assets, "top") {
-                self.orbit = Orbit {
-                    yaw: 0.,
-                    pitch: 1.55,
-                    zoom: 0.68,
-                };
-            }
-            if Control::new("Office")
-                .selected(self.graphics.office)
-                .size(14.)
-                .button(ui, assets, "office")
-            {
-                self.graphics.office = !self.graphics.office;
-            }
-            if Control::new("Reset view")
-                .size(14.)
-                .button(ui, assets, "reset-view")
-            {
-                self.orbit = Orbit::default();
-            }
-        });
-        if let Some(path) = file {
-            self.open_recording(path);
-        }
-        if selected != self.source {
-            self.select(selected);
-        }
-        for msg in &self.archive.errors {
-            ui.colored_label(Color32::from_rgb(233, 156, 98), msg);
-        }
-        let clip = match self.source {
-            Some(Source::Live(id)) => self.frozen.as_ref().unwrap_or(&self.live).get(&id),
-            Some(Source::Saved(i)) => self.archive.clips.get(i),
-            None => None,
-        };
-        let Some(c) = clip.filter(|c| !c.frames.is_empty()) else {
-            if self.loading.is_none() {
-                ui.label(
-                    "Use Record to save a session, or drop a recording ZIP or tracking log here.",
-                );
-            }
-            return;
-        };
-        let live = matches!(self.source, Some(Source::Live(_)));
-        let (start, end) = (c.frames.front().unwrap().t, c.frames.back().unwrap().t);
-        let dt = self
-            .last
-            .replace(now)
-            .map_or(0., |last| (now - last).clamp(0., 250.));
-        if self.follow {
-            self.time = c.display_time(now).clamp(start, end);
-        } else if self.playing {
-            self.time += dt * self.rate;
-            if self.time >= end {
-                self.playing = false;
-                self.follow = false;
-            }
-        }
-        self.time = self.time.clamp(start, end);
-        ui.horizontal_wrapped(|ui| {
-            if live
-                && Control::new("Live")
-                    .size(14.)
-                    .selected(self.follow)
-                    .button(ui, assets, "follow")
-            {
-                self.follow = true;
-                self.playing = false;
-            }
-            let running = self.playing || self.follow;
-            if Control::new(if running { "Pause" } else { "Play" })
-                .icon(if running { "pause" } else { "play" })
-                .kind(Kind::Primary)
-                .size(14.)
-                .button(ui, assets, "playback")
-            {
-                self.playing = !(self.playing || self.follow);
-                self.follow = false;
-                if self.playing && self.time >= end {
-                    self.time = start;
-                }
-            }
-            for (name, forward) in [("‹", false), ("›", true)] {
-                if Control::new(name)
-                    .tip(if forward {
-                        "Next sample"
-                    } else {
-                        "Previous sample"
-                    })
-                    .button(ui, assets, name)
-                {
-                    let idx = if forward {
-                        c.frames
-                            .partition_point(|f| f.t <= self.time)
-                            .min(c.frames.len() - 1)
-                    } else {
-                        c.frames
-                            .partition_point(|f| f.t < self.time)
-                            .saturating_sub(1)
-                    };
-                    self.time = c.frames[idx].t;
-                    self.follow = false;
-                    self.playing = false;
-                }
-            }
-            egui::ComboBox::from_id_salt("replay-rate")
-                .width(60.)
-                .selected_text(format!("{}×", self.rate))
-                .show_ui(ui, |ui| {
-                    for rate in [0.25, 0.5, 1., 2.] {
-                        ui.selectable_value(&mut self.rate, rate, format!("{rate}×"));
-                    }
-                });
-            if !c.rallies.is_empty() {
-                let round = c
-                    .rallies
-                    .iter()
-                    .position(|r| (r.start..=r.stop).contains(&self.time));
-                let label = round.map_or_else(
-                    || "Jump to rally".to_string(),
-                    |i| format!("Rally {} · {} touches", i + 1, c.rallies[i].points.len()),
-                );
-                egui::ComboBox::from_id_salt("replay-rally")
-                    .width(201.)
-                    .truncate()
-                    .selected_text(label)
-                    .show_ui(ui, |ui| {
-                        for (i, r) in c.rallies.iter().enumerate() {
-                            if ui
-                                .selectable_label(
-                                    Some(i) == round,
-                                    format!(
-                                        "{} · Rally {} · {} touches",
-                                        clock(r.start - start),
-                                        i + 1,
-                                        r.points.len()
-                                    ),
-                                )
-                                .clicked()
-                            {
-                                self.time = r.start.clamp(start, end);
-                                self.playing = true;
-                            }
-                        }
-                    });
-            }
-            ui.monospace(format!(
-                "{} / {}",
-                clock(self.time - start),
-                clock(end - start)
-            ));
-        });
-        ui.scope(|ui| {
-            ui.spacing_mut().slider_width = ui.available_width();
-            let mut offset = self.time - start;
-            if ui
-                .add(
-                    egui::Slider::new(&mut offset, 0.0..=(end - start).max(1.))
-                        .show_value(false)
-                        // Rounding playback time on every draw would look like
-                        // a seek and immediately pause fractional timestamps.
-                        .clamping(egui::SliderClamping::Edits)
-                        .step_by(1.),
-                )
-                .changed()
-            {
-                self.time = (start + offset).min(end);
-                self.follow = false;
-                self.playing = false;
-            }
-        });
-        let i = c
-            .frames
-            .partition_point(|f| f.t <= self.time)
-            .saturating_sub(1);
-        let (rect, _) =
-            ui.allocate_exact_size(ui.available_size().max(vec2(180., 150.)), Sense::hover());
-        self.orbit
-            .draw(ui, rect, Some((c, i, self.time)), &self.graphics);
-        if self.follow {
-            self.frozen = None;
-        } else if live && self.frozen.is_none() {
-            self.frozen = Some(self.live.clone());
-        }
-        if self.playing || self.follow {
-            crate::desktop::animate(ui.ctx());
-        }
-    }
 }
 
 fn clock(ms: f64) -> String {
     let ms = ms.max(0.) as u64;
     format!("{}:{:02}.{:02}", ms / 60000, ms / 1000 % 60, ms / 10 % 100)
-}
-
-fn shirt([r, g, b]: [u8; 3]) -> Color32 {
-    Color32::from_rgb(r.max(75), g.max(90), b.max(105))
 }
 
 #[derive(Deserialize)]
@@ -754,7 +685,11 @@ impl Saved {
 
     fn add_angles(mut self, clips: &mut Vec<Clip>, group: usize) {
         if let Some(combined) = self.combined {
+            let first = clips.len();
             combined.add_angles(clips, group);
+            if let Some(c) = clips.get_mut(first) {
+                c.composite = true;
+            }
         }
         if !self.frames.is_empty()
             && self.frames.iter().all(|f| f.t.is_finite())
@@ -790,33 +725,6 @@ impl Saved {
             session.add(clips);
         }
     }
-}
-
-fn recording_label(path: &Path) -> String {
-    let file = path.file_name().unwrap_or_default().to_string_lossy();
-    if let Some(stem) = file
-        .strip_prefix("auto-")
-        .or_else(|| file.strip_prefix("jonglage-"))
-        && let Some(ms) = stem.split(['.', '-']).next().filter(|v| v.len() == 13)
-        && let Ok(stamp) = ms.parse::<i64>()
-        && let Ok(t) = time::OffsetDateTime::from_unix_timestamp(stamp / 1000)
-    {
-        let kind = if file.starts_with("auto-") {
-            "Auto"
-        } else if file.ends_with(".zip") {
-            "Video + tracking"
-        } else {
-            "Tracking"
-        };
-        return format!(
-            "{} · {:02}:{:02}:{:02} UTC · {kind}",
-            t.date(),
-            t.hour(),
-            t.minute(),
-            t.second()
-        );
-    }
-    file.into_owned()
 }
 
 fn recordings(dirs: &[&Path]) -> Vec<PathBuf> {
@@ -897,17 +805,44 @@ fn load_archive(dir: &Path) -> Archive {
 // Only stream the observations from a native recording. Leave the video
 // in the ZIP and use the exact same projection as the live view.
 fn read_desktop(path: &Path) -> Result<Vec<Clip>, Box<dyn std::error::Error>> {
+    read_native(path, true)
+}
+
+// Scoring audits see only measurements embedded by the original recorder.
+fn read_measured(path: &Path) -> Result<Vec<Clip>, Box<dyn std::error::Error>> {
+    read_native(path, false)
+}
+
+fn read_native(
+    path: &Path,
+    allow_estimates: bool,
+) -> Result<Vec<Clip>, Box<dyn std::error::Error>> {
     let file = fs::File::open(path)?;
-    if path.extension().is_some_and(|v| v == "zip") {
-        read_zip(file)
+    let size = file.metadata()?.len();
+    let zip = path.extension().is_some_and(|v| v == "zip");
+    let fit = if allow_estimates
+        && (zip
+            || path
+                .as_os_str()
+                .as_encoded_bytes()
+                .ends_with(b".tracking.jsonl"))
+    {
+        estimate::Plan::load(path, size)
+    } else {
+        None
+    };
+    if zip {
+        read_zip(file, fit)
     } else {
         // A tracking-only file may still be growing. Review a fixed snapshot.
-        let size = file.metadata()?.len();
-        read_log(file.take(size))
+        read_log_inner(file.take(size), fit)
     }
 }
 
-fn read_zip(file: impl Read + std::io::Seek) -> Result<Vec<Clip>, Box<dyn std::error::Error>> {
+fn read_zip(
+    file: impl Read + std::io::Seek,
+    fit: Option<estimate::Plan>,
+) -> Result<Vec<Clip>, Box<dyn std::error::Error>> {
     let mut archive = zip::ZipArchive::new(file)?;
     let name = archive
         .file_names()
@@ -915,26 +850,48 @@ fn read_zip(file: impl Read + std::io::Seek) -> Result<Vec<Clip>, Box<dyn std::e
         .ok_or("Missing tracking log")?
         .to_owned();
     let log = archive.by_name(&name)?;
-    read_log(log)
+    read_log_inner(log, fit)
 }
 
+#[cfg(test)]
 fn read_log(reader: impl Read) -> Result<Vec<Clip>, Box<dyn std::error::Error>> {
+    read_log_inner(reader, None)
+}
+
+fn read_log_inner(
+    reader: impl Read,
+    mut estimate: Option<estimate::Plan>,
+) -> Result<Vec<Clip>, Box<dyn std::error::Error>> {
     #[derive(Deserialize)]
     #[serde(tag = "type", rename_all = "camelCase")]
     enum Row {
+        Start {
+            source: Option<String>,
+            at: Option<f64>,
+            #[serde(default)]
+            score: Option<u32>,
+        },
         Camera {
             camera: u32,
             name: String,
             width: u16,
             height: u16,
             epoch: u64,
+            #[serde(default, rename = "calibrationV1")]
+            lens: Option<Lens>,
+            #[serde(default, rename = "sourceOrder")]
+            source_order: Option<u32>,
         },
         Ball {
+            #[serde(default)]
+            at: Option<f64>,
             camera: u32,
             time: f64,
             value: Option<Ball>,
         },
         Pose {
+            #[serde(default)]
+            at: Option<f64>,
             camera: u32,
             time: f64,
             value: Vec<Player>,
@@ -947,7 +904,11 @@ fn read_log(reader: impl Read) -> Result<Vec<Clip>, Box<dyn std::error::Error>> 
         #[serde(other)]
         Other,
     }
-    let mut tracks = BTreeMap::<u32, (Stamp, usize)>::new();
+    let mut desktop = false;
+    let mut carried = 0usize;
+    let mut tracks = BTreeMap::<u32, (Stamp, usize, Option<Arc<Lens>>, u32)>::new();
+    let mut combined = world::clip("Recording");
+    let mut world = world::World::default();
     let mut clips = Vec::<Clip>::new();
     let mut rallies = Vec::<Rally>::new();
     let mut points = Vec::<f64>::new();
@@ -966,6 +927,18 @@ fn read_log(reader: impl Read) -> Result<Vec<Clip>, Box<dyn std::error::Error>> 
             other => other?,
         };
         let (camera, time) = match &row {
+            Row::Start { source, at, score } => {
+                desktop = source.as_deref() == Some("Jonglage desktop");
+                if let Some(plan) = &mut estimate
+                    && !(desktop && tracks.is_empty() && plan.start(*at))
+                {
+                    estimate = None;
+                }
+                if desktop {
+                    carried = score.unwrap_or_default() as usize;
+                }
+                continue;
+            }
             Row::Decision { kind, time, score } => {
                 match kind.as_str() {
                     "count" => points.push(*time),
@@ -973,17 +946,23 @@ fn read_log(reader: impl Read) -> Result<Vec<Clip>, Box<dyn std::error::Error>> 
                         if kind == "undo"
                             && let Some(last) = rallies.pop()
                         {
+                            carried = last.carried;
                             points = last.points;
                         }
                         if let Some(n) = score.filter(|n| *n <= 10_000) {
-                            points.resize(n, *time);
+                            carried = carried.min(n);
+                            points.resize(n - carried, *time);
                         }
                     }
-                    "floor" | "hand" | "lost" | "reset" | "retrieved" if !points.is_empty() => {
+                    "floor" | "hand" | "lost" | "reset" | "retrieved"
+                        if carried > 0 || !points.is_empty() =>
+                    {
                         rallies.push(Rally {
-                            start: points[0] - 650.,
+                            start: points.first().copied().unwrap_or(*time) - 650.,
                             stop: *time,
                             points: std::mem::take(&mut points),
+                            carried: std::mem::take(&mut carried),
+                            unfinished: false,
                         });
                     }
                     _ => {}
@@ -991,6 +970,8 @@ fn read_log(reader: impl Read) -> Result<Vec<Clip>, Box<dyn std::error::Error>> 
                 continue;
             }
             Row::Camera {
+                lens,
+                source_order,
                 camera,
                 name,
                 width,
@@ -1003,14 +984,24 @@ fn read_log(reader: impl Read) -> Result<Vec<Clip>, Box<dyn std::error::Error>> 
                     epoch: *epoch,
                     captured_at: 0.,
                 };
-                if let Some((previous, _)) = tracks.get_mut(camera) {
+                // Discard the whole speculative track on even one embedded
+                // calibration, including one introduced halfway through play.
+                if let Some(plan) = &mut estimate
+                    && (lens.is_some() || !plan.register(source_order.unwrap_or(*camera), name))
+                {
+                    estimate = None;
+                }
+                let lens = lens.clone().filter(Lens::valid).map(Arc::new);
+                if let Some((previous, _, cal, _)) = tracks.get_mut(camera) {
                     *previous = stamp;
+                    *cal = lens;
                     continue;
                 }
                 let key = clips.len();
-                tracks.insert(*camera, (stamp, key));
+                tracks.insert(*camera, (stamp, key, lens, source_order.unwrap_or(*camera)));
                 clips.push(Clip {
                     name: format!("Recording · {name}"),
+                    camera_ids: vec![source_order.unwrap_or(*camera)],
                     angle_group: Some(0),
                     room: (name.eq_ignore_ascii_case("laptop")).then(RoomPose::default),
                     ..Clip::default()
@@ -1020,8 +1011,12 @@ fn read_log(reader: impl Read) -> Result<Vec<Clip>, Box<dyn std::error::Error>> 
             Row::Ball { camera, time, .. } | Row::Pose { camera, time, .. } => (*camera, *time),
             Row::Other => continue,
         };
-        let Some((stamp, idx)) = tracks.get_mut(&camera) else {
+        let Some((stamp, idx, lens, order)) = tracks.get_mut(&camera) else {
             continue;
+        };
+        let at = match &row {
+            Row::Ball { at, .. } | Row::Pose { at, .. } => at.unwrap_or(time),
+            _ => unreachable!(),
         };
         stamp.captured_at = time;
         let obs = match row {
@@ -1037,36 +1032,117 @@ fn read_log(reader: impl Read) -> Result<Vec<Clip>, Box<dyn std::error::Error>> 
             _ => unreachable!(),
         };
         clips[*idx].observe(stamp, &obs, false);
+        if let Some(plan) = &mut estimate {
+            plan.push(*order, obs, at);
+        } else if world.push(*order, &obs, lens.clone(), at) {
+            world.draw(&mut combined, at, false);
+        }
     }
     clips.retain(|c| !c.frames.is_empty());
+    if desktop {
+        clips = join_reconnections(clips);
+    }
     if clips.is_empty() {
         return Err("No recorded camera frames".into());
     }
-    if let Some(first) = points.first() {
-        rallies.push(Rally {
-            start: first - 650.,
-            stop: clips
+    // On a four-camera recording the first packet may come from any
+    // angle. Open on the view with the most measured ball samples among
+    // those covering the take, keeping every other angle selectable.
+    let first = clips
+        .iter()
+        .map(|c| c.frames[0].t)
+        .reduce(f64::min)
+        .unwrap();
+    let last = clips
+        .iter()
+        .map(|c| c.frames.back().unwrap().t)
+        .reduce(f64::max)
+        .unwrap();
+    let margin = ((last - first) * 0.01).clamp(50., 500.);
+    if let Some((index, _)) = clips
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            c.frames[0].t <= first + margin && c.frames.back().unwrap().t >= last - margin
+        })
+        .max_by_key(|(i, c)| {
+            let seen = c
+                .frames
                 .iter()
-                .map(|c| c.frames.back().unwrap().t)
-                .reduce(f64::max)
-                .unwrap(),
+                .filter(|f| f.ball.is_some() && !f.ball_estimated)
+                .count();
+            (seen, c.room.is_some(), std::cmp::Reverse(*i))
+        })
+    {
+        clips[..=index].rotate_right(1);
+    }
+    if carried > 0 || !points.is_empty() {
+        rallies.push(Rally {
+            start: points.first().copied().unwrap_or(first) - 650.,
+            stop: last,
             points,
+            carried,
+            unfinished: true,
         });
     }
+    world.draw(&mut combined, last + world::DELAY, false);
+    if let Some(estimated) = estimate.and_then(|plan| plan.finish(first, last)) {
+        combined = estimated;
+    }
+    if combined
+        .frames
+        .front()
+        .is_some_and(|f| f.t <= first + margin)
+        && combined.frames.back().is_some_and(|f| f.t >= last - margin)
+    {
+        clips.insert(0, combined);
+    } else if !combined.frames.is_empty() {
+        clips.push(combined);
+    }
+    // Rounds belong to the take, including when a camera joined partway through.
+    for r in &mut rallies {
+        r.start = if r.carried > 0 {
+            first
+        } else {
+            r.start.max(first)
+        };
+        r.stop = r.stop.max(r.start);
+    }
     for clip in &mut clips {
-        let start = clip.frames.front().unwrap().t;
-        let end = clip.frames.back().unwrap().t;
-        clip.rallies = rallies
-            .iter()
-            .filter(|r| r.stop >= start && r.start <= end)
-            .cloned()
-            .map(|mut r| {
-                r.start = r.start.max(start);
-                r
-            })
-            .collect();
+        clip.rallies.clone_from(&rallies);
     }
     Ok(clips)
+}
+
+// The desktop relay reserves each Phone N label for one device for its
+// lifetime. A reconnect gets a fresh source ID. Join only disjoint segments
+// after fusion, so the solver still sees exactly the original observations.
+fn join_reconnections(clips: Vec<Clip>) -> Vec<Clip> {
+    let mut joined = Vec::<Clip>::with_capacity(clips.len());
+    for mut clip in clips {
+        let phone = clip
+            .short_name()
+            .strip_prefix("Phone ")
+            .and_then(|n| n.parse::<u32>().ok())
+            .is_some();
+        let start = clip.frames[0]
+            .t
+            .min(clip.poses.front().map_or(f64::INFINITY, |p| p.0));
+        if phone
+            && let Some(prev) = joined.iter_mut().find(|c| c.name == clip.name)
+            && prev.frames.back().is_some_and(|f| f.t < start)
+            && prev.poses.back().is_none_or(|p| p.0 < start)
+        {
+            clip.frames[0].cut = true;
+            prev.poses.push_back((start.next_down(), vec![]));
+            prev.poses.append(&mut clip.poses);
+            prev.frames.append(&mut clip.frames);
+            prev.camera_ids.append(&mut clip.camera_ids);
+        } else {
+            joined.push(clip);
+        }
+    }
+    joined
 }
 
 // The existing four-camera export embeds two complete calibrated tracks.
@@ -1112,6 +1188,7 @@ fn read_four(html: &str) -> Result<Vec<Clip>, String> {
     for (n, take) in takes.into_iter().enumerate() {
         let mut clip = Clip {
             name: format!("Four cameras · Session {}", n + 1),
+            composite: true,
             rallies: take.rallies,
             room: Some(RoomPose::default()),
             ..Clip::default()
@@ -1196,7 +1273,7 @@ fn read_four(html: &str) -> Result<Vec<Clip>, String> {
                     id,
                     k,
                     faded,
-                    color: colors.get(&id).and_then(|a| a.shirt).map(shirt),
+                    color: colors.get(&id).and_then(|a| a.shirt).map(people::cloth),
                     appearance: colors.get(&id).cloned(),
                 });
             }
@@ -1214,6 +1291,233 @@ fn read_four(html: &str) -> Result<Vec<Clip>, String> {
 mod tests {
     use super::*;
     use std::io::{Cursor, Write};
+
+    #[test]
+    fn a_folded_fragment_cannot_float_but_one_supporting_leg_allows_a_deep_bend() {
+        let mut clip = Clip::default();
+        let mut p = Player {
+            id: 1,
+            shirt: None,
+            appearance: None,
+            landmarks: vec![
+                crate::packets::Point {
+                    x: 0.2,
+                    y: 0.9,
+                    visibility: 0.,
+                    z: None
+                };
+                33
+            ],
+        };
+        // The laptop fitted shoulders, hips and feet to the same strip at
+        // the bottom of the picture, with high confidence on both hips.
+        for (i, x, y, visibility) in [
+            (0, 0.19, 0.88, 0.99),
+            (11, 0.20, 0.91, 0.97),
+            (12, 0.19, 0.94, 0.99),
+            (23, 0.29, 0.87, 0.94),
+            (24, 0.28, 0.89, 0.94),
+            (26, 0.24, 0.87, 0.63),
+            (27, 0.24, 0.84, 0.40),
+            (28, 0.18, 0.84, 0.49),
+            (32, 0.16, 0.85, 0.54),
+        ] {
+            p.landmarks[i] = crate::packets::Point {
+                x,
+                y,
+                visibility,
+                z: None,
+            };
+        }
+        let mut project = |p: &Player| clip.project(p, 16. / 9., 1.19, 0.);
+        assert!(project(&p).is_none());
+        // A second false track reported even the extrapolated foot as
+        // visible. The same geometry away from the border may be a bend.
+        p.landmarks[28].y = 0.995;
+        p.landmarks[28].visibility = 0.95;
+        assert!(project(&p).is_none());
+        for pt in &mut p.landmarks {
+            pt.y -= 0.35;
+        }
+        p.landmarks[28].y = 0.49;
+        assert!(project(&p).is_none());
+        // The other leg can still be high. One grounded foot is sufficient.
+        p.landmarks[28].y = 0.83;
+        assert!(project(&p).is_some());
+        for pt in &mut p.landmarks[27..] {
+            pt.visibility = 0.;
+        }
+        assert!(project(&p).is_none());
+        p.landmarks[26].y = 0.66;
+        assert!(project(&p).is_some());
+        assert!(clip.horizon.samples.is_empty());
+    }
+
+    #[test]
+    fn leaning_back_in_a_chair_preserves_the_torso_and_seat_height() {
+        let mut clip = Clip::default();
+        let mut p = Player {
+            id: 2,
+            shirt: None,
+            appearance: None,
+            landmarks: vec![
+                crate::packets::Point {
+                    x: 0.5,
+                    y: 0.68,
+                    visibility: 1.,
+                    z: Some(0.)
+                };
+                33
+            ],
+        };
+        for i in 27..33 {
+            p.landmarks[i].y = 0.79;
+        }
+        for (frame, lean) in [0_f64, 0.12, 0.23, 0.35, 0.36, 0.28]
+            .into_iter()
+            .enumerate()
+        {
+            let t = frame as f64 * 100.;
+            for i in [11, 12] {
+                p.landmarks[i].y = 0.68 - (0.51_f64.powi(2) - lean * lean).sqrt() / 4.;
+                p.landmarks[i].z = Some(lean);
+            }
+            if frame == 4 {
+                for i in 27..33 {
+                    p.landmarks[i].visibility = 0.;
+                }
+            }
+            let pose = clip.project(&p, 1.78, 1.19, t).unwrap();
+            let [_, hy, hz] = pose.k[23].unwrap();
+            let [_, sy, sz] = pose.k[11].unwrap();
+            assert!((hy - 0.485).abs() < 0.001);
+            assert!((hz - 4.76).abs() < 0.001);
+            assert!(((sy - hy).hypot(sz - hz) - 0.51).abs() < 0.001);
+            clip.poses.push_back((t, vec![pose]));
+        }
+        assert!(clip.horizon.samples.is_empty());
+    }
+
+    #[test]
+    fn noisy_range_is_filtered_for_the_same_track_and_released_at_a_cut() {
+        let mut p = Player {
+            id: 4,
+            shirt: Some([10., 39., 25.]),
+            appearance: None,
+            landmarks: vec![
+                crate::packets::Point {
+                    x: 0.5,
+                    y: 0.6,
+                    visibility: 1.,
+                    z: None
+                };
+                33
+            ],
+        };
+        let mut clip = Clip::default();
+        for i in [11, 12] {
+            p.landmarks[i].y = 0.45
+        }
+        let seen = clip.project(&p, 1.78, 1.19, 100.).unwrap();
+        let range = seen.k[23].unwrap()[2];
+        assert_eq!(seen.color, Some(people::cloth([10, 39, 25])));
+        clip.poses.push_back((100., vec![seen]));
+        for i in [11, 12] {
+            p.landmarks[i].y = 0.46
+        }
+        let filtered = clip.project(&p, 1.78, 1.19, 200.).unwrap().k[23].unwrap()[2];
+        let raw = Clip::default().project(&p, 1.78, 1.19, 200.).unwrap().k[23].unwrap()[2];
+        assert!(filtered > range && filtered - range < (raw - range) * 0.6);
+        clip.poses.push_back((200., vec![]));
+        assert_eq!(
+            clip.project(&p, 1.78, 1.19, 300.).unwrap().k[23].unwrap()[2],
+            raw
+        );
+    }
+
+    #[test]
+    fn floor_projection_rejects_clipped_feet_and_forgets_stale_calibration() {
+        let mut clip = Clip::default();
+        let mut p = Player {
+            id: 1,
+            shirt: None,
+            appearance: None,
+            landmarks: vec![
+                crate::packets::Point {
+                    x: 0.5,
+                    y: 0.995,
+                    visibility: 0.95,
+                    z: None
+                };
+                33
+            ],
+        };
+        for i in [11, 12] {
+            p.landmarks[i].y = 0.695;
+        }
+        for i in [23, 24] {
+            p.landmarks[i].y = 0.795;
+        }
+        for i in 0..15 {
+            clip.project(&p, 1.78, 1.19, i as f64 * 100.);
+        }
+        assert_eq!(clip.horizon.at(1500.), 0.5);
+        for i in 27..33 {
+            p.landmarks[i].y = 0.97;
+        }
+        for i in 15..35 {
+            clip.project(&p, 1.78, 1.19, i as f64 * 100.);
+        }
+        assert!(clip.horizon.at(3500.) > 0.7);
+        assert_eq!(clip.horizon.at(12000.), 0.5);
+    }
+
+    #[test]
+    fn stationary_ball_stays_put_at_floor_or_hand_height_until_motion_or_a_cut() {
+        for y in [203., 113.] {
+            let mut replay = Replay::default();
+            let mut held = None;
+            for i in 0..=32 {
+                let mut obs = frame(i as f64 * 33., if i == 32 { 2 } else { 1 });
+                if let Observation::Frame {
+                    result: Some(b), ..
+                } = &mut obs
+                {
+                    b.x = (if i == 31 { 171. } else { 162.5 }) / 480.;
+                    b.y = (y + (i % 2) as f64) / 270.;
+                    b.r = (4. + (i % 3) as f64 * 0.25) / 480.;
+                }
+                if i == 16
+                    && let Observation::Frame { result, .. } = &mut obs
+                {
+                    *result = None;
+                }
+                replay.observe(0, "Laptop", &obs);
+                if i == 16 {
+                    continue;
+                }
+                if i == 17 {
+                    let gap = &replay.live[&0].frames[16];
+                    assert!(gap.ball_estimated);
+                    assert_eq!(gap.ball, held);
+                }
+                let pos = replay.live[&0].frames.back().unwrap().ball.unwrap();
+                if i < 10 {
+                    continue;
+                }
+                if y > 200. {
+                    assert_eq!(pos[1], BALL_RADIUS);
+                } else {
+                    assert!(pos[1] > 1.);
+                }
+                if i <= 30 {
+                    assert_eq!(*held.get_or_insert(pos), pos);
+                } else {
+                    assert_ne!(held.unwrap()[0], pos[0]);
+                }
+            }
+        }
+    }
 
     fn frame(t: f64, epoch: u64) -> Observation {
         Observation::Frame {
@@ -1299,7 +1603,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("Missing replay control {label}"));
             if seek {
                 pos.x = 512.;
-                pos.y += 44.;
+                pos.y -= 44.;
             }
             for pressed in [true, false] {
                 draw(
@@ -1445,7 +1749,18 @@ mod tests {
         for i in 0..replay.archive.clips.len() {
             let clip = &replay.archive.clips[i];
             eprintln!("{} {} frames", clip.name, clip.frames.len());
-            let start = clip.frames[0].t;
+            // Some imports begin their combined track a frame after the first camera.
+            let start = replay
+                .archive
+                .clips
+                .iter()
+                .enumerate()
+                .filter(|(j, other)| {
+                    *j == i || (clip.angle_group.is_some() && other.angle_group == clip.angle_group)
+                })
+                .map(|(_, other)| other.frames[0].t)
+                .reduce(f64::min)
+                .unwrap();
             let now = 316.2 + i as f64 * 32.2;
             let new_session = i == 0
                 || clip.angle_group.is_none()
@@ -1537,6 +1852,24 @@ mod tests {
     }
 
     #[test]
+    fn desktop_replay_opens_on_the_best_full_length_angle() {
+        let clips=read_log(&br#"{"type":"camera","camera":0,"name":"Phone","width":480,"height":270,"epoch":1}
+{"type":"camera","camera":1,"name":"Laptop","width":480,"height":270,"epoch":1}
+{"type":"camera","camera":2,"name":"Late camera","width":480,"height":270,"epoch":1}
+{"type":"ball","time":1000,"camera":0,"value":null}
+{"type":"ball","time":1001,"camera":1,"value":{"x":0.55,"y":0.3,"r":0.025,"confidence":0.9,"hit":false}}
+{"type":"ball","time":2000,"camera":2,"value":{"x":0.55,"y":0.3,"r":0.025,"confidence":0.9,"hit":false}}
+{"type":"ball","time":3000,"camera":0,"value":null}
+{"type":"ball","time":3001,"camera":1,"value":null}
+{"type":"ball","time":3002,"camera":2,"value":{"x":0.55,"y":0.3,"r":0.025,"confidence":0.9,"hit":false}}
+"#[..]).unwrap();
+        assert_eq!(clips.len(), 3);
+        assert_eq!(clips[0].name, "Recording · Laptop");
+        assert_eq!(clips[1].name, "Recording · Phone");
+        assert_eq!(clips[2].name, "Recording · Late camera");
+    }
+
+    #[test]
     fn native_zip_reads_the_whole_log_past_thirty_seconds() {
         let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
         let settings = zip::write::SimpleFileOptions::default()
@@ -1553,7 +1886,7 @@ mod tests {
 {"type":"camera","at":1600,"camera":0,"name":"Laptop","width":480,"height":270,"epoch":2}
 {"type":"ball","time":60200,"camera":0,"value":null}
 "#).unwrap();
-        let clips = read_zip(zip.finish().unwrap()).unwrap();
+        let clips = read_zip(zip.finish().unwrap(), None).unwrap();
         assert_eq!(clips.len(), 1);
         assert_eq!(clips[0].frames.len(), 2);
         assert!(clips[0].frames[1].cut);

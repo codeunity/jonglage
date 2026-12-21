@@ -1,6 +1,6 @@
-//! Joint-driven, shaded player meshes. Keep the reconstructed joints in their
-//! original world coordinates. Missing extremities only affect this view.
-use super::{Skeleton, Stage, Xyz};
+//! Joint-driven, shaded player meshes. Corrections for missing or implausible
+//! landmarks are applied only to the mesh, never to the tracking data.
+use super::{Skeleton, Stage, Xyz, stage::viewport::Surface};
 use eframe::egui::{Align2, Color32, FontId, Mesh, Pos2, Rect, Shape, Stroke, vec2};
 
 const UP: Xyz = [0., 1., 0.];
@@ -37,8 +37,101 @@ fn unit(v: Xyz, fallback: Xyz) -> Xyz {
         fallback
     }
 }
-fn cloth(rgb: [u8; 3]) -> Color32 {
-    let [r, g, b] = rgb.map(|c| c.clamp(22, 236));
+// Cap only overextended segments, in metres. Preserve the observed bend,
+// foreshortening and direction, including for a seated or leaning player.
+fn within_reach(parent: Xyz, point: Xyz, maximum: f32) -> Xyz {
+    let delta = sub(point, parent);
+    let length2 = dot(delta, delta);
+    if length2 > maximum * maximum {
+        offset(parent, delta, maximum / length2.sqrt())
+    } else {
+        point
+    }
+}
+// Fit a flexible two-bone chain between the observed end points. Only repair
+// a broken segment, a missing hinge or a clearly backwards knee. A seated
+// player's knee can legitimately be as high as their hip.
+fn hinge(a: Xyz, measured: Option<Xyz>, b: Xyz, pole: Xyz, rest: [f32; 2], leg: bool) -> Xyz {
+    let span = sub(b, a);
+    let length = dot(span, span).sqrt();
+    let axis = unit(span, [0., -1., 0.]);
+    let project = |v| offset(v, axis, -dot(v, axis));
+    let hint = project(pole);
+    let fallback = unit(hint, unit(cross(axis, [1., 0., 0.]), UP));
+    let mut direction = fallback;
+    if let Some(mid) = measured {
+        let upper = sub(mid, a);
+        let lower = sub(mid, b);
+        let side = project(upper);
+        let reversed = leg && dot(side, hint) < -0.085;
+        if !reversed {
+            let plausible =
+                |v, ideal: f32| (0.73 * ideal..=1.19 * ideal).contains(&dot(v, v).sqrt());
+            if plausible(upper, rest[0]) && plausible(lower, rest[1]) {
+                return mid;
+            }
+            if dot(side, side) > 0.0009 {
+                direction = unit(side, fallback);
+            }
+        }
+    }
+    let [u, v] = rest;
+    let along = ((length * length + u * u - v * v) / (2. * length.max(0.01))).clamp(0., length);
+    let bend = (u * u - along * along).max(0.).sqrt().min(u * 0.91);
+    offset(offset(a, axis, along), direction, bend)
+}
+
+// Each section is bound to the two neighbouring bones of a limb. Blend
+// rotations around their shared pivot, normalizing the interpolated frame
+// to preserve the radius at bent knees and elbows.
+struct Skin {
+    origin: Xyz,
+    u: Xyz,
+    v: Xyz,
+    upper: Xyz,
+    lower: Xyz,
+    lengths: [f32; 2],
+}
+impl Skin {
+    fn new([a, joint, b]: [Xyz; 3], right: Xyz) -> Self {
+        let first = sub(joint, a);
+        let last = sub(b, joint);
+        let upper = unit(first, [0., -1., 0.]);
+        let lower = unit(last, upper);
+        let fallback = if upper[1].abs() < 0.9 {
+            unit(cross(upper, UP), right)
+        } else {
+            right
+        };
+        let u = unit(cross(upper, lower), fallback);
+        let v = unit(cross(upper, u), [0., 0., 1.]);
+        Self {
+            origin: joint,
+            u: cross(v, upper),
+            v,
+            upper,
+            lower,
+            lengths: [dot(first, first).sqrt(), dot(last, last).sqrt()],
+        }
+    }
+    fn section(&self, t: f32) -> (Xyz, Xyz, Xyz) {
+        let s = ((t - 0.8) / 0.4).clamp(0., 1.);
+        let w = s * s * (3. - 2. * s);
+        let axis = unit(between(self.upper, self.lower, w), self.upper);
+        let center = offset(
+            self.origin,
+            axis,
+            (t - 1.) * self.lengths[usize::from(t >= 1.)],
+        );
+        (center, axis, unit(cross(axis, self.u), self.v))
+    }
+}
+pub(super) fn cloth(rgb: [u8; 3]) -> Color32 {
+    // Lift dark fabrics out of shadow without tinting every dark shirt
+    // the same blue-grey. Preserve the differences between channels.
+    let [r, g, b] = rgb;
+    let lift = 66_u8.saturating_sub(r.max(g).max(b)) / 3;
+    let [r, g, b] = rgb.map(|c| (c + lift).min(236));
     Color32::from_rgb(r, g, b)
 }
 
@@ -100,8 +193,10 @@ struct Geometry<'a, 'v> {
     mesh: Mesh,
     faces: Vec<(f32, [u32; 4])>,
     view_dir: Xyz,
-    labels: Vec<(Pos2, i64, bool)>,
+    labels: Labels,
+    gpu: Option<&'a mut Surface>,
 }
+pub(super) type Labels = Vec<(Pos2, i64, bool)>;
 impl Geometry<'_, '_> {
     fn shade(&self, color: Color32, normal: Xyz, faded: bool) -> Color32 {
         // Warm window light and a cool edge light help distinguish dark
@@ -125,6 +220,30 @@ impl Geometry<'_, '_> {
         faded: bool,
         vertex: impl Fn(f32, f32) -> (Xyz, Xyz),
     ) -> Ring {
+        if let Some(gpu) = &mut self.gpu {
+            let base = gpu.vertices.len() as u32;
+            // Dim inferred limbs but keep cloth opaque. Alpha blending every
+            // back face is what made a leaning player's clothes disappear.
+            let ink = if faded {
+                color.lerp_to_gamma(Color32::from_rgb(99, 114, 127), 0.38)
+            } else {
+                color
+            };
+            for (c, s) in CIRCLE {
+                let (p, n) = vertex(c, s);
+                gpu.push(p, n, ink);
+            }
+            if let Some(a) = prev {
+                for i in 0..12 {
+                    let j = (i + 1) % 12;
+                    gpu.quad([a.base + i, a.base + j, base + j, base + i]);
+                }
+            }
+            return Ring {
+                base,
+                depth: [0.; 12],
+            };
+        }
         let base = self.mesh.vertices.len() as u32;
         let depth = CIRCLE.map(|(c, s)| {
             let (world, normal) = vertex(c, s);
@@ -190,6 +309,23 @@ impl Geometry<'_, '_> {
         }
     }
 
+    fn skin(&mut self, rig: Skin, scale: f32, sections: &[(f32, f32, Color32)], faded: bool) {
+        let mut previous = None;
+        for (i, &(t, r, color)) in sections.iter().enumerate() {
+            let (center, axis, v) = rig.section(t);
+            let (t0, r0, _) = sections[i.saturating_sub(1)];
+            let (t1, r1, _) = sections[(i + 1).min(sections.len() - 1)];
+            let tilt = ((r0 - r1) * scale
+                / ((t1 - t0) * rig.lengths[usize::from(t >= 1.)]).max(0.01))
+            .clamp(-1.6, 1.6);
+            previous = Some(self.ring(previous.as_ref(), color, faded, |c, s| {
+                let radial = offset(rig.u.map(|n| n * c), v, s);
+                let normal = unit(offset(radial, axis, tilt), axis);
+                (offset(center, radial, r * scale), normal)
+            }));
+        }
+    }
+
     fn shirt(
         &mut self,
         hips: Xyz,
@@ -206,15 +342,19 @@ impl Geometry<'_, '_> {
         let mut prev = None;
         // A small overhang at the waist, a flared chest and a curved collar.
         for (t, w, r, ink, tilt) in [
-            (-0.045, 0., 0., seam, -1.),
-            (-0.038, 0.179, 0.122, seam, -0.1),
-            (0., 0.184, 0.124, color, 0.),
-            (0.28, 0.168, 0.111, color, 0.),
+            (-0.054, 0., 0., seam, -1.),
+            (-0.05, 0.223, 0.149, seam, -0.1),
+            (-0.026, 0.222, 0.149, color, 0.),
+            (0.05, 0.215, 0.145, color, 0.),
+            (0.18, 0.19, 0.122, color, 0.),
+            (0.35, 0.173, 0.113, color, 0.),
             (0.76, 0.204, 0.137, color, 0.),
             (0.97, 0.209, 0.126, color, 0.22),
-            (1.055, 0.173, 0.106, color, 0.55),
-            (1.105, 0.088, 0.079, seam, 0.87),
-            (1.10, 0., 0., seam, 1.),
+            (1.055, 0.185, 0.106, color, 0.55),
+            (1.093, 0.106, 0.083, color, 0.78),
+            (1.106, 0.09, 0.078, seam, 0.87),
+            (1.120, 0.08, 0.070, seam, 0.94),
+            (1.121, 0., 0., seam, 1.),
         ] {
             let center = between(hips, shoulders, t);
             prev = Some(self.ring(prev.as_ref(), ink, faded, |c, s| {
@@ -231,17 +371,18 @@ impl Geometry<'_, '_> {
     fn head(&mut self, center: Xyz, right: Xyz, scale: f32, faded: bool) {
         let rear = cross(UP, right);
         let mut prev = None;
-        // The hairline rises on the face and wraps behind the ears. It
-        // follows the shoulder axis when the viewer orbits the player.
+        // The tracker measures no expression or gaze. Keep the face blank.
+        let skin = SKIN;
+        let hair = HAIR;
         for (y, r, style) in [
-            (-1., 0., SKIN),
-            (-0.78, 0.57, SKIN),
-            (-0.42, 0.86, SKIN),
-            (0., 1., SKIN),
-            (0.05, 1., HAIR),
-            (0.62, 0.87, HAIR),
-            (0.90, 0.54, HAIR),
-            (1.05, 0., HAIR),
+            (-1., 0., skin),
+            (-0.78, 0.57, skin),
+            (-0.42, 0.86, skin),
+            (0., 1., skin),
+            (0.05, 1., hair),
+            (0.62, 0.87, hair),
+            (0.90, 0.54, hair),
+            (1.05, 0., hair),
         ] {
             prev = Some(self.ring(prev.as_ref(), style, faded, |c, s| {
                 let level = y - s * 0.39 * (1_f32 - y * y).max(0.);
@@ -279,6 +420,10 @@ impl Geometry<'_, '_> {
     }
 
     fn shadow(&mut self, center: Xyz, radius: f32, alpha: f32) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.shadow(center, radius, radius * 0.8, alpha);
+            return;
+        }
         let [x, _, z] = center;
         let base = self.mesh.vertices.len() as u32;
         let p = self.stage.screen([x, 0., z]).0;
@@ -304,6 +449,7 @@ impl Geometry<'_, '_> {
                 .filter(|p| p.iter().all(|n| n.is_finite()))
         };
         let kit = person.appearance.as_ref();
+        let skin = SKIN;
         let top = kit
             .and_then(|k| k.shirt)
             .map(cloth)
@@ -352,76 +498,125 @@ impl Geometry<'_, '_> {
             }
             _ => None,
         };
-        let (Some(hips), Some(shoulders)) = (center(23, 0.106), center(11, 0.18)) else {
+        let (Some(hips), Some(chest)) = (center(23, 0.106), center(11, 0.18)) else {
             return false;
         };
-        let head = q(0).unwrap_or_else(|| offset(shoulders, UP, 0.24 * height));
+        let shoulders = within_reach(hips, chest, 0.64 * height);
+        let spine = unit(sub(shoulders, hips), UP);
+        let head = q(0).map_or_else(
+            || offset(shoulders, spine, 0.193 * height),
+            |p| {
+                within_reach(
+                    shoulders,
+                    offset(p, forward, -0.078 * height),
+                    0.20 * height,
+                )
+            },
+        );
         self.shadow(hips, 0.56 * build, if faded { 0.12 } else { 0.35 });
         self.shirt(hips, shoulders, right, build, top, faded);
         self.limb(
             offset(shoulders, UP, 0.02),
             head,
             [0.062 * limb, 0.054 * limb],
-            SKIN,
+            skin,
             faded || q(0).is_none(),
         );
-        let skull = offset(head, UP, 0.021);
-        self.head(skull, right, height, faded || q(0).is_none());
+        let skull = offset(head, UP, 0.012);
+        self.head(skull, right, height * 1.045, faded || q(0).is_none());
         let pelvis = |i: usize| {
-            q(23 + i).unwrap_or_else(|| {
-                offset(
-                    hips,
-                    right,
-                    if i == 0 {
-                        -0.106 * build
-                    } else {
-                        0.106 * build
-                    },
-                )
-            })
+            let sign = if i == 0 { -1. } else { 1. };
+            q(23 + i).map_or_else(
+                || offset(hips, right, sign * 0.106 * build),
+                |p| within_reach(hips, p, 0.15 * build),
+            )
         };
         self.limb(pelvis(0), pelvis(1), [0.097 * limb; 2], pants, faded);
         for i in [0usize, 1] {
             let sign = if i == 0 { -1. } else { 1. };
-            let shoulder =
-                q(11 + i).unwrap_or_else(|| offset(shoulders, right, 0.18 * sign * build));
+            // The shirt has fixed cross sections. Even a very wide inferred
+            // shoulder span must attach at its edge, including in profile.
+            let shoulder = q(11 + i).map_or_else(
+                || offset(shoulders, right, 0.18 * sign * build),
+                |p| {
+                    within_reach(
+                        shoulders,
+                        offset(shoulders, sub(p, chest), 1.),
+                        0.18 * build,
+                    )
+                },
+            );
+            let shoulder = offset(shoulder, spine, -0.034 * height);
             let elbow = q(13 + i).unwrap_or_else(|| {
                 q(15 + i).map_or_else(
                     || offset(between(shoulders, hips, 0.54), right, sign * 0.226 * build),
                     |w| between(shoulder, w, 0.5),
                 )
             });
+            let elbow = within_reach(shoulder, elbow, 0.38 * height);
             let wrist = q(15 + i)
                 .unwrap_or_else(|| offset(offset(elbow, UP, -0.23 * height), forward, 0.09));
-            let faded_arm = faded || q(11 + i).is_none() || q(13 + i).is_none();
-            let faded_wrist = faded || q(13 + i).is_none() || q(15 + i).is_none();
-            if sleeves {
-                self.limb(
-                    shoulder,
-                    elbow,
-                    [0.078 * limb, 0.059 * limb],
-                    top,
-                    faded_arm,
-                );
-                self.limb(elbow, wrist, [0.063 * limb, 0.041 * limb], top, faded_wrist);
+            let wrist = within_reach(elbow, wrist, 0.34 * height);
+            let elbow = hinge(
+                shoulder,
+                q(13 + i),
+                wrist,
+                offset(forward.map(|n| -n), right, 0.28 * sign),
+                [0.307 * height, 0.275 * height],
+                false,
+            );
+            let arm = Skin::new([shoulder, elbow, wrist], right);
+            let below = if sleeves { top } else { skin };
+            let cuff = if sleeves {
+                top
             } else {
-                let cuff = between(shoulder, elbow, 0.48);
-                self.limb(shoulder, cuff, [0.077 * limb, 0.066 * limb], top, faded_arm);
-                self.limb(cuff, elbow, [0.052 * limb, 0.044 * limb], SKIN, faded_arm);
-                self.limb(
-                    elbow,
-                    wrist,
-                    [0.051 * limb, 0.033 * limb],
-                    SKIN,
-                    faded_wrist,
-                );
-            }
+                top.lerp_to_gamma(Color32::BLACK, 0.21)
+            };
+            self.skin(
+                arm,
+                limb,
+                &[
+                    (-0.22, 0., top),
+                    (-0.15, 0.057, top),
+                    (0., 0.077, top),
+                    (0.28, 0.075, top),
+                    (0.46, 0.068, top),
+                    (0.48, 0.069, cuff),
+                    (0.495, if sleeves { 0.067 } else { 0.054 }, below),
+                    (0.75, if sleeves { 0.064 } else { 0.051 }, below),
+                    (0.92, if sleeves { 0.058 } else { 0.043 }, below),
+                    (1., if sleeves { 0.06 } else { 0.045 }, below),
+                    (1.11, if sleeves { 0.061 } else { 0.047 }, below),
+                    (1.31, if sleeves { 0.062 } else { 0.050 }, below),
+                    (1.7, if sleeves { 0.048 } else { 0.038 }, below),
+                    (1.94, if sleeves { 0.044 } else { 0.033 }, below),
+                    (
+                        1.97,
+                        if sleeves { 0.044 } else { 0.033 },
+                        below.lerp_to_gamma(Color32::BLACK, 0.14),
+                    ),
+                    (1.99, 0.033, skin),
+                    (2., 0., skin),
+                ],
+                faded || q(13 + i).is_none(),
+            );
+            let fingers = q(19 + i).map_or_else(
+                || between(elbow, wrist, 1.35),
+                |p| within_reach(wrist, p, 0.141 * height),
+            );
             self.limb(
                 wrist,
-                q(19 + i).unwrap_or_else(|| between(elbow, wrist, 1.26)),
-                [0.041 * limb, 0.038 * limb],
-                SKIN,
+                fingers,
+                [0.037 * limb, 0.029 * limb],
+                skin,
                 faded || q(15 + i).is_none(),
+            );
+            self.limb(
+                between(wrist, fingers, 0.28),
+                offset(between(wrist, fingers, 0.62), forward, 0.043),
+                [0.022 * limb, 0.014 * limb],
+                skin,
+                faded,
             );
 
             let hip = pelvis(i);
@@ -431,33 +626,55 @@ impl Geometry<'_, '_> {
             let knee = q(25 + i).unwrap_or_else(|| {
                 ankle.map_or([hip[0], hip[1] * 0.52, hip[2]], |p| between(hip, p, 0.5))
             });
+            let knee = within_reach(hip, knee, 0.52 * height);
             let foot = ankle.unwrap_or([knee[0], (knee[1] - 0.43 * height).max(0.095), knee[2]]);
+            let foot = within_reach(knee, foot, 0.52 * height);
             let pose = Shoe::new(foot, toe, forward);
-            let faded_thigh = faded || q(23 + i).is_none() || q(25 + i).is_none();
-            let faded_shin = faded || q(25 + i).is_none() || q(27 + i).is_none();
-            if long_pants {
-                self.limb(hip, knee, [0.102 * limb, 0.072 * limb], pants, faded_thigh);
-                self.limb(
-                    knee,
-                    pose.joint,
-                    [0.075 * limb, 0.054 * limb],
-                    pants,
-                    faded_shin,
-                );
+            let knee = hinge(
+                hip,
+                q(25 + i),
+                pose.joint,
+                forward,
+                [0.435 * height, 0.433 * height],
+                true,
+            );
+            let leg = Skin::new([hip, knee, pose.joint], right);
+            let hem = pants.lerp_to_gamma(Color32::BLACK, 0.17);
+            let below = if long_pants { pants } else { skin };
+            let sock = if long_pants {
+                pants
             } else {
-                let hem = between(hip, knee, 0.53);
-                let calf = between(knee, pose.joint, 0.35);
-                self.limb(hip, hem, [0.102 * limb, 0.084 * limb], pants, faded_thigh);
-                self.limb(hem, knee, [0.069 * limb, 0.055 * limb], SKIN, faded_thigh);
-                self.limb(knee, calf, [0.055 * limb, 0.062 * limb], SKIN, faded_shin);
-                self.limb(
-                    calf,
-                    pose.joint,
-                    [0.061 * limb, 0.036 * limb],
-                    SKIN,
-                    faded_shin,
-                );
-            }
+                shoe.lerp_to_gamma(Color32::WHITE, 0.27)
+            };
+            self.skin(
+                leg,
+                limb,
+                &[
+                    (-0.18, 0., pants),
+                    (-0.1, 0.08, pants),
+                    (0., 0.093, pants),
+                    (0.26, 0.094, pants),
+                    (0.54, 0.088, pants),
+                    (0.56, 0.088, if long_pants { pants } else { hem }),
+                    (0.57, if long_pants { 0.086 } else { 0.077 }, below),
+                    (0.78, if long_pants { 0.077 } else { 0.063 }, below),
+                    (0.93, if long_pants { 0.071 } else { 0.055 }, below),
+                    (1., if long_pants { 0.073 } else { 0.056 }, below),
+                    (1.12, if long_pants { 0.07 } else { 0.054 }, below),
+                    (1.33, if long_pants { 0.076 } else { 0.061 }, below),
+                    (1.68, if long_pants { 0.061 } else { 0.047 }, below),
+                    (1.71, if long_pants { 0.061 } else { 0.05 }, sock),
+                    (1.93, if long_pants { 0.055 } else { 0.038 }, sock),
+                    (
+                        1.96,
+                        if long_pants { 0.055 } else { 0.038 },
+                        sock.lerp_to_gamma(Color32::BLACK, 0.14),
+                    ),
+                    (2., 0.04, sock),
+                    (2.04, 0., sock),
+                ],
+                faded || q(25 + i).is_none(),
+            );
             if pose.gap < 0.34 && ankle.is_some() && !faded {
                 self.shadow(
                     between(pose.heel, pose.toe, 0.5),
@@ -473,7 +690,7 @@ impl Geometry<'_, '_> {
         true
     }
 
-    fn finish(mut self) {
+    fn finish(mut self) -> Labels {
         // Paint all people in one depth order. A foot can cross in front
         // of a nearer torso during a pass between two tracked players.
         self.faces.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
@@ -486,53 +703,65 @@ impl Geometry<'_, '_> {
         if !self.mesh.indices.is_empty() {
             p.add(Shape::mesh(self.mesh));
         }
-        let mut occupied = Vec::<Rect>::new();
-        for (mut pt, id, faded) in self.labels {
-            let text = id.to_string();
-            let radius: f32 = if self.stage.rect.width() < 460. {
-                8.5
-            } else {
-                10.5
-            };
-            let half = vec2(radius.max(4. + text.len() as f32 * 3.35), radius);
-            let mut r = Rect::from_center_size(pt, half * 2.);
+        self.labels
+    }
+}
+
+pub(super) fn labels(stage: &Stage<'_>, labels: Labels) {
+    let p = &stage.painter;
+    let mut occupied = Vec::<Rect>::new();
+    for (mut pt, id, faded) in labels {
+        let text = id.to_string();
+        let radius: f32 = if stage.rect.width() < 460. { 8.5 } else { 10.5 };
+        let half = vec2(radius.max(4. + text.len() as f32 * 3.35), radius);
+        let mut r = Rect::from_center_size(pt, half * 2.);
+        if occupied.iter().any(|b| r.expand(1.).intersects(*b)) {
+            pt.y -= 2. * radius + 2.;
+            r = Rect::from_center_size(pt, half * 2.);
             if occupied.iter().any(|b| r.expand(1.).intersects(*b)) {
-                pt.y -= 2. * radius + 2.;
-                r = Rect::from_center_size(pt, half * 2.);
-                if occupied.iter().any(|b| r.expand(1.).intersects(*b)) {
-                    continue;
-                }
-            }
-            if !self.stage.rect.contains_rect(r) {
                 continue;
             }
-            occupied.push(r);
-            let fade = if faded { 0.56 } else { 1. };
-            p.rect_filled(
-                r,
-                radius,
-                Color32::from_rgb(16, 24, 32).gamma_multiply(fade),
-            );
-            p.rect_stroke(
-                r,
-                radius,
-                Stroke::new(0.8_f32, Color32::WHITE.gamma_multiply(fade * 0.45)),
-                eframe::egui::StrokeKind::Inside,
-            );
-            p.text(
-                pt,
-                Align2::CENTER_CENTER,
-                text,
-                FontId::proportional(radius + 1.5),
-                Color32::WHITE.gamma_multiply(fade),
-            );
         }
+        if !stage.rect.contains_rect(r) {
+            continue;
+        }
+        occupied.push(r);
+        let fade = if faded { 0.56 } else { 1. };
+        p.rect_filled(
+            r,
+            radius,
+            Color32::from_rgb(16, 24, 32).gamma_multiply(fade),
+        );
+        p.rect_stroke(
+            r,
+            radius,
+            Stroke::new(0.8_f32, Color32::WHITE.gamma_multiply(fade * 0.45)),
+            eframe::egui::StrokeKind::Inside,
+        );
+        p.text(
+            pt,
+            Align2::CENTER_CENTER,
+            text,
+            FontId::proportional(radius + 1.5),
+            Color32::WHITE.gamma_multiply(fade),
+        );
     }
 }
 
 pub(super) fn draw(stage: &Stage<'_>, players: &[Skeleton]) -> usize {
+    let tags = assemble(stage, players, None);
+    let count = tags.len();
+    labels(stage, tags);
+    count
+}
+
+pub(super) fn assemble(
+    stage: &Stage<'_>,
+    players: &[Skeleton],
+    gpu: Option<&mut Surface>,
+) -> Labels {
     if players.is_empty() {
-        return 0;
+        return vec![];
     }
     let (sn, cs) = stage.view.yaw.sin_cos();
     let (rise, run) = stage.view.pitch.sin_cos();
@@ -542,10 +771,12 @@ pub(super) fn draw(stage: &Stage<'_>, players: &[Skeleton]) -> usize {
         faces: Vec::new(),
         view_dir: [-sn * run, rise, -cs * run],
         labels: Vec::new(),
+        gpu,
     };
-    let count = players.iter().filter(|p| scene.player(p)).count();
-    scene.finish();
-    count
+    for player in players {
+        scene.player(player);
+    }
+    scene.finish()
 }
 
 #[cfg(test)]
@@ -553,6 +784,62 @@ mod tests {
     use super::*;
     use crate::replay::{Orbit, RoomPose};
     use eframe::egui;
+
+    #[test]
+    fn dark_fabrics_keep_their_hue_in_older_recordings() {
+        let neutral = cloth([10; 3]);
+        assert_eq!(neutral.r(), neutral.g());
+        assert_eq!(neutral.b(), neutral.g());
+        let green = cloth([5, 28, 12]);
+        assert_eq!(green.g() - green.r(), 23);
+        assert_ne!(green, cloth([5, 12, 28]));
+        assert_eq!(cloth([245, 251, 255]), Color32::from_gray(236));
+    }
+
+    #[test]
+    fn seated_lean_is_preserved_and_outliers_stay_attached() {
+        let hips = [0., 0.48, 3.];
+        let shoulders = [0., 0.87, 3.33];
+        let knee = [0.1, 0.49, 2.58];
+        assert_eq!(within_reach(hips, shoulders, 0.64), shoulders);
+        assert_eq!(within_reach(hips, knee, 0.52), knee);
+        for limit in [0.15, 0.21, 0.33, 0.38, 0.52] {
+            let joint = within_reach(shoulders, [2., 1.87, 5.33], limit);
+            let d = sub(joint, shoulders);
+            assert!((dot(d, d).sqrt() - limit).abs() < 0.00001);
+            assert!((d[0] - 2. * d[1]).abs() < 0.00001);
+            assert!((d[0] - d[2]).abs() < 0.00001);
+        }
+    }
+
+    #[test]
+    fn a_seated_knee_is_kept_and_a_missing_or_backwards_knee_folds_forward() {
+        let hip = [0., 0.53, 3.];
+        let ankle = [0., 0.102, 2.56];
+        let knee = [0., 0.53, 2.56];
+        let fit = |joint| hinge(hip, joint, ankle, [0., 0., -1.], [0.44, 0.428], true);
+        assert_eq!(fit(Some(knee)), knee);
+        for estimate in [fit(None), fit(Some([0., 0.1, 3.]))] {
+            assert!((estimate[1] - knee[1]).abs() < 0.001);
+            assert!((estimate[2] - knee[2]).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn weighted_skin_preserves_radius_at_a_bent_elbow() {
+        let elbow = [0., 1.1, 3.];
+        let rig = Skin::new([[0., 1.4, 3.], elbow, [0., 1.1, 2.7]], [1., 0., 0.]);
+        for t in [0.8, 0.95, 1., 1.05, 1.2] {
+            let (position, axis, v) = rig.section(t);
+            assert!((dot(v, v) - 1.).abs() < 1e-5);
+            assert!(dot(v, rig.u).abs() < 1e-5);
+            assert!(dot(v, axis).abs() < 1e-5);
+            if t == 1. {
+                assert_eq!(position, elbow);
+                assert!((axis[1] - axis[2]).abs() < 1e-5);
+            }
+        }
+    }
 
     #[test]
     fn profile_and_overhead_views_handle_missing_joints() {
@@ -583,6 +870,22 @@ mod tests {
                     view: &orbit,
                 };
                 assert_eq!(draw(&stage, std::slice::from_ref(&player)), 1);
+                let mut world = Surface::default();
+                let labels = assemble(&stage, std::slice::from_ref(&player), Some(&mut world));
+                assert_eq!(labels.len(), 1);
+                assert!(world.indices.len() > 1000);
+                assert!(
+                    world
+                        .indices
+                        .iter()
+                        .all(|&i| (i as usize) < world.vertices.len())
+                );
+                assert!(
+                    world
+                        .vertices
+                        .iter()
+                        .all(|v| v.position.iter().all(|c| c.is_finite()))
+                );
             });
             let mesh = output
                 .shapes

@@ -5,3 +5,5 @@
 *.task binary
 *.woff2 binary
 *.png binary
+*.pdf binary
+*.stl binary

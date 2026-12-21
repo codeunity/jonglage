@@ -2,6 +2,7 @@
 //! Input events go to a dedicated writer. The encoder reads the newest
 //! preview for each camera, so a slow video pipe cannot delay the referee.
 use crate::{
+    calibration::Lens,
     game::Call,
     identity,
     packets::{Observation, Stamp},
@@ -60,7 +61,7 @@ struct Scene {
 type Shared = Arc<Mutex<Scene>>;
 type Outcome = Result<PathBuf, String>;
 enum Event {
-    Input(f64, u32, String, Observation),
+    Input(f64, u32, String, Observation, Option<Arc<Lens>>, f64),
     Call(f64, Call),
     Mode(f64, bool),
     Remove(u32),
@@ -224,7 +225,20 @@ impl Recording {
         }
     }
 
+    #[cfg(test)]
     pub fn observe(&self, now: f64, id: u32, name: &str, obs: &Observation) {
+        self.observation(now, id, name, obs, None, now);
+    }
+
+    pub fn observation(
+        &self,
+        now: f64,
+        id: u32,
+        name: &str,
+        obs: &Observation,
+        lens: Option<Arc<Lens>>,
+        received: f64,
+    ) {
         if !matches!(obs, Observation::Frame { .. } | Observation::Pose { .. }) {
             return;
         }
@@ -238,7 +252,14 @@ impl Recording {
                 tile.delay = Some((now - stamp.captured_at).max(0.));
             }
         }
-        self.send(Event::Input(now, id, name.to_owned(), obs.clone()));
+        self.send(Event::Input(
+            now,
+            id,
+            name.to_owned(),
+            obs.clone(),
+            lens,
+            received,
+        ));
     }
 
     pub fn preview(&self, id: u32, width: usize, height: usize, data: Arc<Vec<u8>>) {
@@ -337,6 +358,8 @@ fn line(out: &mut impl Write, row: impl Serialize) -> io::Result<()> {
 #[derive(Serialize)]
 struct Input<'a, T> {
     at: f64,
+    #[serde(rename = "receivedAt")]
+    received_at: f64,
     #[serde(rename = "type")]
     kind: &'static str,
     camera: usize,
@@ -345,6 +368,7 @@ struct Input<'a, T> {
 }
 
 struct Camera {
+    lens: Option<Arc<Lens>>,
     number: usize,
     geometry: (u16, u16, u64),
     reported: f64,
@@ -376,7 +400,7 @@ fn write_log(
         };
         last = last.max(at);
         match event {
-            Event::Input(_, id, name, obs) => {
+            Event::Input(_, id, name, obs, lens, received_at) => {
                 let stamp = match &obs {
                     Observation::Frame { stamp, .. } | Observation::Pose { stamp, .. } => stamp,
                     _ => continue,
@@ -391,6 +415,7 @@ fn write_log(
                     let number = next;
                     next += 1;
                     Camera {
+                        lens: None,
                         number,
                         geometry: (0, 0, 0),
                         reported: f64::NEG_INFINITY,
@@ -398,13 +423,14 @@ fn write_log(
                     }
                 });
                 let camera = c.number;
-                if c.geometry != (width, height, epoch) {
+                if c.geometry != (width, height, epoch) || c.lens != lens {
+                    c.lens = lens;
                     c.geometry = (width, height, epoch);
                     c.pose = None;
                     c.reported = f64::NEG_INFINITY;
                     line(
                         &mut out,
-                        json!({"type":"camera","at":at,"camera":camera,"name":name,"width":width,"height":height,"epoch":epoch}),
+                        json!({"type":"camera","at":at,"camera":camera,"sourceOrder":id,"name":name,"width":width,"height":height,"epoch":epoch,"calibrationV1":c.lens.as_deref()}),
                     )?;
                 }
                 match obs {
@@ -413,6 +439,7 @@ fn write_log(
                             &mut out,
                             Input {
                                 at,
+                                received_at,
                                 kind: "ball",
                                 camera,
                                 time,
@@ -438,6 +465,7 @@ fn write_log(
                             &mut out,
                             Input {
                                 at,
+                                received_at,
                                 kind: "pose",
                                 camera,
                                 time,
@@ -852,6 +880,8 @@ mod tests {
         assert_eq!(rows[0]["score"], 4);
         assert_eq!(rows[0]["team"], true);
         assert_eq!(rows[1]["name"], "Stand");
+        assert_eq!(rows[1]["sourceOrder"], 8);
+        assert_eq!(rows[2]["receivedAt"], 1020.);
         assert_eq!(rows[2]["time"], 1011.);
         assert_eq!(rows[2]["value"]["hitTime"], 1005.);
         assert_eq!(rows[5]["kind"], "floor");

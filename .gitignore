@@ -17,6 +17,14 @@ rounds.*.new
 decisions*.jsonl
 timing*.jsonl
 camera-start*.jsonl
+room-v1.json
+room-v1.*.new
+setup/*/lens/
+setup/*/room/
+setup/*/pending/
+setup/*/previous/
+setup/*/result.json
+*.estimate.json
 *.labels.json
 
 # Recordings, replay exports and temporary media

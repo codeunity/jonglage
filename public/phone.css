@@ -94,6 +94,19 @@ video {
   color: #fff;
   font-weight: bold;
 }
+#calibrationNotice {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%,-50%);
+  background: #000c;
+  color: #ffbe88;
+  white-space: nowrap;
+  padding: 6px 12px;
+  border-radius: 12px;
+  pointer-events: none;
+}
+#guardCalibration { color: #ffbe88; margin-bottom: 8px; }
 #marker {
   position: absolute;
   transform: translate(-50%, -50%);

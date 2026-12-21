@@ -285,3 +285,44 @@ async fn paired_webtransport_on_loopback_shares_timeline_with_wss() {
     .await
     .expect("loopback WebTransport handshake or observation stalled");
 }
+
+#[cfg(feature = "desktop")]
+#[test]
+fn setup_stills_are_requested_once_and_never_queued_as_observations() {
+    let relay = Relay::default();
+    let mut display = relay.native();
+    let phone = Endpoint::Phone(ID.into());
+    let (tx, mut rx) = attach(&relay, &phone);
+    assert_eq!(json_packet(rx.try_recv().unwrap())["calibration"], 1);
+    display.try_recv().unwrap();
+    let profile =
+        |lens: &str| text(json!({"type":"profile","lens":lens,"width":1280,"height":720}));
+    relay.route(&phone, &tx, profile("back")).unwrap();
+    let p = relay.profile(ID).unwrap();
+    let shot = relay.still(ID, &p, 42).unwrap();
+    assert_eq!(json_packet(rx.try_recv().unwrap())["request"], 42);
+    let response = |request: u64| {
+        text(
+            json!({"type":"calibration","lens":"back","width":1280,"height":720,"request":request,"jpeg":"a".repeat(48000)}),
+        )
+    };
+    relay.route(&phone, &tx, response(41)).unwrap();
+    assert!(shot.try_recv().is_err());
+    relay.route(&phone, &tx, response(42)).unwrap();
+    assert_eq!(shot.try_recv().unwrap().unwrap().len(), 48000);
+    relay.route(&phone, &tx, response(42)).unwrap();
+    let stale = relay.still(ID, &p, 43).unwrap();
+    relay.route(&phone, &tx, profile("front")).unwrap();
+    assert!(stale.recv().is_err());
+    assert!(relay.still(ID, &p, 44).is_err());
+    assert!(display.is_empty());
+    assert!(
+        relay
+            .route(
+                &phone,
+                &tx,
+                text(json!({"type":"clock","sentAt":0,"padding":"a".repeat(33000)}))
+            )
+            .is_err()
+    );
+}

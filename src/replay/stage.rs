@@ -6,6 +6,9 @@ use serde::Deserialize;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
+#[path = "viewport.rs"]
+pub(super) mod viewport;
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 #[serde(default)]
 pub(super) struct RoomPose {
@@ -39,7 +42,7 @@ impl RoomPose {
             (c * dz - s * dx) / self.scale,
         ]
     }
-    fn point(self, [x, y, z]: Xyz) -> Xyz {
+    pub(super) fn point(self, [x, y, z]: Xyz) -> Xyz {
         let (s, c) = (0.48 + self.yaw).sin_cos();
         let [ox, oz] = self.origin();
         [
@@ -48,7 +51,7 @@ impl RoomPose {
             oz + (z * c - x * s) / self.scale,
         ]
     }
-    fn local(self, [x, y, z]: Xyz) -> Xyz {
+    pub(super) fn local(self, [x, y, z]: Xyz) -> Xyz {
         let (s, c) = (0.48 + self.yaw).sin_cos();
         let [ox, oz] = self.origin();
         [
@@ -63,6 +66,7 @@ pub(super) struct Graphics {
     pub office: bool,
     forest: Option<egui::TextureId>,
     ball: Option<ball_shader::BallShader>,
+    viewport: Option<viewport::Viewport>,
 }
 impl Default for Graphics {
     fn default() -> Self {
@@ -70,6 +74,7 @@ impl Default for Graphics {
             office: true,
             forest: None,
             ball: None,
+            viewport: None,
         }
     }
 }
@@ -84,12 +89,19 @@ impl Replay {
         self.graphics.forest = Some(texture);
     }
     pub fn initialize_gl(&mut self, gl: &eframe::glow::Context) {
+        match viewport::Viewport::new(gl) {
+            Ok(viewport) => self.graphics.viewport = Some(viewport),
+            Err(error) => eprintln!("Using the painter for 3D. {error}"),
+        }
         match ball_shader::BallShader::new(gl) {
             Ok(ball) => self.graphics.ball = Some(ball),
             Err(error) => eprintln!("Using the standard ball renderer. {error}"),
         }
     }
     pub fn release_gl(&mut self, gl: &eframe::glow::Context) {
+        if let Some(viewport) = self.graphics.viewport.take() {
+            viewport.destroy(gl);
+        }
         if let Some(ball) = self.graphics.ball.take() {
             ball.destroy(gl);
         }
@@ -106,24 +118,35 @@ impl Replay {
         let label = self
             .view
             .preferred
-            .or_else(|| sources.keys().next().copied())
             .and_then(|id| sources.get(&id))
-            .map_or("Auto", |clip| clip.name.trim_start_matches("Live · "));
+            .map_or("Auto", |clip| clip.live_name());
         if !sources.is_empty() {
             egui::ComboBox::from_id_salt("live-source")
                 .width(97.)
                 .truncate()
                 .selected_text(label)
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.view.preferred, None, "Auto");
-                    for (&id, clip) in &sources {
+                    ui.selectable_value(&mut self.view.preferred, None, "Auto")
+                        .on_hover_text("Use Room when available, otherwise show one camera.");
+                    if sources.contains_key(&super::world::ID) {
                         ui.selectable_value(
                             &mut self.view.preferred,
-                            Some(id),
-                            clip.name.trim_start_matches("Live · "),
+                            Some(super::world::ID),
+                            "Room · calibrated cameras",
                         );
                     }
-                });
+                    for (&id, clip) in &sources {
+                        if !clip.fused {
+                            ui.selectable_value(
+                                &mut self.view.preferred,
+                                Some(id),
+                                clip.live_name(),
+                            );
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("Choose the Live 3D view. This does not change scoring.");
         }
         let top = self.view.orbit.pitch > 1.45;
         if Control::new(if top { "Front" } else { "Top" })
@@ -148,6 +171,7 @@ impl Replay {
             .preferred
             .and_then(|id| self.live.get(&id))
             .filter(fresh)
+            .or_else(|| self.live.get(&super::world::ID).filter(fresh))
             .or_else(|| self.live.values().find(fresh));
         let sample = selected.map(|c| {
             // Stay on one host timeline when switching angles. A slow player
@@ -159,7 +183,129 @@ impl Replay {
             let index = c.frames.partition_point(|f| f.t <= time).saturating_sub(1);
             (c, index, time)
         });
-        self.view.orbit.draw(ui, rect, sample, &self.graphics);
+        self.view
+            .orbit
+            .draw(ui, rect, sample, &self.graphics, false);
+        if let Some((clip, index, _)) = sample {
+            self.live_badge(ui, rect, clip, index);
+        }
+    }
+
+    fn live_badge(&self, ui: &Ui, rect: Rect, clip: &Clip, index: usize) {
+        if rect.height() < 86. || rect.width() < 140. {
+            return;
+        }
+        let frame = &clip.frames[index];
+        let views = frame.views;
+        let text = if !clip.fused {
+            format!("Single camera · {}", clip.live_name())
+        } else {
+            let active = views.active().count();
+            // Count a camera supporting both the ball and a player only once.
+            let used = views
+                .active()
+                .filter(|id| {
+                    views
+                        .ball()
+                        .chain(views.people())
+                        .any(|source| source == *id)
+                })
+                .count();
+            if active == 0 {
+                "Room · No active cameras".into()
+            } else if rect.width() < 245. {
+                format!("Room · {used}/{active} used")
+            } else {
+                let noun = if active == 1 { "camera" } else { "cameras" };
+                format!("Room · {used} of {active} {noun} used")
+            }
+        };
+        let p = ui.painter_at(rect);
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            text,
+            FontId::proportional(14.),
+            Color32::WHITE,
+        );
+        job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 40.).min(320.));
+        let label = p.layout_job(job);
+        let size = label.size() + vec2(20., 10.);
+        let badge = Rect::from_min_size(rect.left_bottom() + vec2(10., -10. - size.y), size);
+        p.rect_filled(badge, 7, Color32::from_black_alpha(181));
+        p.galley(badge.min + vec2(10., 5.), label, Color32::WHITE);
+
+        ui.interact(
+            badge,
+            ui.make_persistent_id("live-contributors"),
+            Sense::hover(),
+        )
+        .on_hover_ui(|ui| {
+            if !clip.fused {
+                ui.strong(clip.live_name());
+                ui.label(
+                    "Only this camera supplies the 3D view. Room combines calibrated cameras.",
+                );
+                return;
+            }
+            let name = |id| {
+                self.live.get(&id).map_or_else(
+                    || format!("Camera {id}"),
+                    |camera| camera.live_name().to_owned(),
+                )
+            };
+            frame.view_details(ui, name, false);
+        });
+    }
+}
+impl super::Frame {
+    pub(super) fn view_details(
+        &self,
+        ui: &mut Ui,
+        name: impl Fn(u32) -> String + Copy,
+        estimated: bool,
+    ) {
+        let views = self.views;
+        let active = views.active().map(name).collect::<Vec<_>>();
+        let ball = views.ball().map(name).collect::<Vec<_>>();
+        let people = views.people().map(name).collect::<Vec<_>>();
+        if estimated {
+            ui.strong("Combined · estimated camera positions");
+            ui.label("The ball paths in this recording provide an approximate camera layout. Positions and distances can be off.");
+        } else {
+            ui.strong("Room · calibrated cameras");
+        }
+        if !active.is_empty() {
+            ui.label(format!("Active · {}", active.join(", ")));
+        }
+        if !ball.is_empty() {
+            let role = if self.ball_estimated {
+                "Ball estimate"
+            } else {
+                "Ball"
+            };
+            ui.label(format!("{role} · {}", ball.join(", ")));
+        } else if self.ball.is_some() {
+            ui.label("Ball · predicted without a fresh view");
+        } else {
+            ui.label("Ball · out of view");
+        }
+        if !people.is_empty() {
+            ui.label(format!("Players · {}", people.join(", ")));
+        } else if self.players.is_empty() {
+            ui.label("Players · none detected");
+        } else {
+            ui.label("Players · previous poses held");
+        }
+        if !self.players.is_empty() {
+            let held = self
+                .players
+                .len()
+                .saturating_sub(usize::from(views.paired + views.single));
+            ui.label(format!(
+                "{} players with 2+ views · {} with one · {held} held",
+                views.paired, views.single
+            ));
+            ui.label("Different cameras can see different players. Individual joints can still be estimated.");
+        }
     }
 }
 fn available(live: &BTreeMap<u32, Clip>, now: f64) -> BTreeMap<u32, &Clip> {
@@ -170,8 +316,15 @@ fn available(live: &BTreeMap<u32, Clip>, now: f64) -> BTreeMap<u32, &Clip> {
 }
 
 impl Clip {
+    fn live_name(&self) -> &str {
+        self.name.trim_start_matches("Live · ")
+    }
+
     pub(super) fn display_time(&self, now: f64) -> f64 {
         let end = self.frames.back().map_or(now, |f| f.t);
+        if self.fused {
+            return (now - super::world::DELAY).min(end);
+        }
         let lag = if self.poses.back().is_some_and(|(t, _)| end - t < 800.) {
             self.pose_lag.unwrap_or(0.)
         } else {
@@ -189,28 +342,64 @@ impl Clip {
             };
             (first.t, &first.players, second.t, &second.players)
         } else {
+            // Poses and ball frames arrive independently. A new pose or
+            // explicit camera cut can fall between two ball frames.
             let i = self.poses.partition_point(|(t, _)| *t <= time);
-            if i == 0 || i == self.poses.len() {
-                return Cow::Borrowed(self.players(index));
+            if i == 0 {
+                return Cow::Borrowed(&[]);
             }
-            let ((t, a), (u, b)) = (&self.poses[i - 1], &self.poses[i]);
+            let (t, a) = &self.poses[i - 1];
+            if time - t > super::POSE_GAP {
+                return Cow::Borrowed(&[]);
+            }
+            let Some((u, b)) = self.poses.get(i) else {
+                return Cow::Borrowed(a);
+            };
             (*t, a, *u, b)
         };
-        if stop <= start || stop - start > 400. || time <= start || a.is_empty() {
-            return Cow::Borrowed(self.players(index));
+        if stop <= start || stop - start > super::POSE_GAP || time <= start || a.is_empty() {
+            return Cow::Borrowed(a);
         }
         let weight = ((time - start) / (stop - start)).clamp(0., 1.) as f32;
         let mut out = a.clone();
-        for player in &mut out {
+        for (player, original) in out.iter_mut().zip(a) {
             let Some(next) = b.iter().find(|p| p.id == player.id) else {
                 continue;
             };
+            // A depth jump or a reused track id can move only some joints
+            // beyond the per-joint limit. Hold the entire earlier pose if a
+            // torso anchor would stay behind while its limbs kept moving.
+            if [23, 24, 11, 12].into_iter().any(|i| {
+                matches!((player.k.get(i), next.k.get(i)),
+                    (Some(Some(p)), Some(Some(q))) if distance(*p, *q) >= 1.25)
+            }) || torso_reversed(player, next)
+            {
+                continue;
+            }
             for (p, q) in player.k.iter_mut().zip(&next.k) {
                 if let (Some(p), Some(q)) = (p, q)
                     && distance(*p, *q) < 1.25
                 {
                     for axis in 0..3 {
                         p[axis] += (q[axis] - p[axis]) * weight;
+                    }
+                }
+            }
+            // A wrist disappearing behind the body should travel with its
+            // elbow, not stay at a fixed point in the room. Visit parents
+            // first so an occluded hand follows the whole moving arm.
+            for side in [0, 1] {
+                for (root, tip) in [(11, 13), (13, 15), (15, 19), (23, 25), (25, 27), (27, 31)] {
+                    let (root, tip) = (root + side, tip + side);
+                    if next.k.get(tip).is_some_and(Option::is_some) {
+                        continue;
+                    }
+                    if let (Some(Some(a)), Some(Some(b)), Some(Some(p))) = (
+                        original.k.get(root),
+                        player.k.get(root),
+                        original.k.get(tip),
+                    ) {
+                        player.k[tip] = Some(std::array::from_fn(|i| p[i] + b[i] - a[i]));
                     }
                 }
             }
@@ -221,6 +410,31 @@ impl Clip {
 fn distance(a: Xyz, b: Xyz) -> f32 {
     (a[0] - b[0]).hypot(a[1] - b[1]).hypot(a[2] - b[2])
 }
+
+// Interpolating a left/right swap or a reversed spine shrinks the body
+// through its centre. Ignore short, ambiguous axes and ordinary turns.
+fn torso_reversed(a: &Skeleton, b: &Skeleton) -> bool {
+    let reversed = |u: Xyz, v: Xyz| {
+        let dot = |x: Xyz, y: Xyz| x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
+        let (uu, vv) = (dot(u, u), dot(v, v));
+        uu > 0.01 && vv > 0.01 && dot(u, v) < -0.85 * (uu * vv).sqrt()
+    };
+    let axes = |p: &Skeleton| -> Option<(Xyz, Option<Xyz>)> {
+        let joint = |i: usize| p.k.get(i).copied().flatten();
+        let (left, right) = (joint(11)?, joint(12)?);
+        let shoulders = std::array::from_fn(|i| right[i] - left[i]);
+        let spine = joint(23)
+            .zip(joint(24))
+            .map(|(a, b)| std::array::from_fn(|i| (left[i] + right[i] - a[i] - b[i]) * 0.5));
+        Some((shoulders, spine))
+    };
+    let (Some((shoulders, spine)), Some((next_shoulders, next_spine))) = (axes(a), axes(b)) else {
+        return false;
+    };
+    reversed(shoulders, next_shoulders)
+        || spine.zip(next_spine).is_some_and(|(u, v)| reversed(u, v))
+}
+
 pub(super) struct Orbit {
     pub yaw: f32,
     pub pitch: f32,
@@ -249,6 +463,7 @@ impl Orbit {
         rect: Rect,
         sample: Option<(&Clip, usize, f64)>,
         graphics: &Graphics,
+        comparing: bool,
     ) {
         let response = ui
             .interact(
@@ -268,18 +483,24 @@ impl Orbit {
             *self = Self::default();
         }
         let pose = sample.map_or(Some(RoomPose::default()), |(clip, _, _)| clip.room);
+        let calibrated = sample.is_some_and(|(clip, _, _)| clip.fused) && self.pitch < 1.45;
+        let room_view = Orbit {
+            yaw: self.yaw - 0.58,
+            pitch: (self.pitch + 0.02).min(1.55),
+            zoom: (self.zoom * 1.08).min(3.),
+        };
         let stage = Stage {
             painter: ui.painter_at(rect),
-            view: self,
+            view: if calibrated { &room_view } else { self },
             rect,
             room: pose.unwrap_or_default(),
             forest: graphics.forest,
         };
         let show_room = graphics.office && pose.is_some();
-        stage.background(show_room);
         if let Some((clip, index, time)) = sample {
-            stage.render(clip, index, time, graphics);
+            stage.render(clip, index, time, graphics, comparing);
         } else {
+            stage.background(show_room);
             stage.badge("Waiting for camera", false);
         }
     }
@@ -342,10 +563,21 @@ impl Stage<'_> {
         p.rect_filled(r, 7, Color32::from_black_alpha(181));
         p.galley(r.min + vec2(10., 5.), galley, Color32::WHITE);
     }
-    fn render(&self, clip: &Clip, index: usize, time: f64, graphics: &Graphics) {
+    fn render(&self, clip: &Clip, index: usize, time: f64, graphics: &Graphics, comparing: bool) {
         let f = &clip.frames[index];
         let players = clip.people_at(index, time);
-        let count = people::draw(self, &players);
+        let show_room = graphics.office && clip.room.is_some();
+        let viewport = graphics.viewport.as_ref().filter(|v| v.active());
+        let mut mesh = viewport::Surface::default();
+        let mut labels = Vec::new();
+        let mut marker = None;
+        let count = if viewport.is_some() {
+            labels = people::assemble(self, &players, Some(&mut mesh));
+            labels.len()
+        } else {
+            self.background(show_room);
+            people::draw(self, &players)
+        };
         let blue = Color32::from_rgb(60, 198, 255);
         let point = |i: usize| clip.frames[i].ball.map(|[x, y, z, _]| [x, y, z]);
         let step = |i: usize| {
@@ -379,39 +611,97 @@ impl Stage<'_> {
                 } else {
                     0.92
                 };
-                self.line(
-                    pos,
-                    last,
-                    1. + 3. * fade,
-                    blue.gamma_multiply(fade * opacity),
-                );
+                let width = 1. + 3. * fade;
+                let color = blue.gamma_multiply(fade * opacity);
+                if viewport.is_some() {
+                    mesh.line(
+                        self.eye(),
+                        pos,
+                        last,
+                        width / self.screen(pos).1.max(1.),
+                        color,
+                    );
+                } else {
+                    self.line(pos, last, width, color);
+                }
                 last = pos;
             }
             let (center, scale, _) = self.screen(xyz);
-            let r = (scale * 0.092).max(5.);
-            let ground = self.screen([xyz[0], 0., xyz[2]]).0;
-            self.painter.add(egui::epaint::EllipseShape::filled(
-                ground,
-                vec2(r * 1.35, r * 0.56),
-                Color32::from_black_alpha(97),
-            ));
-            self.painter
-                .line_segment([center, ground], (1_f32, blue.gamma_multiply(0.6)));
-            ball_shader::draw(
-                &self.painter,
-                graphics.ball.as_ref(),
-                center,
-                r,
-                f.ball_estimated,
-            );
+            let r = (scale * super::BALL_RADIUS).max(5.);
+            let ground = [xyz[0], 0.004, xyz[2]];
+            if viewport.is_some() {
+                let height = (xyz[1] - super::BALL_RADIUS).max(0.);
+                let radius = super::BALL_RADIUS * (1.4 + 0.65 * height);
+                mesh.shadow(ground, radius, radius, 0.68 / (1. + height));
+                if height > 0.01 {
+                    mesh.line(
+                        self.eye(),
+                        xyz,
+                        ground,
+                        1. / scale.max(1.),
+                        blue.gamma_multiply(0.54),
+                    );
+                }
+                if !f.ball_estimated {
+                    mesh.ball(xyz, super::BALL_RADIUS);
+                }
+                marker = Some((center, r));
+            } else {
+                let ground = self.screen(ground).0;
+                self.painter.add(egui::epaint::EllipseShape::filled(
+                    ground,
+                    vec2(r * 1.35, r * 0.56),
+                    Color32::from_black_alpha(97),
+                ));
+                if xyz[1] > super::BALL_RADIUS + 0.01 {
+                    self.painter
+                        .line_segment([center, ground], (1_f32, blue.gamma_multiply(0.6)));
+                }
+                ball_shader::draw(
+                    &self.painter,
+                    graphics.ball.as_ref(),
+                    center,
+                    r,
+                    f.ball_estimated,
+                );
+            }
         }
-        let status = if f.ball.is_none() {
+        if let Some(viewport) = viewport {
+            viewport.draw(self, office::surface(self, show_room), mesh);
+            people::labels(self, labels);
+            if let Some((center, r)) = marker {
+                // Keep a subtle location cue even behind a chair or a foot.
+                // Only a measured ball gets a solid, depth-tested sphere.
+                if f.ball_estimated {
+                    ball_shader::draw(&self.painter, None, center, r, true);
+                } else {
+                    self.painter
+                        .circle_stroke(center, r + 1.5, (1.25, blue.gamma_multiply(0.65)));
+                }
+            }
+        }
+        let status = if f.views.drift {
+            if clip.estimated {
+                "Views disagree · approximate layout"
+            } else {
+                "Views disagree · check calibration"
+            }
+        } else if f.ball.is_none() {
             "Ball out of view"
         } else if f.ball_estimated {
             "Predicted ball"
         } else {
             "Ball tracked"
         };
+        if comparing {
+            let title = if self.rect.height() < 156. || self.rect.width() < 360. {
+                clip.short_name().to_owned()
+            } else {
+                format!("{}  ·  {status}", clip.short_name())
+            };
+            self.badge(&title, false);
+            return;
+        }
         self.badge(
             &format!(
                 "{count} {}  ·  {status}",
@@ -424,10 +714,7 @@ impl Stage<'_> {
             .iter()
             .find(|r| (r.start..=r.stop).contains(&time))
         {
-            self.badge(
-                &format!("{} touches", round.points.partition_point(|t| *t <= time)),
-                true,
-            );
+            self.badge(&round.score_at(time), true);
         }
     }
 }
@@ -460,6 +747,92 @@ mod tests {
             faded: false,
         }
     }
+    #[test]
+    fn a_pose_or_cut_between_ball_frames_takes_effect_on_its_own_clock() {
+        let mut clip = Clip::default();
+        clip.frames.push_back(Frame {
+            t: 1000.,
+            ..Default::default()
+        });
+        clip.poses.push_back((1010., vec![person(1, 0.)]));
+        assert!(clip.people_at(0, 1000.).is_empty());
+        assert_eq!(clip.people_at(0, 1015.)[0].id, 1);
+        clip.poses.push_back((1020., vec![]));
+        assert!(clip.people_at(0, 1021.).is_empty());
+        clip.poses.push_back((1030., vec![person(2, 0.)]));
+        assert_eq!(clip.people_at(0, 1031.)[0].id, 2);
+    }
+
+    #[test]
+    fn a_slow_phone_scan_still_blends_and_an_occluded_wrist_follows_its_elbow() {
+        let mut a = person(9, 0.);
+        a.k.resize(33, None);
+        a.k[11] = Some([0., 1.4, 2.]);
+        a.k[13] = Some([0., 1.1, 2.]);
+        a.k[15] = Some([0., 0.9, 1.8]);
+        let mut b = a.clone();
+        b.k[11] = Some([0.6, 1.4, 2.]);
+        b.k[13] = None;
+        b.k[15] = None;
+        let mut clip = Clip::default();
+        clip.poses.push_back((1000., vec![a]));
+        clip.poses.push_back((1500., vec![b]));
+        for i in [11, 13, 15] {
+            assert!((clip.people_at(0, 1250.)[0].k[i].unwrap()[0] - 0.3).abs() < 0.0001);
+        }
+        clip.frames.push_back(Frame {
+            t: 1940.,
+            ..Default::default()
+        });
+        assert_eq!(clip.people_at(0, 1940.).len(), 1);
+        clip.frames.push_back(Frame {
+            t: 2100.,
+            ..Default::default()
+        });
+        assert!(clip.people_at(1, 2100.).is_empty());
+    }
+
+    #[test]
+    fn same_id_depth_jump_cannot_pull_the_head_away_from_the_torso() {
+        let mut a = person(1, 0.);
+        a.k.resize(33, None);
+        a.k[23] = Some([0., 0.5, 2.]);
+        let mut b = a.clone();
+        b.k[0] = Some([0., 1., 3.]);
+        b.k[23] = Some([0., 0.5, 3.6]);
+        let mut clip = Clip::default();
+        clip.poses.push_back((1000., vec![a.clone()]));
+        clip.poses.push_back((1150., vec![b]));
+        assert_eq!(clip.people_at(0, 1075.)[0].k, a.k);
+    }
+
+    #[test]
+    fn same_id_reversal_holds_the_pose_but_a_lean_still_blends() {
+        let mut a = person(11, 0.);
+        a.k.resize(33, None);
+        a.k[11] = Some([-0.18, 1., 2.]);
+        a.k[12] = Some([0.18, 1., 2.]);
+        a.k[23] = Some([-0.1, 0.5, 2.]);
+        a.k[24] = Some([0.1, 0.5, 2.]);
+        let mut clip = Clip::default();
+        clip.poses.push_back((1000., vec![a.clone()]));
+        let mut b = a.clone();
+        b.k.swap(11, 12);
+        clip.poses.push_back((1150., vec![b]));
+        assert_eq!(clip.people_at(0, 1075.)[0].k, a.k);
+        let mut flipped = a.clone();
+        flipped.k[11] = Some([-0.18, 0., 2.]);
+        flipped.k[12] = Some([0.18, 0., 2.]);
+        clip.poses[1].1[0] = flipped;
+        assert_eq!(clip.people_at(0, 1075.)[0].k, a.k);
+        clip.poses[1].1[0].k[11] = Some([-0.18, 0.875, 2.25]);
+        clip.poses[1].1[0].k[12] = Some([0.18, 0.875, 2.25]);
+        assert_eq!(
+            clip.people_at(0, 1075.)[0].k[11],
+            Some([-0.18, 0.9375, 2.125])
+        );
+    }
+
     #[test]
     fn blend_players_on_the_capture_timeline_without_mixing_ids_or_crossing_gaps() {
         let mut clip = Clip::default();

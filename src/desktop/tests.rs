@@ -500,6 +500,7 @@ async fn four_feeds_reach_referee_without_rendering_and_dialogs_draw() {
     for dialog in [
         None,
         Some(Dialog::Cameras),
+        Some(Dialog::Room),
         Some(Dialog::Pair),
         Some(Dialog::Camera(1)),
         Some(Dialog::Audio),

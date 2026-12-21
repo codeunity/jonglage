@@ -1,8 +1,9 @@
 //! Cutaway office in the plan's local metres. The room transform only moves
 //! scenery. Ball tracks and skeletons stay in their measured coordinates.
-use super::{RoomPose, Stage, Xyz};
+use super::{RoomPose, Stage, Xyz, stage::viewport::Surface};
 use eframe::egui::{Color32, Id, Mesh, Pos2, Rect, Shape, TextureId, epaint::Vertex, pos2};
 use std::f32::consts::TAU;
+use std::sync::Arc;
 
 const LEFT: f32 = -6.45;
 const RIGHT: f32 = 3.05;
@@ -45,6 +46,7 @@ pub(super) fn draw(stage: &Stage<'_>) {
         eye: stage.room_eye(),
         mesh: Mesh::default(),
         layers: Vec::new(),
+        gpu: None,
     };
     room.build();
     room.flush();
@@ -54,11 +56,58 @@ pub(super) fn draw(stage: &Stage<'_>) {
     ctx.data_mut(|d| d.insert_temp(id, cache));
 }
 
+// Keep the room in world space. Only camera orbit / zoom / alignment can
+// change which walls are cut away and how wide the thin details should be.
+#[derive(Clone)]
+struct StaticRoom(Key, bool, Arc<Surface>);
+
+pub(super) fn surface(stage: &Stage<'_>, show_room: bool) -> Arc<Surface> {
+    let key = Key {
+        rect: Rect::from_min_size(Pos2::ZERO, stage.rect.size()),
+        orbit: [stage.view.yaw, stage.view.pitch, stage.view.zoom],
+        room: stage.room,
+        forest: stage.forest,
+    };
+    let ctx = stage.painter.ctx();
+    let id = Id::new("office-3d");
+    if let Some(StaticRoom(old, shown, mesh)) = ctx.data(|d| d.get_temp::<StaticRoom>(id))
+        && old == key
+        && shown == show_room
+    {
+        return mesh;
+    }
+    let mut surface = Surface::default();
+    if show_room {
+        let mut room = Room {
+            stage,
+            eye: stage.room_eye(),
+            mesh: Mesh::default(),
+            layers: Vec::new(),
+            gpu: Some(&mut surface),
+        };
+        room.build();
+    } else {
+        let eye = stage.eye();
+        let grid = Color32::from_rgb(37, 61, 75);
+        for i in -6..=6 {
+            surface.line(eye, [i as f32, 0., 0.], [i as f32, 0., 10.], 0.01, grid);
+        }
+        for i in 0..=10 {
+            surface.line(eye, [-6., 0., i as f32], [6., 0., i as f32], 0.01, grid);
+        }
+    }
+    surface.sort_layers();
+    let mesh = Arc::new(surface);
+    ctx.data_mut(|d| d.insert_temp(id, StaticRoom(key, show_room, mesh.clone())));
+    mesh
+}
+
 struct Room<'a, 'v> {
     stage: &'a Stage<'v>,
     eye: Xyz,
     mesh: Mesh,
     layers: Vec<Shape>,
+    gpu: Option<&'a mut Surface>,
 }
 
 fn rgb(c: u32) -> Color32 {
@@ -79,10 +128,17 @@ impl Room<'_, '_> {
                 .push(Shape::mesh(std::mem::take(&mut self.mesh)));
         }
     }
-    fn at(&self, p: Xyz) -> Pos2 {
-        self.stage.screen(self.stage.room_point(p)).0
+    fn at(&self, p: Xyz) -> Xyz {
+        self.stage.room_point(p)
     }
-    fn quad(&mut self, pts: [Pos2; 4], colors: [Color32; 4]) {
+    fn quad(&mut self, pts: [Xyz; 4], colors: [Color32; 4]) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.panel(pts, colors);
+        } else {
+            self.flat(pts.map(|p| self.stage.screen(p).0), colors);
+        }
+    }
+    fn flat(&mut self, pts: [Pos2; 4], colors: [Color32; 4]) {
         if !Rect::from_points(&pts).intersects(self.stage.rect) {
             return;
         }
@@ -95,6 +151,17 @@ impl Room<'_, '_> {
     }
 
     fn line(&mut self, a: Xyz, b: Xyz, color: Color32, width: f32) {
+        if let Some(gpu) = &mut self.gpu {
+            let stage = self.stage;
+            gpu.line(
+                stage.eye(),
+                stage.room_point(a),
+                stage.room_point(b),
+                width / stage.room.scale,
+                color,
+            );
+            return;
+        }
         let (p, u, _) = self.stage.screen(self.stage.room_point(a));
         let (q, v, _) = self.stage.screen(self.stage.room_point(b));
         let d = q - p;
@@ -104,7 +171,7 @@ impl Room<'_, '_> {
         let pixels = width * 0.5 * (u + v) / self.stage.room.scale;
         let normal = d.normalized().rot90() * pixels.max(0.7) * 0.5;
         let c = color.gamma_multiply((pixels / 0.7).min(1.));
-        self.quad([p + normal, p - normal, q - normal, q + normal], [c; 4]);
+        self.flat([p + normal, p - normal, q - normal, q + normal], [c; 4]);
     }
 
     fn panel(&mut self, [x, z, u, v]: [f32; 4], [lo, hi]: [f32; 2], bottom: Color32, top: Color32) {
@@ -142,7 +209,21 @@ impl Room<'_, '_> {
             self.top(base, levels[1], colors[2]);
         }
     }
-    fn ellipse(&mut self, center: Pos2, a: Pos2, b: Pos2, colors: [Color32; 2]) {
+    fn ellipse(&mut self, center: Xyz, a: Xyz, b: Xyz, colors: [Color32; 2]) {
+        if let Some(gpu) = &mut self.gpu {
+            let n = gpu.push(center, [0.; 3], colors[0]);
+            for i in 0..24 {
+                let (s, c) = (i as f32 * TAU / 24.).sin_cos();
+                let p = std::array::from_fn(|j| {
+                    center[j] + c * (a[j] - center[j]) + s * (b[j] - center[j])
+                });
+                gpu.push(p, [0.; 3], colors[1]);
+                gpu.indices
+                    .extend_from_slice(&[n, n + 1 + i, n + 1 + (i + 1) % 24]);
+            }
+            return;
+        }
+        let [center, a, b] = [center, a, b].map(|p| self.stage.screen(p).0);
         let n = self.mesh.vertices.len() as u32;
         self.mesh.colored_vertex(center, colors[0]);
         for i in 0..=24 {
@@ -156,9 +237,9 @@ impl Room<'_, '_> {
     }
     fn shadow(&mut self, x: f32, z: f32, rx: f32, rz: f32, strength: f32) {
         self.ellipse(
-            self.at([x, 0., z]),
-            self.at([x + rx, 0., z]),
-            self.at([x, 0., z + rz]),
+            self.at([x, 0.001, z]),
+            self.at([x + rx, 0.001, z]),
+            self.at([x, 0.001, z + rz]),
             [rgb(0x301808).gamma_multiply(strength), Color32::TRANSPARENT],
         );
     }
@@ -188,6 +269,12 @@ impl Room<'_, '_> {
                             };
                             let glow = (1. - (x - 1.35).hypot(z - 0.8) / 4.3).max(0.);
                             c = mix(c, rgb(0xfff9e8), glow * 0.48);
+                            // Broad, slanted pools of daylight below the actual
+                            // windows. Bake the shading once into each plank.
+                            let window = (z + (RIGHT - x) * 0.46 + 2.8).abs();
+                            let spill = ((2.5 - window) * 0.48).clamp(0., 1.)
+                                * ((x + 2.55) / 5.6).clamp(0., 1.);
+                            c = mix(c, rgb(0xffefcb), 0.32 * spill);
                             let wall = if limit == 0. { (-z / 0.42).min(1.) } else { 1. };
                             let edge = wall.min((RIGHT - x) / 0.5).min((x - LEFT) / 0.5);
                             c = mix(c, rgb(0x492608), 0.38 * (1. - edge));
@@ -221,12 +308,13 @@ impl Room<'_, '_> {
     }
 
     fn wall(&mut self, span: [f32; 4], colors: [u32; 3]) {
-        self.gradient(span, [0., HIGH], colors);
+        self.gradient(span, [0.065, HIGH], colors);
         self.panel(span, [0., 0.065], rgb(0xe8e5de), rgb(0xfffef9));
         let [x, z, u, v] = span;
         self.line([x, HIGH, z], [u, HIGH, v], rgb(0xfffdf3), 0.045);
     }
     fn windows(&mut self, x: f32, z: f32, v: f32) {
+        let x = x - x.signum() * 0.018;
         let span = [x, z, x, v];
         self.gradient(span, [0.90, 2.4], [0xd3e2e7, 0xfbffff, 0xc0d6df]);
         let frame = rgb(0xfffef9);
@@ -279,25 +367,25 @@ impl Room<'_, '_> {
                 }
             }
             // Framed geometric print opposite the lounge divider.
-            for (z, v, y, h, c) in [
-                (-3.23, -2.39, 1.09, 2.16, 0x282a2c),
-                (-3.20, -2.42, 1.12, 2.13, 0xfaf5e8),
-                (-3.10, -2.52, 1.29, 1.99, 0x4a5056),
+            for (z, v, y, h, c, inset) in [
+                (-3.23, -2.39, 1.09, 2.16, 0x282a2c, 0.021),
+                (-3.20, -2.42, 1.12, 2.13, 0xfaf5e8, 0.023),
+                (-3.10, -2.52, 1.29, 1.99, 0x4a5056, 0.025),
             ] {
-                self.panel([RIGHT, z, RIGHT, v], [y, h], rgb(c), rgb(c));
+                self.panel([RIGHT - inset, z, RIGHT - inset, v], [y, h], rgb(c), rgb(c));
             }
-            let a = self.at([RIGHT, 1.29, -3.1]);
+            let a = self.at([RIGHT - 0.027, 1.29, -3.1]);
             self.quad(
                 [
                     a,
-                    self.at([RIGHT, 1.65, -2.52]),
-                    self.at([RIGHT, 1.29, -2.52]),
+                    self.at([RIGHT - 0.027, 1.65, -2.52]),
+                    self.at([RIGHT - 0.027, 1.29, -2.52]),
                     a,
                 ],
                 [rgb(0xbf493b); 4],
             );
             self.panel(
-                [RIGHT, -2.87, RIGHT, -2.70],
+                [RIGHT - 0.029, -2.87, RIGHT - 0.029, -2.70],
                 [1.49, 1.82],
                 rgb(0xe1c4a0),
                 rgb(0xe1c4a0),
@@ -320,37 +408,51 @@ impl Room<'_, '_> {
     fn clock_wall(&mut self) {
         self.wall([-3.9, 0., 0., 0.], IVORY);
         self.panel(
-            [-3.9, 0., 0., 0.],
+            [-3.9, -0.01, 0., -0.01],
             [2.55, HIGH],
             rgb(0xedeae1),
             rgb(0xf9f7ee),
         );
         self.panel(
-            [-3.9, 0., 0., 0.],
+            [-3.9, -0.01, 0., -0.01],
             [2.43, 2.55],
             Color32::TRANSPARENT,
             rgb(0x65533d).gamma_multiply(0.19),
         );
         self.panel(
-            [-2.835, 0., -1.335, 0.],
+            [-2.835, -0.02, -1.335, -0.02],
             [0.94, 1.97],
             rgb(0x172736),
             rgb(0x243b51),
         );
         if let Some(texture) = self.stage.forest {
-            self.flush();
-            let mut print = Mesh::with_texture(texture);
-            // Crop the scoreboard image to match the actual print's aspect.
-            for (x, y) in [(0., 0.), (1., 0.), (1., 1.), (0., 1.)] {
-                print.vertices.push(Vertex {
-                    pos: self.at([-2.81 + 1.45 * x, 1.94 - 0.97 * y, 0.]),
-                    uv: pos2(x * 0.844, y),
-                    color: Color32::WHITE,
+            let corners = [(0., 0.), (1., 0.), (1., 1.), (0., 1.)].map(|(x, y)| {
+                (
+                    self.at([-2.81 + 1.45 * x, 1.94 - 0.97 * y, -0.023]),
+                    pos2(x * 0.844, y),
+                )
+            });
+            if let Some(gpu) = &mut self.gpu {
+                let ids = corners.map(|(p, uv)| {
+                    let index = gpu.push(p, [0.; 3], Color32::WHITE);
+                    gpu.vertices[index as usize].uv = [uv.x, uv.y];
+                    index
                 });
+                gpu.quad(ids);
+            } else {
+                self.flush();
+                let mut print = Mesh::with_texture(texture);
+                for (p, uv) in corners {
+                    print.vertices.push(Vertex {
+                        pos: self.stage.screen(p).0,
+                        uv,
+                        color: Color32::WHITE,
+                    });
+                }
+                print.add_triangle(0, 1, 2);
+                print.add_triangle(0, 2, 3);
+                self.layers.push(Shape::mesh(print));
             }
-            print.add_triangle(0, 1, 2);
-            print.add_triangle(0, 2, 3);
-            self.layers.push(Shape::mesh(print));
         }
         self.block(
             [-2.102, -0.252, -1.298, 0.],
@@ -363,8 +465,8 @@ impl Room<'_, '_> {
             rgb(0x98948d),
             0.025,
         );
-        let at = |x, y| [-0.53 + x, 1.99 + y, 0.];
-        for (r, c) in [(0.166, 0x808384), (0.150, 0xf5f2e9)] {
+        for (r, c, z) in [(0.166, 0x808384, -0.032), (0.150, 0xf5f2e9, -0.036)] {
+            let at = |x: f32, y: f32| [-0.53 + x, 1.99 + y, z];
             self.ellipse(
                 self.at(at(0., 0.)),
                 self.at(at(r, 0.)),
@@ -372,6 +474,7 @@ impl Room<'_, '_> {
                 [rgb(c); 2],
             );
         }
+        let at = |x, y| [-0.53 + x, 1.99 + y, -0.052];
         for i in 0..12 {
             let (s, c) = (i as f32 * TAU / 12.).sin_cos();
             self.line(
@@ -386,7 +489,7 @@ impl Room<'_, '_> {
         }
         for y in [0.93, 1.01, 1.09, 1.17] {
             self.panel(
-                [-0.19, 0., -0.11, 0.],
+                [-0.19, -0.013, -0.11, -0.013],
                 [y, y + 0.067],
                 rgb(0xbab9af),
                 rgb(0xfffef6),
@@ -674,7 +777,7 @@ impl Room<'_, '_> {
             }
         }
         self.block(
-            [-2.33, -2.97, -1.07, -2.13],
+            [-2.21, -2.85, -1.19, -2.13],
             [0.14, 0.43],
             [0xded0b8, 0xd7c6ab, 0xf5e8d0],
         );

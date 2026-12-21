@@ -422,7 +422,15 @@ async fn upgrade(
 ) -> Response {
     let paired = paired_socket(&state, &uri, &headers, &params);
     let preview = params.preview == "1";
-    let limit = if preview { 192 * 1024 } else { 32768 };
+    // A paired phone can return one high-resolution JPEG on explicit request.
+    // The relay retains the small limit for ordinary observation packets.
+    let limit = if preview {
+        192 * 1024
+    } else if paired && state.phone {
+        2 * 1024 * 1024
+    } else {
+        32768
+    };
     ws.max_message_size(limit)
         .max_frame_size(limit)
         .on_upgrade(move |socket| async move {
