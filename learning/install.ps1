@@ -24,7 +24,7 @@ if (-not (Test-Path -LiteralPath $solver)) {
 }
 & $solver -m pip install --only-binary=:all: --disable-pip-version-check -r (Join-Path $PSScriptRoot 'requirements.txt')
 if ($LASTEXITCODE -ne 0) { throw 'Unable to install learning dependencies.' }
-& $solver -c "import cv2, sklearn, scipy.optimize; assert cv2.currentUIFramework()"
+& $solver -c "import cv2, sklearn, scipy.optimize; from PySide6 import QtWidgets; assert cv2.currentUIFramework()"
 if ($LASTEXITCODE -ne 0) { throw 'Cannot load the installed learning dependencies.' }
 Write-Output "Jonglage learning ready at $solver"
 if ($Vision) {

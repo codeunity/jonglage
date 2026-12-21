@@ -591,6 +591,37 @@ fn two_independent_views_can_resolve_a_pass_but_not_a_repeat() {
         game.advance(time + 500.);
         assert_eq!(game.score, expected);
     }
+    assert_eq!(game.teachable, None);
+    game.reset(3800., "floor", 2);
+    let round = game.teachable.unwrap();
+    assert_eq!(round.score, 2);
+    assert_eq!(round.id, 3800);
+    assert!(round.alternatives.iter().all(|n| (1..=3).contains(n)));
+    game.undo(4200.);
+    assert_eq!(game.teachable, None);
+    game.reset(4500., "floor", 2);
+    assert_eq!(game.teachable, None);
+}
+
+#[test]
+fn score_check_requires_an_unedited_team_round() {
+    let mut game = Game::default();
+    game.adjust(100., 2);
+    game.switch_team(true);
+    game.reset(200., "reset", 0);
+    assert_eq!(game.teachable, None);
+    game.adjust(400., 1);
+    game.reset(500., "reset", 0);
+    assert_eq!(game.teachable, None);
+    game.score = 3;
+    game.switch_team(false);
+    game.switch_team(true);
+    game.reset(600., "reset", 0);
+    assert_eq!(game.teachable, None);
+    game.switch_team(false);
+    game.score = 1;
+    game.reset(700., "floor", 1);
+    assert_eq!(game.teachable, None);
 }
 
 #[test]

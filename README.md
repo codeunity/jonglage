@@ -192,21 +192,39 @@ Copy-Item -LiteralPath tracker/target/wasm32-unknown-unknown/release/tracker.was
 
 MediaPipe runs a **pretrained pose network** on each camera. It estimates body landmarks for the current players. The ball detector uses colour, shape and motion. The Rust referee combines these observations across cameras. Tracking a shirt or adjusting to the light during play leaves the pretrained weights unchanged. Playing on one laptop teaches no other laptop.
 
-The optional **Teaching** tools use OpenCV for frame review and scikit-learn for offline CPU training. They compare the standard Team rules with adjusted pass thresholds, logistic regression, gradient-boosted decision trees and a small neural network. The network sees short ball trajectories and evidence of a player change. The selected model can change a pass decision after the first counted touch. Solo play, opening touches, hand and floor calls remain under rule control. Training runs only when requested, in a separate process.
-
 ### Teach your laptop
 
-**For your first try, record one short Team round and mark the touches afterward.** Leave **Allow image samples** off. That switch is for testing ball detection. The dashboard has a walkthrough under **Teaching → How to teach your first round**.
+**Play a Team round. When it ends, click Check score below the game.** If the score is right, click **Yes, that's right**. Otherwise use **−** or **+** and click **Save correction**. You're done. You can skip any round or edit your last answer. This works without Python, video or image samples.
 
-Run this once in PowerShell from the checkout. The installer downloads Python and binary dependencies to a separate environment under your local app data. It leaves the calibration environment alone.
+Jonglage compares your total with four variations of the pass rules on the same contacts. Each check updates the comparison on this laptop. After at least five other checks, the saved result may show a second opinion if one setting has reduced total error and improved at least three rounds. The official score and live referee stay unchanged. A total alone cannot identify which contact went wrong or approve a neural model.
+
+The check is available for the latest completed Team round scored by the standard referee during this run. Manually edited, restored or mixed-mode rounds are excluded. Your answers and the counts for each rule stay in `learning/quick.json` in the local app folder.
+
+### Optional video review
+
+For video review or advanced training, run this once in PowerShell from the checkout. Run it again if you installed the older tools without Qt. The installer downloads Python and binary dependencies to a separate environment under your local app data. It leaves the calibration environment alone.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\learning\install.ps1
 $python = "$env:LOCALAPPDATA\Jonglage\learning-env\Scripts\python.exe"
 ```
 
+Open **Teaching → Review a clip**. Jonglage picks a short section of a saved Team video, up to 20 seconds. Choose **Change video** for another recording. Click **Play**, then follow the question on the right.
+
+- **How many points?** Click **+** with each point or enter the total. Skip the lift and repeats. Save once the clip ends.
+- **Who kicked the ball?** Click a player at each kick. Jonglage handles repeats. Mark the opening **Lift** and use **Floor** or **Hand** when a round ends. Choose **Enter just the score** if you prefer counting or the view is unclear.
+
+Save and click **Done**. Guided review assigns practice examples automatically. Clips from one run of the app stay together. The same timed clip can appear again after six hours to check your timing. Earlier labels, saved calls and sessions reserved for testing stay hidden.
+
+<details>
+<summary>Advanced tools for detailed review, experiments and testing a live model</summary>
+
+Open **Teaching → Advanced tools**. The steps below are optional. Reserve separate sessions before opening their clips for guided practice.
+
+The optional **Teaching** tools use Qt for the guided interface, OpenCV for video decoding and scikit-learn for offline CPU training. They compare the standard Team rules with adjusted pass thresholds, logistic regression, gradient-boosted decision trees and a small neural network. The network sees short ball trajectories and evidence of a player change. The selected model can change a pass decision after the first counted touch. Solo play, opening touches, hand and floor calls remain under rule control. Training these models runs only when requested, in a separate process.
+
 1. Start **Jonglage.cmd**. For timed scoring examples, use **Team**, keep the laptop camera on and make a short manual **Video only** recording with everyone's consent. Start before play, avoid manual score changes and stop after the round. Tracking-only auto-save still contains no images or audio.
-2. In **Teaching → Review**, choose **Team ZIP / scoring** and give the physical session an anonymous ID such as `practice1`. Reuse it for every file and burst from the same play session. Choose **Train** here to mark the session as practice data. The separate **Train** button on the dashboard fits models later. Review samples random time windows, masks the scoreboard and mutes playback. Use **Space** to play or pause, **A/D** to step, **1–9** to choose a player, **K** for a contact and **R** for a repeat. **L** marks the stationary lift. The lift scores zero. The first legal contact after it counts even for the same player.
+2. In **Expert review**, choose **Team ZIP / scoring** and give the physical session an anonymous ID such as `practice1`. Reuse it for every file and burst from the same play session. Choose **Train** here to mark the session as practice data. The separate **Train** button in Advanced tools fits models later. Review samples random time windows, masks the scoreboard and mutes playback. Use **Space** to play or pause, **A/D** to step, **1–9** to choose a player, **K** for a contact and **R** for a repeat. **L** marks the stationary lift. The lift scores zero. The first legal contact after it counts even for the same player.
 3. Use **H/F** for hand or floor, **E** to split or join rounds, **?** for uncertainty, **T** for a known total and **U** to undo. Press **V** once per window only when all contacts are visible in a fresh laptop tile. **Enter** confirms each window, including a reviewed zero. Press **S** and check the number of timed windows. Choose **Seal this review** to save, then **Finish** to keep the session blind. Revealing saved calls makes further corrections guided training examples.
 4. Later, review the same recording as **pass 2** without seeing the first labels. **Pilot** requires 20 paired scoring contacts, at least 90% agreement within 125 ms and a 95th-percentile difference under 100 ms. This measures your repeatability. It cannot establish independent ground truth. New ZIPs include a laptop timestamp for each video frame. Stale or missing timing, phone-only views and older videos can supply totals. A plain tracking log accepts a known total for a selected interval.
 5. Reserve separate physical sessions for **Validation** and **Test**. Their first reviews are frozen. **Train** compares candidates on validation and checks that Rust reproduces Python predictions. It shows missed and extra points, round errors, decision delay and candidate recall. A classifier cannot recover an event the referee never considered. Reserve at least two fresh timed test sessions before training a candidate for live use.
@@ -218,11 +236,11 @@ Only complete, reproducible Team recordings qualify for scoring comparisons. Rep
 
 ### Teach the ball detector and run experiments
 
-**Teaching → Allow image samples** is off by default. With everyone's permission it saves up to 16 randomly timed and 16 difficult bursts of 15 laptop detector frames each, including empty scenes. Each PNG shows the full laptop view. Sampling stops after 15 minutes or when the laptop camera closes. The 128-burst limit stops collection until you remove samples. It captures no phone pictures or audio. In **Review**, drag from the ball centre to its edge or press **N** for a frame with no visible ball. Leave ambiguous frames unmarked.
+**Teaching → Advanced tools → Allow image samples** is off by default. With everyone's permission it saves up to 16 randomly timed and 16 difficult bursts of 15 laptop detector frames each, including empty scenes. Each PNG shows the full laptop view. Sampling stops after 15 minutes or when the laptop camera closes. The 128-burst limit stops collection until you remove samples. It captures no phone pictures or audio. In **Expert review**, drag from the ball centre to its edge or press **N** for a frame with no visible ball. Leave ambiguous frames unmarked.
 
 These offline studies report measurements only. They leave live scoring, camera settings and replay unchanged. Use the same PowerShell variable as above.
 
-For older browser captures, run `& $python .\learning\manage.py footage "D:\My clips"` with your own folder. This adds a local shortcut to **Review**. Run `footage` without a folder to remove it. WebM review uses the video's own timestamps for navigation. Enter a total with **T**. When the matching tracking log is present, **totals** compares the recorded browser count separately. These recordings lack the per-tile timing needed for event-level scoring.
+For older browser captures, run `& $python .\learning\manage.py footage "D:\My clips"` with your own folder. This adds a local shortcut to both review tools. Run `footage` without a folder to remove it. WebM review uses the video's own timestamps for navigation. Expert review also accepts a total with **T**. When the matching tracking log is present, **totals** compares the recorded browser count separately. These recordings lack the per-tile timing needed for event-level scoring.
 
 | Run with `& $python .\learning\manage.py` | What it checks |
 | --- | --- |
@@ -234,6 +252,8 @@ For older browser captures, run `& $python .\learning\manage.py footage "D:\My c
 | `totals` | Compare pass thresholds against known counts. A missed point and an extra point can cancel, so totals alone cannot authorize a model. |
 | `diagnose PATH` | Check a closed tracking log or ZIP for live replay parity. |
 | `demo` | Simulate federated averaging on two synthetic datasets entirely in memory. |
+
+</details>
 
 ### Local files and deletion
 

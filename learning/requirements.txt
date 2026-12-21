@@ -3,3 +3,4 @@ opencv-contrib-python==4.14.0.94
 scipy==1.18.1
 scikit-learn==1.10.0
 threadpoolctl==3.8.0
+PySide6-Essentials==6.12.1

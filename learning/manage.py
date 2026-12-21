@@ -107,7 +107,7 @@ def explain_pilot(result):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["review", "footage", "pilot", "diagnose", "train", "models", "rules",
+    parser.add_argument("action", choices=["guided", "review", "footage", "pilot", "diagnose", "train", "models", "rules",
                                           "vision", "replay", "contacts", "proposals", "demo", "timing", "totals"])
     parser.add_argument("args", nargs=argparse.REMAINDER)
     args = parser.parse_args()
@@ -152,8 +152,16 @@ def main():
             print(len(result["calls"]), "calls,", len(result["candidates"]), "eligible decisions.")
             print("Exact replay verified." if result["parity"] else "Diagnostic only. Exact replay unavailable.")
     else:
-        if action == "review" and footage.is_file():
+        if action in ("guided", "review") and footage.is_file():
             os.environ.setdefault("JONGLAGE_FOOTAGE", json.loads(footage.read_bytes())["folder"])
+        if action == "guided":
+            try:
+                import guided
+                return guided.main(args.args)
+            except ModuleNotFoundError as exc:
+                if exc.name == "PySide6":
+                    raise RuntimeError(r"To enable video review, update the teaching tools with learning\install.ps1.") from exc
+                raise
         if action == "review" and os.environ.get("JONGLAGE_INTERACTIVE") == "1":
             # Run the picker in this process. It owns its own GUI and needs
             # neither a terminal nor a second Python interpreter.
@@ -176,7 +184,7 @@ if __name__ == "__main__":
     desktop = os.name == "nt" and os.environ.get("JONGLAGE_INTERACTIVE") == "1"
     console = False
     try:
-        if desktop and sys.argv[1:2] != ["review"]:
+        if desktop and sys.argv[1:2] not in (["review"], ["guided"]):
             desktop_console()
             console = True
         sys.exit(main())

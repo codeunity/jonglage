@@ -301,18 +301,28 @@ async fn teaching_is_visible_at_minimum_width_and_opening_it_never_enables_captu
     }
     let panel = draw(&mut app, vec![]);
     for item in [
-        "Teach Team scoring",
-        "How to teach your first round",
-        "Allow image samples",
-        "Review",
-        "Pilot",
-        "Train",
-        "Models",
-        "Vision",
-        "Current referee",
+        "Check a score after you play",
+        "Review a clip",
+        "Advanced tools",
     ] {
         assert!(screen.contains_rect(label(&panel, item)), "Missing {item}");
     }
+    assert!(
+        !panel
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Text(t)
+        if matches!(t.galley.text(), "Train" | "Expert review" | "Allow image samples")))
+    );
+    let advanced = label(&panel, "Advanced tools").center();
+    for pressed in [true, false] {
+        draw(&mut app, click(advanced, pressed));
+    }
+    for _ in 0..15 {
+        draw(&mut app, vec![]);
+    }
+    let panel = draw(&mut app, vec![]);
+    assert!(screen.contains_rect(label(&panel, "Expert review")));
     let consent = label(&panel, "Allow image samples").center();
     // No laptop running. Clicking the disabled button cannot open one.
     for pressed in [true, false] {
@@ -321,6 +331,55 @@ async fn teaching_is_visible_at_minimum_width_and_opening_it_never_enables_captu
     let mut live = app.worker.live.lock().unwrap();
     assert!(live.capture.is_none());
     assert!(live.snapshot(now_ms()).0.samples.remaining.is_none());
+    drop(live);
+
+    // Click through an actual check, a correction and a removal. No real
+    // feedback file or video, keyboard interaction, or camera is involved.
+    let root = std::env::temp_dir().join(format!("quick-panel-{}", getrandom::u64().unwrap()));
+    app.quick = teaching::Quick::new(root.clone());
+    app.dialog = None;
+    app.board.teachable = Some(crate::quick::Round {
+        id: 21,
+        score: 6,
+        alternatives: [6, 5, 6, 6],
+    });
+    let press = |app: &mut Dashboard, name: &str| {
+        for _ in 0..4 {
+            draw(app, vec![]);
+        }
+        let frame = draw(app, vec![]);
+        let rect = label(&frame, name);
+        assert!(
+            screen.contains_rect(rect),
+            "{name} at {rect:?} outside screen"
+        );
+        for pressed in [true, false] {
+            draw(app, click(rect.center(), pressed));
+        }
+    };
+    press(&mut app, "Check score · 6");
+    press(&mut app, "Yes, that's right");
+    assert_eq!(app.quick.actual(21), Some(6));
+    press(&mut app, "Edit");
+    press(&mut app, "−");
+    press(&mut app, "Save correction");
+    assert_eq!(app.quick.actual(21), Some(5));
+    press(&mut app, "Remove answer");
+    assert_eq!(app.quick.actual(21), None);
+    press(&mut app, "+");
+    app.board.teachable = Some(crate::quick::Round {
+        id: 22,
+        score: 3,
+        alternatives: [3; 4],
+    });
+    press(&mut app, "Yes, that's right");
+    press(&mut app, "Done");
+    assert_eq!(
+        crate::quick::Feedback::load(&root).unwrap().actual(22),
+        Some(3)
+    );
+    assert!(app.dialog.is_none());
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]

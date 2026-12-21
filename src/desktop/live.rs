@@ -282,6 +282,7 @@ pub(super) struct Snapshot {
     pub score: u32,
     pub can_undo: bool,
     pub rounds: usize,
+    pub teachable: Option<crate::quick::Round>,
     pub best: Option<u32>,
     pub last: Option<u32>,
     pub last_call: Option<Call>,
@@ -419,6 +420,7 @@ fn archive(rx: mpsc::Receiver<LogItem>, errors: mpsc::Sender<String>) {
 pub(super) struct Worker {
     pub live: Shared,
     pub model: String,
+    pub personal: bool,
     task: tokio::task::JoinHandle<()>,
     writer: Option<thread::JoinHandle<()>>,
     pub errors: mpsc::Receiver<String>,
@@ -431,10 +433,12 @@ impl Worker {
         settings: Settings,
         sound: Arc<Sound>,
     ) -> Self {
+        crate::record::session_start(now_ms());
         let mut game = Game::default();
         game.team = settings.team;
         game.history = read("rounds.json");
         let model = game.load_personal();
+        let personal = game.learning.active_id().is_some();
         let (log_tx, log_rx) = mpsc::sync_channel(256);
         let (errors_tx, errors) = mpsc::channel();
         let writer = Some(thread::spawn(move || archive(log_rx, errors_tx)));
@@ -469,6 +473,7 @@ impl Worker {
         Self {
             live,
             model,
+            personal,
             task,
             writer,
             errors,
@@ -847,7 +852,7 @@ impl Live {
             self.tracking.failed = false;
         }
         if self.settings.team != settings.team {
-            self.game.team = settings.team;
+            self.game.switch_team(settings.team);
             if let Some(rec) = self.recording.as_ref().or(self.tracking.current.as_ref()) {
                 rec.mode(now, settings.team);
             }
@@ -874,6 +879,7 @@ impl Live {
             score: self.game.score,
             can_undo: self.game.can_undo,
             rounds: history.len(),
+            teachable: self.game.teachable,
             best: history.iter().copied().max(),
             last: history.last().copied(),
             last_call: self.log.iter().find(|c| c.kind != "ignored").copied(),

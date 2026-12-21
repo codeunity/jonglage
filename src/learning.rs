@@ -394,7 +394,7 @@ fn tool_command(action: &str, recording: Option<&Path>) -> Result<Command, Strin
         // Review owns a GUI. Text tools reopen their own CONIN$ and CONOUT$.
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-        cmd.creation_flags(if action == "review" {
+        cmd.creation_flags(if matches!(action, "review" | "guided") {
             CREATE_NO_WINDOW
         } else {
             CREATE_NEW_CONSOLE

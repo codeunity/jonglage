@@ -13,6 +13,8 @@ mod identity;
 mod learning;
 mod packets;
 #[cfg(feature = "desktop")]
+mod quick;
+#[cfg(feature = "desktop")]
 mod record;
 mod relay;
 #[cfg(feature = "desktop")]

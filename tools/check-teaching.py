@@ -13,7 +13,7 @@ ALLOWED = set("""
 src/audit.rs src/audit/tests.rs src/capture.rs src/desktop.rs src/desktop/dialogs.rs
 src/desktop/live.rs src/desktop/recording.rs src/desktop/sampling.rs src/desktop/teaching.rs
 src/desktop/tests.rs src/desktop/view.rs src/game.rs src/game/tests.rs src/learning.rs
-src/main.rs src/record.rs src/record/microphone.rs src/replay.rs src/site.rs
+src/main.rs src/quick.rs src/record.rs src/record/microphone.rs src/replay.rs src/site.rs
 learning/annotations.py learning/classifiers.py learning/contacts.py learning/demo.py
 learning/install.ps1 learning/manage.py learning/proposals.py learning/replay.py
 learning/replay_geometry.py learning/replay_support.py learning/requirements.txt
@@ -21,7 +21,8 @@ learning/review.py learning/scoring.py learning/storage.py learning/timing.py
 learning/totals.py learning/train.py learning/vision.py learning/vision_detector.rs
 learning/vision_models.py learning/test_contacts.py learning/test_experiments.py
 learning/test_proposals.py learning/test_review.py learning/test_timing.py
-learning/test_training.py
+learning/test_training.py learning/guided.py learning/guided_ui.py
+learning/test_guided.py learning/test_guided_ui.py
 """.split())
 # Literal machine paths, embedded media, common credential formats, or serialized sessions.
 PRIVATE = re.compile(

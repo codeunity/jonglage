@@ -77,7 +77,7 @@ impl Burst {
         save(
             &dir.join("burst.json"),
             &serde_json::json!({
-                "version":1, "source":"laptop", "consent":true, "sessionStartAt":self.start,
+                "version":1, "source":"laptop", "consent":true, "sessionStartAt":crate::record::session_start(self.start),
                 "stratum":if self.reason == "clock" {"random"} else {"hard"}, "reason":self.reason,
                 "startAt":self.frames[0].at, "triggerAt":trigger.at, "epoch":self.epoch,
                 "width":capture::WIDTH, "height":capture::HEIGHT, "frames":frames

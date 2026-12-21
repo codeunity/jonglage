@@ -456,11 +456,8 @@ impl Dashboard {
     }
 
     fn summary(&mut self, ui: &Ui, r: Rect) {
-        let resp = ui
-            .interact(r, ui.make_persistent_id("rounds"), egui::Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
         let p = ui.painter();
-        p.rect_filled(r, 18, if resp.hovered() { SURFACE } else { TILE });
+        p.rect_filled(r, 18, TILE);
         outline(p, r, 18, LINE);
         let width = r.width() / 3.;
         let pad = (width * 0.095).min(38.);
@@ -479,6 +476,48 @@ impl Dashboard {
         .enumerate()
         {
             let x = r.left() + i as f32 * width;
+            let tile = area(x, r.top(), width, r.height());
+            if i == 1
+                && let Some(round) = self.board.teachable
+            {
+                let saved = self.quick.actual(round.id);
+                let button = match saved {
+                    Some(answer) => format!("Checked · {answer}"),
+                    None => format!("Check score · {}", round.score),
+                };
+                let tip = if saved.is_some() {
+                    format!("Edit your answer. The referee counted {}.", round.score)
+                } else {
+                    "Teach Jonglage by confirming or correcting the last Team score".into()
+                };
+                if Control::new(&button)
+                    .icon("chart-no-axes-column")
+                    .tip(&tip)
+                    .draw(
+                        ui,
+                        &self.assets,
+                        centered(tile.center(), (width - 24.).min(280.), 40.),
+                        "check-score",
+                    )
+                {
+                    self.open_teaching();
+                }
+                continue;
+            }
+            let resp = ui
+                .interact(
+                    tile,
+                    ui.make_persistent_id(("rounds", i)),
+                    egui::Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("View rounds and referee decisions");
+            if resp.hovered() {
+                p.rect_filled(tile.shrink(2.), 16, SURFACE);
+            }
+            if resp.clicked() {
+                self.dialog = Some(Dialog::History);
+            }
             if i > 0 {
                 p.vline(x, y - 17.0..=y + 17., Stroke::new(1_f32, LINE));
             }
@@ -486,12 +525,6 @@ impl Dashboard {
                 .icon(p, icon, pos2(x + pad + 12., y), 23., ORANGE);
             p.text(pos2(x + pad + 39., y), LEFT, title, regular(18.), LIGHT);
             p.text(pos2(x + width - pad, y), RIGHT, value, bold(29.), WHITE);
-        }
-        if resp
-            .on_hover_text("View rounds and referee decisions")
-            .clicked()
-        {
-            self.dialog = Some(Dialog::History);
         }
     }
 }

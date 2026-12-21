@@ -724,6 +724,9 @@ pub struct Game {
     pub learning: crate::learning::Learning,
     pub score: u32,
     pub history: Vec<u32>,
+    pub teachable: Option<crate::quick::Round>,
+    alternatives: [u32; crate::quick::VARIANTS.len()],
+    manual: bool,
     pub team: bool,
     pub paused: bool,
     pub can_undo: bool,
@@ -741,6 +744,11 @@ pub struct Game {
 }
 
 impl Game {
+    pub fn switch_team(&mut self, team: bool) {
+        self.manual |= self.team != team && self.score != 0;
+        self.team = team;
+    }
+
     pub fn remove(&mut self, id: u32) {
         self.views.remove(&id);
         self.last.remove(&id);
@@ -770,9 +778,17 @@ impl Game {
     }
     pub fn reset(&mut self, t: f64, reason: &'static str, views: usize) {
         if self.score > 0 {
+            self.teachable = (self.team && !self.manual && self.learning.active_id().is_none())
+                .then_some(crate::quick::Round {
+                    id: t.round() as u64,
+                    score: self.score,
+                    alternatives: self.alternatives,
+                });
             self.history.push(self.score);
             self.can_undo = true;
         }
+        self.alternatives.fill(0);
+        self.manual = false;
         self.call(
             t,
             reason,
@@ -802,6 +818,8 @@ impl Game {
     }
     pub fn undo(&mut self, t: f64) {
         if self.can_undo && self.score == 0 {
+            self.teachable = None;
+            self.manual = true;
             self.can_undo = false;
             self.clear(t);
             self.score = self.history.pop().unwrap_or_default();
@@ -822,6 +840,10 @@ impl Game {
     pub fn adjust(&mut self, t: f64, amount: i32) {
         let opening = self.score == 0;
         self.score = self.score.saturating_add_signed(amount);
+        self.manual = self.score != 0;
+        if self.score == 0 {
+            self.alternatives.fill(0);
+        }
         if opening && self.score > 0 && !self.paused {
             // A manually entered first point starts the same loss clock.
             // Anchor it here even if the first camera connects much later.
@@ -1257,14 +1279,28 @@ impl Game {
         // that projection only with measured travel and corroboration.
         // Two direct same-player votes (weight 4) require a second angle
         // showing the pass, even if three cameras saw the new contact.
-        let measured_pass = pass_width >= 9.
-            && (tracked_passes >= 2
-                || (same < 4. && (n >= 3 || changed >= 1.))
-                || (pass_width >= 14. && wide >= 2));
+        let measured = |width: f64| {
+            pass_width >= width
+                && (tracked_passes >= 2
+                    || (same < 4. && (n >= 3 || changed >= 1.))
+                    || (pass_width >= 14. && wide >= 2))
+        };
+        let measured_pass = measured(9.);
         // Conversely, a single weak change of player ID is inconclusive
         // if at least three cameras saw both turns in the same small area.
         let compact = stable_views >= 3 && longest < 4. && same == 0. && changed == 1.;
         let eligible = self.team && self.score > 0 && self.last_time.is_some();
+        // Compare four ways of judging these same candidate passes. Keep
+        // only totals in memory. A user's answer never changes live calls.
+        if self.team && !self.manual {
+            for (counter, (margin, width)) in
+                self.alternatives.iter_mut().zip(crate::quick::VARIANTS)
+            {
+                if !eligible || (!compact && (changed > same + margin || measured(width))) {
+                    *counter += 1;
+                }
+            }
+        }
         let mut unresolved = eligible && (compact || (changed <= same && !measured_pass));
         let mut personalized = false;
         if eligible && self.learning.enabled() {

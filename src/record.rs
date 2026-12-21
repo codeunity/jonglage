@@ -32,6 +32,13 @@ const GAP: usize = 8;
 const LABEL: usize = 25;
 const TICK: Duration = Duration::from_millis(1000 / FPS as u64);
 
+/// Group recordings and optional samples from the same running app. A new
+/// file (including a tracking rotation) is not a new validation session.
+pub fn session_start(at: f64) -> u64 {
+    static START: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *START.get_or_init(|| at as u64)
+}
+
 #[derive(Clone)]
 struct Image {
     width: usize,
@@ -451,7 +458,7 @@ fn write_log(
     let phase = if score == 0 { "waiting" } else { "live" };
     line(
         &mut out,
-        json!({"type":"start","at":now,"version":1,"tickVersion":1,"appVersion":env!("CARGO_PKG_VERSION"),
+        json!({"type":"start","at":now,"sessionStartAt":session_start(now),"version":1,"tickVersion":1,"appVersion":env!("CARGO_PKG_VERSION"),
                "model":model,"shadowModel":shadow,"paused":paused,"score":score,"team":team,"phase":phase,"source":"Jonglage desktop"}),
     )?;
     out.flush()?;
